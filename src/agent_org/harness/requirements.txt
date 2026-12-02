@@ -1,0 +1,6 @@
+# Runtime dependencies for agent_org.harness.
+httpx>=0.27,<1
+jsonschema>=4.23,<5
+openai>=1,<3
+pydantic>=2.12,<3
+Pillow>=13,<14
