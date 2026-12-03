@@ -120,10 +120,18 @@ class MCPToolsTest(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(server.aclose)
         snapshot = server.adapter.snapshot()
         tool, = await server.list_tools()
-        schema = snapshot.specs[0].model_schema()["function"]["parameters"]
+        definition = snapshot.specs[0].model_schema()["function"]
+        schema = definition["parameters"]
         self.assertEqual(tool.inputSchema, schema)
+        self.assertEqual(tool.description, definition["description"])
+        self.assertNotIn("purpose", tool.description)
+        self.assertIn("具体目的", schema["properties"]["purpose"]["description"])
+        self.assertIn("purpose", schema["required"])
         args = {"query": "list all", "purpose": "检查技能目录"}
-        Draft7Validator(schema).validate(args)
+        validator = Draft7Validator(schema)
+        validator.validate(args)
+        for invalid in ({"query": "list all"}, {**args, "purpose": ""}, {**args, "purpose": "  "}):
+            self.assertFalse(validator.is_valid(invalid))
         snapshot.instructions(strict=True)
         self.assertEqual(decode_arguments(encode_arguments(args, schema), schema), args)
 

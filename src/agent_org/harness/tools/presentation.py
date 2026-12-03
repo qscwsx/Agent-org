@@ -1,14 +1,24 @@
-"""Call intent is a reusable input extension, independent of business tools."""
+'''为工具添加调用目的参数，并从已校验的调用中读取目的。'''
 from .extensions import InputExtension
 
 
 class PurposeExtension(InputExtension):
-    def __init__(self):
-        super().__init__(id='presentation.purpose', field='purpose', annotation=str,
-            schema={'type': 'string', 'minLength': 1, 'pattern': r'\S',
-                    'description': '用一句简短中文说明本次调用的具体目的，与业务字段同级。'},
+    '''为已发布的工具添加 purpose 字段。示例：PurposeExtension().tools([read])。'''
+
+    def __init__(self) -> None:
+        '''定义调用目的的字段说明和校验约束。示例：adapter.extensions.add(PurposeExtension())。'''
+        super().__init__(
+            id='presentation.purpose',
+            field='purpose',
+            annotation=str,
+            schema={
+                'type': 'string',
+                'minLength': 1,
+                'pattern': r'\S',
+                'description': '用一句简短中文说明本次调用的具体目的，不预先声称结果。',
+            },
             error_code='INVALID_TOOL_PURPOSE',
-            description='每次调用必须提供非空 purpose，用一句简短中文说明具体目的，不预先声称结果。')
+        )
 
 
 def describe_tools(functions):
