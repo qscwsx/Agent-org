@@ -1,4 +1,10 @@
-/设计文档/
+# 保留迁移前六份本地参考资料的忽略状态。
+/documents/AgentOrg_基础用户需求_10分钟讲解.pdf
+/documents/AgentOrg_基础用户需求.md
+/documents/AgentOrg_总体架构建议_讲解PPT.pdf
+/documents/AgentOrg_总体架构建议.md
+/documents/SuperAgent_LongTerm_Memory_Design.md
+/documents/Superagent_Router_%E4%B8%8E%E4%B8%AA%E6%80%A7%E5%8C%96%E5%8F%8D%E9%A6%88%E6%9C%BA%E5%88%B6%E8%AE%BE%E8%AE%A1.md
 /database/
 /var/
 __pycache__/

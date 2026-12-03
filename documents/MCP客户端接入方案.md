@@ -9,7 +9,7 @@
 | 本地 DSH 调用 Agent-org | Agent-org 作为 MCP Server，对外发布工具 | 已有 stdio 服务。通过云端 URL 接单还需要 HTTP 入口和面向事项的宿主接口 |
 | Agent-org Worker 调用第三方工具 | Agent-org 作为 MCP Client，发现并调用对方发布的工具 | 当前测试用 SDK 客户端验证本项目服务端，Worker 运行时尚无出站客户端 |
 
-本方案解决第二行。现有服务端的具体用法见[工具 README](README.md)，现有测试的连接方式见 [test_mcp_tools.py](../tests/test_mcp_tools.py)。
+本方案解决第二行。现有服务端的具体用法见[工具使用说明](工具使用说明.md)，现有测试的连接方式见 [test_mcp_tools.py](../tests/test_mcp_tools.py)。
 
 ## 路线选择
 

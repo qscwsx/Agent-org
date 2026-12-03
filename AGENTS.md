@@ -4,13 +4,14 @@ Agent-org 面向多任务协作。首版设计中，Router 理解用户目标、
 
 ## 开发入口
 
-- 修改用户可见行为时，先找到对应的需求和验收场景，再确定改动属于 Router、宿主还是 Worker。参见[基础用户需求](设计文档/AgentOrg_基础用户需求.md)和[总体架构建议](设计文档/AgentOrg_总体架构建议.md)。
+- 项目文档统一存放在根目录的 [documents/](documents/)，包括需求、设计、接入方案、开发文档和工具使用说明。引用文档时使用指向该目录的相对路径。
+- 修改用户可见行为时，先找到对应的需求和验收场景，再确定改动属于 Router、宿主还是 Worker。参见[基础用户需求](documents/AgentOrg_基础用户需求.md)和[总体架构建议](documents/AgentOrg_总体架构建议.md)。
 - 设计或修改 Agent 工具、上下文压缩、等待与调度行为时，遵循项目的[Agent 开发注意事项](.agents/skills/agent-development-notes/SKILL.md)。新增这类开发约定时，更新该 skill。
 - Python Worker 的执行与恢复代码位于 `src/agent_org/harness/`。[ConversationSession](src/agent_org/harness/session.py) 管理单个 Worker 的回合与恢复，[AgentLoop](src/agent_org/harness/agent_loop/loop.py) 驱动该回合内的模型和工具调用。
 
 ### 工具说明与验证
 
-- 具体工具及插件清单存放在项目根目录的 [tools/](tools/README.md)。`src/agent_org/harness/tools/` 负责注册、Schema、参数校验和调度；MCP 通过同一个会话适配器发布工具。
+- 具体工具及插件清单存放在项目根目录的 [tools/](tools/)，用法见[工具使用说明](documents/工具使用说明.md)。`src/agent_org/harness/tools/` 负责注册、Schema、参数校验和调度；MCP 通过同一个会话适配器发布工具。
 - 在工具的 `description` 中写清用途、适用时机、关键限制和返回结果，在参数说明中写清格式、单位和默认值。不要在系统提示词或 few-shot 中重复这些调用说明。工具变更时，同步更新受影响的 Skill、README 和开发文档，使说明与实现和 Schema 一致。
 - 按实际会话提供工具启用状态、权限边界和旧运行的兼容规则。分别核对受影响模式下模型收到的可用工具、Schema 和权限说明，清理过时的字段、调用方式和权限描述。
 - 验证必须覆盖本次变更影响的正常调用、参数拒绝、权限限制、输出续读及状态恢复等行为，采用隔离数据、模拟接口或记录回放，不修改真实会话来测试。涉及模型调用方式的设计调整时，必须评估首次参数合法率、纠错与重复调用次数、任务完成情况以及时间和上下文开销；正确的权限拒绝单独统计，不计为基础设施故障。声称模型使用效果提升时，必须有固定模型、任务和权限配置的对照证据，静态校验与示例测试不能代替该证据；真实模型验证按用户授权范围执行。
