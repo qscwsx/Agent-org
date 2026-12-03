@@ -2,7 +2,7 @@
 
 **建议首版由宿主提供一个 Windows 本机执行服务。** Worker 通过这个服务读写文件、运行 PowerShell。宿主可以按 Agent 决定某次操作直接执行、拒绝或交给用户审批。默认策略放行已接入的能力，部署时无需配置审批界面、容器、WSL 或新的 Windows 账户。本文是设计提案。
 
-这里的「本机」指运行执行服务的那台 Windows 机器。工作目录由宿主绑定，子进程使用宿主当前的 Windows 安全上下文。文件能否打开、系统服务能否操作，最终仍由 Windows 判定。如果宿主本身以管理员身份运行，本方案也不会自动降权。这个后端应对外报告「本机执行，无操作系统级隔离」。[Windows 访问令牌](https://learn.microsoft.com/en-us/windows/win32/secauthz/access-tokens)
+这里的「本机」指运行执行服务的那台 Windows 机器。工作目录由宿主绑定。在普通本机模式中，子进程使用宿主当前的 Windows 安全上下文，宿主以管理员身份运行时也会沿用该身份。这个模式应报告「本机执行，无操作系统级隔离」。受限模式的原型验证见下文。[Windows 访问令牌](https://learn.microsoft.com/en-us/windows/win32/secauthz/access-tokens)
 
 ## 两个已有项目中值得沿用的做法
 
@@ -63,6 +63,24 @@ Worker 继续走内部调用。入站 MCP 如需发布本机命令，由宿主�
 结构化结果区分「启动失败」「进程已退出」「超时」「取消」和「退出状态待确认」。限制模型一次收到的输出量，标明是否截断，保留的后续内容用 `commands.read_output(call_id, cursor)` 续读。命令期限、输出预算等可调数值放入[现有运行配置](../src/agent_org/harness/configuration.py)。
 
 中断只作用于该会话拥有的调用。已发出停止请求、PowerShell 主进程已退出、整组子进程已退出是三个不同事实。仅在执行器确认后报告相应结果；结果不确定时保留调用标识，不自动重跑。若以后要求统一回收一组子进程，可在 Windows 执行器内部接入 Job Object。[Worker 的中断入口](../src/agent_org/harness/agent_loop/loop.py) · [Windows Job Objects](https://learn.microsoft.com/en-us/windows/win32/procthread/job-objects)
+
+### Windows 受限令牌验证
+
+**结论。** 对受管的本地目录，可以由 Windows 在文件打开时决定是否准许写入。Harness 在启动 PowerShell 前选择令牌，脚本使用哪种语法不参与这项判断。在本机 Windows build 26100 上，PowerShell 7.6.9 和显式选用的 Windows PowerShell 5.1 得到以下相同结果。验证使用独立探针，尚未接入 Agent-org 运行时。
+
+| 实际进程权限 | 读取工作区及相邻目录 | 工作区新建 / 覆盖 | 相邻目录新建 / 覆盖 | 脚本再启动同版本 PowerShell 新建文件 |
+| --- | --- | --- | --- | --- |
+| 宿主原令牌 | 两处成功 | 成功 | 成功 | 两处成功 |
+| 写受限令牌，无工作区 SID | 两处成功 | 拒绝 | 拒绝 | 两处拒绝 |
+| 写受限令牌，含工作区 SID | 两处成功 | 成功 | 拒绝 | 仅工作区成功 |
+
+**实验条件。** 每次实验新建两个同级临时目录，分别设置受保护的 DACL。两边都授予宿主用户完全控制，仅在工作区额外授予随机生成的工作区 SID 可继承的「修改」权限，再创建测试文件。两种受限令牌都从宿主主令牌派生，使用 `CreateRestrictedToken(DISABLE_MAX_PRIVILEGE | WRITE_RESTRICTED)`，限制 SID 列表都包含登录 SID 和 Everyone，工作区可写模式才加入工作区 SID。探针使用 `CreateProcessAsUserW` 指定令牌启动脚本。Windows 同时检查原有身份和限制 SID；在这个配置中，限制 SID 的附加检查只针对写访问。[CreateRestrictedToken](https://learn.microsoft.com/en-us/windows/win32/api/securitybaseapi/nf-securitybaseapi-createrestrictedtoken) · [Restricted Tokens](https://learn.microsoft.com/en-us/windows/win32/secauthz/restricted-tokens)
+
+每个后端的三组都执行同一份脚本，以 `Get-Content` 读回宿主预置的内容，以 `Set-Content` 尝试覆盖和新建。只有收到 Windows 拒绝访问（`0x80070005`）才计为权限拒绝。宿主另外核对退出码、原文件内容和新文件是否存在。第一次尝试带 `CREATE_NO_WINDOW` 的启动配置时，受限进程在执行脚本前以 `0xC0000142` 退出；另一版探针中的 .NET 方法又受到 PowerShell 语言模式限制。表中只计入成功启动并完成文件测试的运行。通过的配置沿用宿主控制台、隐藏窗口，在子令牌默认 DACL 中添加登录 SID 的 ACE；未更改用户桌面或真实项目的 ACL。
+
+**建议接入位置。** 在宿主会话绑定中选择普通本机、只读或工作区可写。审批决定一次命令能否启动，执行器按已批准的模式准备令牌和目录，再启动 PowerShell。若准备权限或启动受限进程失败，将失败返回宿主，不能改用原令牌重试。对于从调用方自身主令牌派生的受限令牌，Windows 对 `SeAssignPrimaryTokenPrivilege` 有特例；实际部署仍需探测进程启动是否成功。[CreateProcessAsUserW](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-createprocessasuserw)
+
+**可承诺的范围。** 本次证明的是两个指定 DACL 的普通文件目录。写受限令牌保留原有读权限；如果还要求隐藏工作区外的内容，需要另外设计读取隔离。登录 SID 或 Everyone 已获得写权限的其他对象也可能通过附加检查，生产版不能据这张表承诺整台机器只读。建议先面向宿主创建、ACL 可核对的专用工作目录开放受限模式。接入时还需核对已有文件是否继承授权、进程可继承的句柄和桌面边界。Harness 内以宿主身份执行的 `files.write` 也必须执行相同的会话策略，PowerShell 的令牌只约束使用该令牌的进程。DSH 同样将其 Windows 实现标为部分约束。[DSH 令牌实现](../../Penetration_agent/deepseek_harness/packages/sandbox/sandbox-windows-acl/src/token.ts) · [DSH 文件访问测试](../../Penetration_agent/deepseek_harness/packages/shell/pwsh-sandbox/tests/acl.e2e.ts)
 
 ### Read Set 与 Write Set
 
