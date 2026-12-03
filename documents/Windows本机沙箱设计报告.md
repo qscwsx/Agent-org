@@ -50,19 +50,19 @@ Worker 继续走内部调用。入站 MCP 如需发布本机命令，由宿主�
 | 接口 | 首版行为 | 替换或扩展的位置 |
 | --- | --- | --- |
 | `open_session(binding) → SandboxSession` | 绑定 Agent 身份、工作目录、文件访问模式和命令权限，报告可用的 PowerShell 后端及实际支持的隔离范围。 | 将来可按同一绑定创建 WSL 或远端会话。 |
-| `files.read(path) → FileRead` | 读取普通文件，返回内容及不透明版本标记。工具层负责文本编码或将二进制内容交给相应消费者。 | 将来替换存储、限定可读目录或增加按范围读取。 |
-| `files.write(path, data, condition) → FileChange` | 受理仅新建、匹配旧版本后替换、直接写入三种明确意图，返回实际路径和新版本。 | 补丁工具解析出的创建、更新走此接口，后续删除、移动也由文件后端实现。 |
+| `files.read(path) → FileRead` | 文件后端返回内容、目标标识和版本。Harness 根据实际交给模型的内容登记观测。 | 将来替换存储、限定可读目录或增加按范围读取。 |
+| `files.write(path, data, condition) → FileChange` | Harness 提供仅新建或匹配旧版本的条件。文件后端核对后写入，返回已确认的新版本。 | 补丁工具解析出的创建、更新走此接口，后续删除、移动也由文件后端实现。 |
 | `commands.run(spec, cancel) → CommandResult` | 按绑定的令牌模式启动一次前台 PowerShell。记录调用归属，返回退出状态、退出码、标准输出、标准错误。宿主可按本次调用中断。 | 以后可增加后台作业与查询，或替换进程启动方式。 |
 | `policy.check(context, operation) → allow / deny / ask` | 文件与命令在产生副作用前经过同一判断。按会话授权决定是否调用；单次放行只在绑定的文件访问模式内生效。 | 增加角色配置、路径范围、命令规则或特定系统管理动作。 |
 | `approval.decide(request, cancel) → approve_once / reject / cancelled / unavailable` | 只在 `ask` 时调用。支持宿主回调和无交互的测试实现。缺少答复渠道时返回 `APPROVAL_UNAVAILABLE`。 | 桌面确认框或后续宿主持久审批都可消费同一种请求。 |
 
-例如，宿主先用 `files.read("报价.md")` 取得正文和版本 `v`，再用 `files.write("报价.md", data, Match(v))` 提交修改。若其他调用已改动文件，返回 `STALE_VERSION`，调用方可以重读。若 Windows 拒绝访问或目标被独占，分别返回操作系统拒绝或文件占用的原因，调用方能据此判断重读是否有用。
+例如，Agent 完整读取 `报价.md` 后，只需向工具提交路径和新内容。Harness 自动取出该会话的观测版本 `v`，向后端提交 `files.write(path, data, Match(v))`。如果目标已改动，返回 `STALE_VERSION` 并要求重读。版本和写入条件属于内部接口。
 
 ### Windows 文件与命令
 
 相对文件路径和命令的默认 `cwd` 都相对会话工作目录解析。文件后端按会话权限检查目标；完全访问模式下仍受宿主账户权限约束。文件后端统一解析出实际目标，供权限检查、审批展示和写入共用。工作目录只决定相对路径的起点。
 
-对同一文件，建议由共享文件后端按规范化目标路径排队。调用方需要防止覆盖旧内容时，把读取结果里的 `version` 原样交回。后端拿到锁后重新检查磁盘版本，再通过同目录临时文件替换目标。「仅新建」要使用遇同名文件即失败的发布方式。锁表只负责排队，版本由文件后端根据文件标识、长度和最后修改时间等元数据生成。不同 Worker 若在不同进程，只有把写请求交给同一宿主后端才能共享这张锁表。本机编辑器和自行写盘的脚本也不会经过它。移动和多文件补丁可在后续接入时单独定义部分成功的结果。[DSH 版本与写入实现](../../Penetration_agent/deepseek_harness/packages/fs/fs-local/src/fsio.ts) · [旧项目补丁解析器](../../Penetration_agent/project/skills/common/tools/apply_patch/tool.py)
+对同一文件，建议由共享文件后端按规范化目标路径排队。Harness 将该次修改的预期条件随请求交给后端。后端拿到锁后重新检查磁盘版本，再通过同目录临时文件替换目标。「仅新建」要使用遇同名文件即失败的发布方式。锁表只负责排队，版本由文件后端根据文件标识、长度和最后修改时间等元数据生成。不同 Worker 若在不同进程，只有把写请求交给同一宿主后端才能共享这张锁表。本机编辑器和自行写盘的脚本也不会经过它。移动和多文件补丁可在后续接入时单独定义部分成功的结果。[DSH 版本与写入实现](../../Penetration_agent/deepseek_harness/packages/fs/fs-local/src/fsio.ts) · [旧项目补丁解析器](../../Penetration_agent/project/skills/common/tools/apply_patch/tool.py)
 
 命令执行器默认使用 **PowerShell 7**（`pwsh.exe`）。宿主显式配置兼容后端时，才使用 **Windows PowerShell 5.1**（`powershell.exe`）。所选后端不可用时，向宿主报告该命令能力不可用。
 
@@ -89,6 +89,36 @@ Worker 继续走内部调用。入站 MCP 如需发布本机命令，由宿主�
 **受限启动。** Harness 通过 `CreateRestrictedToken` 派生会话所需的主令牌，再将该令牌交给 `CreateProcessAsUserW`。对于从调用方自身主令牌派生的受限令牌，Windows 对 `SeAssignPrimaryTokenPrivilege` 有特例；实际部署仍需探测进程启动是否成功。[CreateProcessAsUserW](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-createprocessasuserw)
 
 **可承诺的范围。** 本次证明的是两个指定 DACL 的普通文件目录。写受限令牌保留原有读权限；如果还要求隐藏工作区外的内容，需要另外设计读取隔离。登录 SID 或 Everyone 已获得写权限的其他对象也可能通过附加检查，生产版不能据这张表承诺整台机器只读。建议先面向宿主创建、ACL 可核对的专用工作目录开放受限模式。接入时还需核对已有文件是否继承授权、进程可继承的句柄和桌面边界。Harness 内以宿主身份执行的 `files.write` 也必须执行相同的会话策略，PowerShell 的令牌只约束使用该令牌的进程。DSH 同样将其 Windows 实现标为部分约束。[DSH 令牌实现](../../Penetration_agent/deepseek_harness/packages/sandbox/sandbox-windows-acl/src/token.ts) · [DSH 文件访问测试](../../Penetration_agent/deepseek_harness/packages/shell/pwsh-sandbox/tests/acl.e2e.ts)
+
+### FileObservationStore（文件观测状态管理）
+
+Harness 的文件操作策略层按会话保存 Agent 实际掌握的单文件状态。Windows 文件后端负责生成稳定的 `target_key` 和不透明版本，在同一目标的锁内核对条件并写入。切换文件后端可以复用观测策略，模型端的工具 Schema 只包含业务参数。DSH 也按会话和目标保存观测，由策略生成写入条件。[DSH 文件观测策略](../../Penetration_agent/deepseek_harness/packages/fs/fs-observation-policy/src/index.ts)
+
+**记录与更新。** 在当前工作区和后端绑定下，以 `(session_id, target_key)` 查找记录。记录包含 `present(version)` 或 `absent`，并维护最近使用时间或等价的 LRU 顺序。不同会话独立记录同一个文件。
+
+| 事件 | 对发起会话的处理 |
+| --- | --- |
+| 完整文件内容已交给模型 | 记录与该份内容对应的版本。局部读取或截断结果不建立、也不刷新整文件基准。 |
+| 后端明确确认目标不存在，并已告知 Agent | 记录 `absent`。权限拒绝与一般读取失败均不能证明文件不存在。 |
+| 成功新建、编辑或覆盖 | 用后端确认的本次提交版本更新记录。成功删除则记录 `absent`。 |
+| 版本冲突 | 保留旧观测，要求重读。禁止用一次磁盘状态查询把旧基准替换为最新版本。 |
+| 是否已写入无法确认 | 使该目标的观测失效，后续按未观测处理。其他会话的修改不更新本会话的记录。 |
+
+**写入决策。** 宿主先检查权限，再根据观测生成内部条件。完全访问模式也适用这套 Agent 工具的版本规则。
+
+| 此会话对目标的观测 | `write` | `edit` |
+| --- | --- | --- |
+| `present(v)` | 仅允许 `Match(v)` 覆盖 | 仅允许基于 `v` 修改 |
+| `absent` | 仅允许原子 `CreateIfAbsent` | 返回文件不存在 |
+| 无记录（含回收或失效） | 仅允许原子 `CreateIfAbsent` | 要求先完整读取 |
+
+在同一模型工具批次分发前，策略层为每个修改请求固定条件。即使同批并行读取或写入随后更新了会话记录，已发出的请求仍携带原条件。后端在目标锁内比较磁盘当前版本，匹配才发布修改。建新文件时若目标已出现，返回冲突并保留对方文件。[工具批次分发](../src/agent_org/harness/tools/adapter.py)
+
+**接口与生命周期。** 策略层通过 `get(session_id, target_key)` 取观测快照，通过 `record(session_id, target_key, observation)` 登记已确认的结果；`invalidate(session_id, target_key)` 删除单条记录，`clear_session(session_id)` 释放整份会话状态。表内查询、更新和淘汰需支持并发调用，磁盘互斥锁由共享文件后端持有。会话暂停或等待时保留记录，同一 Harness 进程恢复执行时继续使用。会话销毁或工作区、后端重新绑定时清理，并防止旧绑定的在途结果写回新表。Harness 重启后从空表开始。
+
+**容量配置。** 每个会话独立按 LRU 淘汰，容量由[项目统一运行配置](../src/agent_org/harness/configuration.py)中的 `FILE_OBSERVATION_MAX_ENTRIES_PER_SESSION` 指定，单位为条。宿主构造观测表时传入配置值，观测表构造函数、工具和后端均无需再写默认数值。首版采用内存存储，不设 TTL 定时器。容量、完整读取和非持久化是 Agent-org 的首版取舍。
+
+该表只为受管文件工具提供单文件条件写入，不监听文件变化，也不维护跨文件事务依赖。PowerShell、编辑器等外部写入仍受前述文件后端的并发边界约束：它们不会取得该后端的锁。
 
 ### Read Set 与 Write Set
 
@@ -125,6 +155,7 @@ Worker 继续走内部调用。入站 MCP 如需发布本机命令，由宿主�
 ## 实施顺序与验收
 
 1. **先打通本机路径。** 实现会话绑定、文件读写、三种文件访问模式的前台 PowerShell 启动。用临时目录验证中文及带空格路径、仅新建、带版本替换、旧版本拒绝、系统拒绝访问和文件占用。版本冲突时原文件应保留。
+   文件观测验收用两个会话读取同一版本，验证先写成功、后写冲突；再验证未观测只能新建、局部读取不会刷新版本、同批读取不改变已固定的修改条件。测试注入较小的每会话容量触发 LRU，检查暂停保留、重启清空和淘汰后重读。
    命令验收分别覆盖默认 PowerShell 7、显式配置的 Windows PowerShell 5.1 和所选后端缺失。对两个可用后端传入同一份包含中文、引号、带空格路径和换行的脚本，核对脚本语义及两路输出的文本。
    用复核 Agent 验证两个入口：直接写受管文件被拒，允许启动的 PowerShell 能读该文件，但自身及其普通子进程写入均被拒。核对拒绝原因及磁盘原文，再用工作区可写和显式完全访问作为对照。模拟令牌创建、目录授权核对和受限进程启动失败，确认均未执行原令牌回退。
 2. **接入权限与审批。** 用两个模拟 Agent 和可计数的假执行器验证允许、拒绝、需要审批、取消和渠道不可用。只有被放行的原请求能使启动次数增加一次。报价 Worker 等审批时，纪要 Worker 仍能完成自己的操作。分别检查已知空集合与未知文件影响。
