@@ -97,7 +97,8 @@ class ClientTest(unittest.TestCase):
         self.services.configure(selected)
         other = ToolAdapter()
         self.addCleanup(other.close)
-        self.assertEqual([s.name for s in other.snapshot().specs], ["skill"])
+        other_names = [s.name for s in other.snapshot().specs]
+        self.assertCountEqual(other_names, ["skill", "wait", "view_image"])
         snapshot = self.adapter.snapshot()
         self.assertTrue(self.call("retire", {})["success"])
         deadline = monotonic() + 5
@@ -128,7 +129,8 @@ class ClientTest(unittest.TestCase):
         bad = self.config.model_copy(update={"endpoint": missing})
         self.assertEqual(probe(bad).state, "failed")
         self.assertIn("connect", self.services.configure(bad).error)
-        self.assertEqual([s.name for s in self.adapter.snapshot().specs], ["skill"])
+        names = [s.name for s in self.adapter.snapshot().specs]
+        self.assertCountEqual(names, ["skill", "wait", "view_image"])
 
     def test_interrupt_and_uncertain_outcome(self) -> None:
         '''验证本地取消和发送后断线。示例：临时回执中每个动作恰好出现一次。'''

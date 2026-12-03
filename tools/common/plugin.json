@@ -1,13 +1,34 @@
 {
-  "id": "builtin.skills",
-  "name": "技能加载",
-  "description": "列出和加载当前会话可用的 Skill。",
-  "registry_path": "skill.py",
-  "function_name": ["skill"],
-  "tool_metadata": {
-    "skill": {
-      "name": "加载技能",
-      "description": "按 ID 读取技能，或列出可加载的技能。"
+  "id": "builtin.common",
+  "name": "常驻工具",
+  "description": "发布当前会话的内部工具。",
+  "plugins": [
+    {
+      "id": "builtin.skills",
+      "name": "技能加载",
+      "description": "列出和加载当前会话可用的 Skill。",
+      "registry_path": "skill.py",
+      "function_name": ["skill"],
+      "tool_metadata": {
+        "skill": {
+          "name": "加载技能",
+          "description": "按 ID 读取技能，或列出可加载的技能。"
+        }
+      }
+    },
+    {
+      "id": "builtin.wait",
+      "name": "等待",
+      "description": "等待本会话任务就绪或定时结束。",
+      "registry_path": "wait.py",
+      "function_name": ["wait"]
+    },
+    {
+      "id": "builtin.view_image",
+      "name": "查看截图",
+      "description": "读取当前运行中已保存的截图。",
+      "registry_path": "view_image.py",
+      "function_name": ["view_image"]
     }
-  }
+  ]
 }

@@ -19,6 +19,7 @@ from typing import Any
 from uuid import uuid4
 
 from .. import configuration
+from ..task_waits import TaskWaits
 from ..context.messages import ToolCall, ToolMessage
 from ..plugin_metadata import validate_plugin_metadata
 from .operation_contracts import operation_schemas, internal_arguments
@@ -134,6 +135,7 @@ class ToolAdapter:
         self.execution_client = None
         self.closed = False
         self._cancel_event = Event()
+        self.task_waits: TaskWaits = TaskWaits(self._cancel_event)
         self._cleanup = ExitStack()
         self._interruptors: set[Callable[[], None]] = set()
         self.context_directory: Path | None = None
@@ -213,6 +215,7 @@ class ToolAdapter:
         adapter.execution_client = None
         adapter.closed = False
         adapter._cancel_event = Event()
+        adapter.task_waits = TaskWaits(adapter._cancel_event)
         adapter._cleanup = ExitStack()
         adapter._interruptors = set()
         adapter.context_directory = None
@@ -254,6 +257,7 @@ class ToolAdapter:
 
     def interrupt_calls(self) -> None:
         '''通知支持中断的服务取消在途调用。示例：Worker 停止当前回合时调用。'''
+        self.task_waits.interrupt()
         with self._lock:
             callbacks = tuple(self._interruptors)
         for callback in callbacks:

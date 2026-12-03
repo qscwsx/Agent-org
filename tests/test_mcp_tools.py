@@ -68,8 +68,9 @@ class MCPToolsTest(unittest.IsolatedAsyncioTestCase):
                 async with ClientSession(*streams, message_handler=observe) as client:
                     hello = await client.initialize()
                     self.assertTrue(hello.capabilities.tools.listChanged)
-                    tool, = (await client.list_tools()).tools
-                    self.assertEqual(tool.name, "skill")
+                    tools = {tool.name: tool for tool in (await client.list_tools()).tools}
+                    self.assertEqual(set(tools), {"skill", "wait", "view_image"})
+                    tool = tools["skill"]
                     self.assertEqual(set(tool.inputSchema["required"]), {"query", "purpose"})
                     rejected = await client.call_tool("skill", {"query": "list all"})
                     self.assertTrue(rejected.isError)
@@ -97,7 +98,7 @@ class MCPToolsTest(unittest.IsolatedAsyncioTestCase):
                 async with ClientSession(*streams) as client:
                     await client.initialize()
                     names = [item.name for item in (await client.list_tools()).tools]
-                    self.assertEqual(names, ["skill"])
+                    self.assertCountEqual(names, ["skill", "wait", "view_image"])
 
     async def test_disabled(self) -> None:
         '''验证新会话服从宿主插件设置。示例：禁用 builtin.skills 后列举、调用均不可用。'''
@@ -105,7 +106,7 @@ class MCPToolsTest(unittest.IsolatedAsyncioTestCase):
         adapter.configure_plugins({"builtin.skills": False})
         server = AdapterMCPServer(adapter)
         self.addAsyncCleanup(server.aclose)
-        self.assertEqual(await server.list_tools(), [])
+        self.assertCountEqual([t.name for t in await server.list_tools()], ["wait", "view_image"])
         result = await server.call_tool("skill", {"purpose": "验证停用", "query": "list all"})
         self.assertTrue(result.isError)
         self.assertEqual(result.structuredContent["error"]["code"], "UNKNOWN_TOOL")
@@ -119,8 +120,9 @@ class MCPToolsTest(unittest.IsolatedAsyncioTestCase):
         server = AdapterMCPServer(ToolAdapter())
         self.addAsyncCleanup(server.aclose)
         snapshot = server.adapter.snapshot()
-        tool, = await server.list_tools()
-        definition = snapshot.specs[0].model_schema()["function"]
+        tool = next(item for item in await server.list_tools() if item.name == "skill")
+        spec = next(s for s in snapshot.specs if s.name == tool.name)
+        definition = spec.model_schema()["function"]
         schema = definition["parameters"]
         self.assertEqual(tool.inputSchema, schema)
         self.assertEqual(tool.description, definition["description"])
@@ -161,17 +163,14 @@ class MCPToolsTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_image(self) -> None:
         '''验证宿主截图以 MCP 图片块交付。示例：读取临时会话的单像素 PNG。'''
-        def view_image(path: str) -> dict[str, object]:
-            '''返回隔离截图引用。示例：view_image(path) 返回对应逻辑路径。'''
-            return {"success": True, "data": {"path": path}}
-
         with TemporaryDirectory() as temporary:
             directory = Path(temporary)
             screenshots = directory / "screenshots"
             screenshots.mkdir()
             Image.new("RGB", (1, 1)).save(screenshots / "sample.png")
-            adapter = ToolAdapter.from_functions([view_image])
+            adapter = ToolAdapter()
             adapter.context_directory = directory
+            adapter.image_inputs_enabled = True
             server = AdapterMCPServer(adapter)
             self.addAsyncCleanup(server.aclose)
             result = await server.call_tool("view_image", {
