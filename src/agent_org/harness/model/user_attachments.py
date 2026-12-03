@@ -1,9 +1,9 @@
-"""Serialize durable attachment references only at the model request boundary."""
+'''在构造模型请求时将持久化的附件引用转换为输入内容。'''
 import json
 from pathlib import Path
 import re
 
-from ..tools.image_base64 import image_to_base64
+from .image_base64 import image_to_base64
 
 
 def user_content(message, directory=None, *, supports_images=False):

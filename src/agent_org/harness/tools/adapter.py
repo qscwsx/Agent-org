@@ -30,7 +30,7 @@ from .catalog import plugin_documents, manifest_from_document, plugin_enabled
 from .plugins import ToolPluginManifest
 
 
-DEFAULT_SKILLS_DIRECTORY = Path(__file__).resolve().parents[2] / "worker" / "tools"
+DEFAULT_SKILLS_DIRECTORY: Path = Path(__file__).resolve().parents[4] / "tools"
 
 
 @dataclass(frozen=True)

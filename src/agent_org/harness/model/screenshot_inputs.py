@@ -5,8 +5,8 @@ from pathlib import Path
 from typing import Any
 
 from .base import ModelAdapter
-from ..tools.image_base64 import image_to_base64
-from ..tools.browser_paths import public_browser_result, resolve_screenshot_reference
+from .image_base64 import image_to_base64
+from .browser_paths import public_browser_result, resolve_screenshot_reference
 
 
 class ScreenshotInputs:

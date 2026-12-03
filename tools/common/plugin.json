@@ -1,0 +1,13 @@
+{
+  "id": "builtin.skills",
+  "name": "技能加载",
+  "description": "列出和加载当前会话可用的 Skill。",
+  "registry_path": "skill.py",
+  "function_name": ["skill"],
+  "tool_metadata": {
+    "skill": {
+      "name": "加载技能",
+      "description": "按 ID 读取技能，或列出可加载的技能。"
+    }
+  }
+}

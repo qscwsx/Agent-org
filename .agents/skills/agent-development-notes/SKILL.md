@@ -9,6 +9,8 @@ description: Agent-org 项目的 Agent 开发注意事项。
 
 ## 工具设计
 
+具体工具函数和插件清单放在项目根目录的 [tools/](../../../tools/README.md)。Worker 和 MCP 共用会话的 ToolAdapter；注册、校验和调用调度由 harness/tools 负责。
+
 **每个工具优先只做一件事。** 按 Agent 能独立选择的动作拆分工具。例如，网页检索分成 `search_web(query)` 和 `fetch_page(url)` 两个工具。前者返回候选页面的标题、链接和摘要，后者读取指定页面的正文。Agent 可以先看搜索结果，再决定要读取哪些页面。
 
 **调用参数保持平铺。** 在函数工具定义中，`function.parameters` 描述一个对象，业务参数直接列在这个对象的 `properties` 下。比如把三个整数相加时，`a`、`x`、`y` 都是顶层参数，`required` 直接列出这三个名字。调用形状如下。
