@@ -3,7 +3,6 @@ from __future__ import annotations
 
 from ..tools.presentation import describe_tools, PurposeExtension
 from ..tools.schema import validation_schema
-from ..task_waits import tool_turn
 from ..tools.documentation import PROMPT_MARKER
 from ..tools.validation import validate_call, FormatRecovery, ToolFormatRecoveryExhausted
 
@@ -542,11 +541,10 @@ class AgentLoop:
                        limit=format_recovery.limit, exhausted=exhausted,
                        tool_call_ids=list(rejected))
             execution_options = {'snapshot': tool_snapshot} if tool_snapshot is not None else {}
-            with tool_turn(self.cancel_event):
-                executed = (
-                    self.tool_adapter.execute_tool_calls(executable_calls, **execution_options)
-                    if executable_calls else []
-                )
+            executed = (
+                self.tool_adapter.execute_tool_calls(executable_calls, **execution_options)
+                if executable_calls else []
+            )
             results_by_id = {message.tool_call_id: message for message in executed}
             results_by_id.update(rejected)
             tool_messages = [results_by_id[call.id] for call in assistant_message.tool_calls]

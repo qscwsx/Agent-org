@@ -17,13 +17,6 @@
       }
     },
     {
-      "id": "builtin.wait",
-      "name": "等待",
-      "description": "等待本会话任务就绪或定时结束。",
-      "registry_path": "wait.py",
-      "function_name": ["wait"]
-    },
-    {
       "id": "builtin.view_image",
       "name": "查看截图",
       "description": "读取当前运行中已保存的截图。",

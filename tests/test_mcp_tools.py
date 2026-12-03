@@ -69,7 +69,7 @@ class MCPToolsTest(unittest.IsolatedAsyncioTestCase):
                     hello = await client.initialize()
                     self.assertTrue(hello.capabilities.tools.listChanged)
                     tools = {tool.name: tool for tool in (await client.list_tools()).tools}
-                    self.assertEqual(set(tools), {"skill", "wait", "view_image"})
+                    self.assertEqual(set(tools), {"skill", "view_image"})
                     tool = tools["skill"]
                     self.assertEqual(set(tool.inputSchema["required"]), {"query", "purpose"})
                     rejected = await client.call_tool("skill", {"query": "list all"})
@@ -98,7 +98,7 @@ class MCPToolsTest(unittest.IsolatedAsyncioTestCase):
                 async with ClientSession(*streams) as client:
                     await client.initialize()
                     names = [item.name for item in (await client.list_tools()).tools]
-                    self.assertCountEqual(names, ["skill", "wait", "view_image"])
+                    self.assertCountEqual(names, ["skill", "view_image"])
 
     async def test_disabled(self) -> None:
         '''验证新会话服从宿主插件设置。示例：禁用 builtin.skills 后列举、调用均不可用。'''
@@ -106,7 +106,7 @@ class MCPToolsTest(unittest.IsolatedAsyncioTestCase):
         adapter.configure_plugins({"builtin.skills": False})
         server = AdapterMCPServer(adapter)
         self.addAsyncCleanup(server.aclose)
-        self.assertCountEqual([t.name for t in await server.list_tools()], ["wait", "view_image"])
+        self.assertCountEqual([t.name for t in await server.list_tools()], ["view_image"])
         result = await server.call_tool("skill", {"purpose": "验证停用", "query": "list all"})
         self.assertTrue(result.isError)
         self.assertEqual(result.structuredContent["error"]["code"], "UNKNOWN_TOOL")
