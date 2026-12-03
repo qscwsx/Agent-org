@@ -26,7 +26,7 @@ def wait(
         "description": "宿主公布的本会话任务 ID；省略或填 null 时仅计时。",
     }] = None,
 ) -> dict[str, object]:
-    '''等待指定任务就绪或计时结束，返回状态和实际耗时。可取消；同批独立工作宜放在等待之前。'''
+    '''等待任务就绪或计时结束，返回状态和实际耗时。宿主中断等待时返回 cancelled。同批独立工作宜先执行。'''
     if _adapter is None:
         raise RuntimeError("WAIT_NOT_CONFIGURED")
     if type(seconds) not in (int, float) or not 0 <= seconds <= WAIT_MAX_SECONDS:
