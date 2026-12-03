@@ -135,6 +135,7 @@ class ToolAdapter:
         self.closed = False
         self._cancel_event = Event()
         self._cleanup = ExitStack()
+        self._interruptors: set[Callable[[], None]] = set()
         self.context_directory: Path | None = None
         self.context_facts: Callable[[], dict[str, object]] | None = None
         self.image_inputs_enabled = False
@@ -142,6 +143,8 @@ class ToolAdapter:
         self.browser_navigation_scope = deepcopy(browser_navigation_scope)
         self._lock = RLock()
         self.registry = ToolRegistry()
+        self._remote_allowed: frozenset[str] | None = None
+        self._remote_transforms: tuple[Callable, ...] = ()
         self._disabled_tools: frozenset[str] = frozenset()
         self._plugins: dict[str, _BoundPlugin] = {}
         self._plugin_enabled: dict[str, bool] = {}
@@ -211,6 +214,7 @@ class ToolAdapter:
         adapter.closed = False
         adapter._cancel_event = Event()
         adapter._cleanup = ExitStack()
+        adapter._interruptors = set()
         adapter.context_directory = None
         adapter.context_facts = None
         adapter.image_inputs_enabled = False
@@ -218,6 +222,8 @@ class ToolAdapter:
         adapter.browser_navigation_scope = None
         adapter._lock = RLock()
         adapter.registry = ToolRegistry()
+        adapter._remote_allowed = None
+        adapter._remote_transforms = ()
         adapter._disabled_tools = frozenset()
         adapter._plugins = {}
         adapter._plugin_enabled = {}
@@ -244,6 +250,14 @@ class ToolAdapter:
         with self._lock:
             self.closed = True
             self._cancel_event.set()
+        self.interrupt_calls()
+
+    def interrupt_calls(self) -> None:
+        '''通知支持中断的服务取消在途调用。示例：Worker 停止当前回合时调用。'''
+        with self._lock:
+            callbacks = tuple(self._interruptors)
+        for callback in callbacks:
+            callback()
 
     def close(self):
         """Host task-cancellation hook. Do not call at each model turn."""
@@ -254,12 +268,17 @@ class ToolAdapter:
         with cleanup:
             return client.close() if client is not None else None
 
-    def add_cleanup(self, callback):
-        """Own an adapter-local registration, without closing conversation services."""
+    def add_cleanup(
+        self, callback: Callable[[], None], *, interrupt: Callable[[], None] | None = None,
+    ) -> None:
+        '''登记适配器资源与可选中断入口。示例：adapter.add_cleanup(close, interrupt=cancel)。'''
         with self._lock:
             if self.closed:
                 raise ValueError('TOOL_ADAPTER_CLOSED')
             self._cleanup.callback(callback)
+            if interrupt is not None:
+                self._interruptors.add(interrupt)
+                self._cleanup.callback(self._interruptors.discard, interrupt)
 
     def release_skill_tools(self, bindings):
         """Revoke only the supplied host bindings and their activated functions."""
@@ -406,6 +425,17 @@ class ToolAdapter:
     def register_tools(self, functions):
         """Atomically register functions/ToolSpecs; return their exact disposer."""
         return self._register_many(functions)
+
+    def replace_tool_set(self, old: Sequence[ToolSpec], new: Sequence[ToolSpec]) -> None:
+        '''在快照之间原子更新一组会话工具。示例：adapter.replace_tool_set(previous, selected)。'''
+        with self._lock:
+            if self.closed and new:
+                raise ValueError('TOOL_ADAPTER_CLOSED')
+            if self._remote_allowed is not None:
+                new = tuple(spec for spec in new if spec.name in self._remote_allowed)
+            for function in self.extensions.tools([spec.function for spec in new]):
+                tool_spec(function).model_schema()
+            self.registry.replace_owned(old, new, self._remote_transforms)
 
     def register_plugin(
         self, manifest: ToolPluginManifest, tools: Sequence[ToolSpec | Callable],
@@ -568,6 +598,13 @@ class ToolAdapter:
                     raise ValueError('PLUGIN_SELECTION_INCOMPLETE: ' + row.manifest.id)
             self._check_removal(current - allowed)
             self.registry.restrict(allowed, transform)
+            # 会话已收紧时，后续刷新仍遵循同一允许集合及宿主包装顺序。
+            permitted = frozenset(allowed)
+            self._remote_allowed = (
+                permitted if self._remote_allowed is None else self._remote_allowed & permitted
+            )
+            if transform is not None:
+                self._remote_transforms += (transform,)
 
     def get_tools(self) -> list[Callable[..., Any]]:
         """Return a function-list snapshot for the model adapter, not schemas."""

@@ -110,8 +110,12 @@ class AgentLoop:
         self._stream_lock = Lock()
         self._active_stream = None
 
-    def request_cancel(self):
+    def request_cancel(self) -> None:
+        '''中断模型流及可取消的工具调用。示例：宿主调用 loop.request_cancel()。'''
         self.cancel_event.set()
+        interrupt = getattr(self.tool_adapter, "interrupt_calls", None)
+        if interrupt is not None:
+            interrupt()
         with self._stream_lock:
             stream = self._active_stream
         cancel = getattr(stream, "cancel", None)

@@ -1,15 +1,53 @@
 # Agent-org Worker 接入第三方 MCP 工具
 
-**状态：设计提案，尚未实现。** 建议给 Worker 增加会话级 MCP 客户端，把宿主授权的远端工具逐个注册到现有 `ToolAdapter`。模型继续按工具名和具体参数发起调用。内置工具由本地函数执行，只有远端工具经过 MCP 连接。
+**状态：第一种方案已实现。** Worker 的会话级 MCP 客户端把宿主勾选的远端工具逐个注册到现有 `ToolAdapter`。模型按工具名和业务字段发起调用。内置工具由本地函数执行，远端调用通过对应的 stdio 或 Streamable HTTP 连接发出。
 
 ## 先区分两个方向
 
 | 谁发起调用 | 需要的能力 | 项目现状 |
 |---|---|---|
 | 本地 DSH 调用 Agent-org | Agent-org 作为 MCP Server，对外发布工具 | 已有 stdio 服务。通过云端 URL 接单还需要 HTTP 入口和面向事项的宿主接口 |
-| Agent-org Worker 调用第三方工具 | Agent-org 作为 MCP Client，发现并调用对方发布的工具 | 当前测试用 SDK 客户端验证本项目服务端，Worker 运行时尚无出站客户端 |
+| Agent-org Worker 调用第三方工具 | Agent-org 作为 MCP Client，发现并调用对方发布的工具 | 宿主为 Worker 的适配器创建 `MCPServices`，按服务和工具名配置 |
 
 本方案解决第二行。现有服务端的具体用法见[工具使用说明](工具使用说明.md)，现有测试的连接方式见 [test_mcp_tools.py](../tests/test_mcp_tools.py)。
+
+## 给业务设置页的接口
+
+以下是同步 Python 宿主接口。异步 Web 路由可在线程池中调用它们。每个 Worker 会话持有一个管理器，业务层保存每项服务的配置，重启时逐项恢复。用户提交的 HTTP 地址由宿主按项目的网络访问范围审核；本地启动命令和认证环境变量映射由可信宿主配置。对外提供表单时，只将用户有权选择的端点和凭据绑定到对应项目。
+
+```python
+from agent_org.harness.mcp.client import MCPServices, ServiceSelection, test_connection
+from agent_org.harness.tools.adapter import ToolAdapter
+
+adapter = ToolAdapter()
+services = MCPServices(adapter)
+draft = {
+    "id": "quotes",
+    "endpoint": {"transport": "streamable-http", "url": "https://quotes.example/mcp"},
+}
+config = ServiceSelection.model_validate(draft)
+probe = test_connection(config)
+if probe.state == "connected":
+    # 设置页展示 probe.catalog；用勾选的远端原名提交本服务的完整选择。
+    saved = {**draft, "enabled": True, "tools": ["get_quote"]}
+    status = services.configure(ServiceSelection.model_validate(saved))
+    # 此时将同一个 adapter 交给 Worker。可用 statuses() 刷新服务状态与目录。
+    rows = [service.model_dump(mode="json") for service in services.statuses()]
+    # 去掉某个工具时提交剩余名称；空列表表示服务保持连接，工具全部关闭。
+    services.configure(ServiceSelection.model_validate({**saved, "tools": []}))
+    # 关闭整项服务会断开连接；下面的配置保留勾选项供下次启用。
+    services.configure(ServiceSelection.model_validate({**saved, "enabled": False}))
+adapter.close()
+```
+
+| 接口或字段 | 业务语义 |
+|---|---|
+| `test_connection(config)` | 建立临时连接、握手、逐页列举工具并释放资源。测试不发布工具，也不调用任何业务工具。读取 `state` 和 `error` 可区分成功与出错阶段 |
+| `services.configure(config)` | 以 `id` 更新**一项服务**；其他服务保持各自选择。默认 `enabled=false`，`tools=[]`。启用后只发布原名出现在所选集合、当前目录可用且符合会话授权的工具 |
+| `services.statuses()` | 返回本会话每项已配置服务的 `id/state/selected/catalog/error`。目录项包含远端原名、公开名、用途、输入 Schema 及 `issue`。有 `issue` 的项应在界面标为不可启用。关闭时可保留最近的目录，重新探测可取得实时目录 |
+| 保存与恢复 | 宿主保存 `config.model_dump(mode="json")`，新会话用 `ServiceSelection.model_validate(saved)` 并调用 `configure`。失败后可显式重新应用配置。服务端新增的工具默认未选中 |
+
+HTTP 认证示例为 `"headers_from_env": {"Authorization": "QUOTES_AUTH_HEADER"}`，该变量的值应是完整请求头值。本地进程配置示例为 `{"transport": "stdio", "command": "python", "args": ["-m", "quote_service"]}`，可通过 `env_from_host` 列出需要额外传入的宿主环境变量名。握手、目录发现和业务调用期限在[项目运行配置](../src/agent_org/harness/configuration.py)中调整。
 
 ## 路线选择
 
@@ -31,28 +69,28 @@ DSH 的 MCP 客户端采用第一条路线。它读取远端工具的 `inputSche
 4. **适配器分派。** 用该轮快照验证参数，并在发送前复核授权。框架提取自己的 `purpose`，客户端调用 `call_tool("get_quote", {"quote_id":"Q-17"})`。服务地址、凭据和远端工具名都由注册记录确定。
 5. **结果回到原调用。** 保留 `isError`、`structuredContent` 和支持的内容块，将结果关联到 Worker 原来的工具调用 ID。若业务结果带下一页游标，Worker 按原工具的 Schema 续读。此游标与发现工具时的目录分页游标各自独立。[MCP 工具协议](https://modelcontextprotocol.io/specification/2025-11-25/server/tools)
 
-## 要改哪些代码
+## 实现位置
 
-| 位置 | 建议改动 |
+| 位置 | 当前职责 |
 |---|---|
-| `src/agent_org/harness/mcp/client.py`（拟新增） | 管理 SDK 连接、握手、分页发现、远端调用和关闭。本机项目环境已核对 MCP Python SDK 1.30.0，提供 `stdio_client`、`streamable_http_client` 和 `ClientSession` |
+| [mcp/client.py](../src/agent_org/harness/mcp/client.py) | 管理连接、握手、分页发现、勾选、远端调用和关闭。SDK 提供 `stdio_client`、`streamable_http_client` 和 `ClientSession` |
 | [tools/contracts.py](../src/agent_org/harness/tools/contracts.py) 和 [tools/schema.py](../src/agent_org/harness/tools/schema.py) | 让工具定义能携带显式 Schema 和同步分派入口。本地函数继续从签名生成 Schema；远端工具保留原始对象、数组、枚举、必填项及字段描述。从通用 `**kwargs` 签名反推会丢失这些信息 |
 | [tools/extensions.py](../src/agent_org/harness/tools/extensions.py) 和 [tools/adapter.py](../src/agent_org/harness/tools/adapter.py) | 复用输入扩展、插件启停、快照和调用准入。区分远端原始 Schema 与追加了会话字段的发布 Schema。如果上游已有业务字段 `purpose`，首版报告冲突并跳过该工具，避免覆盖或误删业务值 |
-| [agent_loop/loop.py](../src/agent_org/harness/agent_loop/loop.py) 和 [model/protocol_model.py](../src/agent_org/harness/model/protocol_model.py) | 初始化绑定与每轮刷新都从当前工具定义生成模型请求和校验视图。模型适配器已支持字典形式的工具定义。严格模式先解码模型参数，再按业务约束验证并发送；遇到无法等价表达的 Schema 时，给出具体字段和原因 |
-| [tools/plugins.py](../src/agent_org/harness/tools/plugins.py) 和 [configuration.py](../src/agent_org/harness/configuration.py) | 由会话插件持有连接，沿用宿主的取消、资源清理和插件授权入口。超时、并发上限及连接重试参数集中到项目配置；服务地址、启动命令和凭据引用属于宿主的服务配置 |
+| [agent_loop/loop.py](../src/agent_org/harness/agent_loop/loop.py) 和 [model/protocol_model.py](../src/agent_org/harness/model/protocol_model.py) | 初始化和每轮刷新都从当前工具定义生成模型请求和校验视图。远端工具复用原有的严格参数编解码能力；严格传输面向声明好的顶层字段，依赖任意顶层附加键的服务应使用普通模式 |
+| [mcp/remote_tools.py](../src/agent_org/harness/mcp/remote_tools.py) 和 [configuration.py](../src/agent_org/harness/configuration.py) | 目录项保存远端名称、字段约束及不支持原因。会话管理器持有连接，适配器关闭时回收。探测与调用期限集中在项目配置；服务地址、命令和凭据引用由宿主提供 |
 
-**同步与异步的接缝。** 当前工具入口要求同步函数，而 MCP SDK 的连接跨多次异步调用存活。建议由会话持有一个后台事件循环，每条连接由同一个异步任务进入和退出 SDK 上下文。同步工具入口把请求提交给该循环，已有 Worker 执行线程等待对应结果。关停先停止接单、通知在途调用取消，再由连接所有者释放流、会话和子进程。每次调用单独创建事件循环会破坏连接复用和清理顺序。
+**连接生命周期。** 每个管理器持有一个后台事件循环，每条连接由同一个异步任务进入和退出 SDK 上下文。同步工具入口把请求提交给该循环。关闭服务时取消本地在途调用并回收连接；远端操作可能已经执行，其结果需单独核实。
 
 **会话与授权。** 会话启动或宿主批准挂载时才连接。stdio 从宿主配置启动本地进程；云端服务使用 Streamable HTTP 和宿主提供的认证信息。模型参数不提供任意地址、命令或认证头入口。Worker 导入第三方工具的授权与入站 MCP Server 对外发布工具的授权分别配置，避免一次挂载把能力意外转授给另一个客户端。[MCP 传输规范](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports)
 
 ## 首版范围与故障处理
 
-建议先用一个隔离的 stdio 报价服务打通完整路径，再用同一套用例验证 Streamable HTTP。如果第一个真实接入方只有云端 URL，可对调两个传输的交付顺序。第一阶段交付文本、结构化结果和可识别的错误；图片等其他内容块应显式报告当前支持情况，后续再接入现有模型图片通道。
+首版支持两种传输，返回文本块、结构化结果和工具错误。图片等其他内容块返回 `MCP_CONTENT_UNSUPPORTED`。本地支持的输入约束包括明确的对象字段、嵌套对象、数组、枚举及非递归的本地类型引用。不兼容的约束、重复的公开名和保留字段冲突在目录中标注原因。入站服务端不会转发 Worker 导入的工具。
 
 | 情况 | 预期行为 |
 |---|---|
 | 服务不可达或初始化失败 | 只标记该服务不可用，本地工具和其他服务继续工作。诊断记录包含服务标识和失败阶段 |
-| 工具目录变化或授权撤销 | 收到列表变化通知后重新分页发现，完整校验后一次替换该服务的目录。新增工具从下一轮可见，已撤销或换版的工具在实际发送前拒绝旧快照调用 |
+| 工具目录变化或授权撤销 | 收到目录变化通知后，刷新期间暂时撤下该服务的工具。读完所有页后一次发布符合当前选择的新目录；旧快照调用在本地被拒绝 |
 | 参数不合规、业务失败 | 入参错误在本地给出字段路径。远端 `isError=true` 的结果按工具错误交给原调用方，分别统计参数拒绝、权限拒绝和传输故障 |
 | 请求发送后断线、超时或取消 | 标记结果未知，保留调用关联。重连可以重做握手和发现；原业务动作不自动重放，特别是发送、写入等有副作用的操作 |
 | Worker 重启 | 从宿主已保存的服务选择和当前授权重建连接与快照。需要确认上一次写操作是否成功时，按远端提供的回执或查询接口核实 |

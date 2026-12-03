@@ -10,6 +10,7 @@ from functools import wraps
 import inspect
 from threading import RLock
 from typing import Any, Callable, get_type_hints
+from weakref import WeakValueDictionary
 
 from ..context.messages import ToolCall, ToolMessage
 
@@ -113,7 +114,8 @@ call; it can validate business state, record results, or reject before execution
         self.required, self.annotation = required, annotation
         self.applies_to, self.operations, self.around = applies_to, operations, around
         self.description, self.error_code = description, error_code
-        self._cache = {}
+        # 在途快照持有包装函数；目录更新后允许旧函数及其远端连接被回收。
+        self._cache = WeakValueDictionary()
 
     def tools(self, functions):
         return [self.decorate(function) if self.applies_to(function) else function
@@ -124,8 +126,9 @@ call; it can validate business state, record results, or reject before execution
         if self.id in installed:
             return function
         key = id(function)
-        if key in self._cache:
-            return self._cache[key]
+        cached = self._cache.get(key)
+        if cached is not None:
+            return cached
         signature = inspect.signature(function)
         from .operation_contracts import operation_schemas
         contracts = operation_schemas(function) or {}

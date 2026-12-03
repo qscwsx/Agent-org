@@ -3,7 +3,7 @@ from copy import deepcopy
 from .operation_contracts import operation_schemas
 import inspect
 import types
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Annotated, Any, Literal, Union, get_args, get_origin, get_type_hints
 
 
@@ -33,7 +33,23 @@ def annotation_schema(annotation):
                      type(None): 'null'}.get(annotation, 'string')}
 
 
-def function_to_tool(function):
+def function_to_tool(function: Callable[..., object]) -> dict[str, object]:
+    '''发布本地或代理函数的定义。示例：function_to_tool(read)["function"]["parameters"]。'''
+    # 远端代理的 Python 签名仅负责转发，模型和本地校验共用服务端发布的字段约束。
+    explicit = getattr(function, 'mcp_input_schema', None)
+    if explicit is not None:
+        parameters = deepcopy(explicit)
+        for item in getattr(function, 'tool_input_extensions', {}).values():
+            field = item['field']
+            if field in parameters.get('properties', {}):
+                raise ValueError('TOOL_EXTENSION_FIELD_COLLISION: ' + field)
+            parameters.setdefault('properties', {})[field] = deepcopy(item['schema'])
+            if item['required']:
+                parameters.setdefault('required', []).append(field)
+        return {'type': 'function', 'function': {
+            'name': function.__name__, 'description': inspect.getdoc(function) or '',
+            'parameters': parameters,
+        }}
     signature = inspect.signature(function)
     try:
         hints = get_type_hints(function, include_extras=True)

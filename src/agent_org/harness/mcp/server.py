@@ -3,6 +3,7 @@
 import asyncio
 from base64 import b64encode
 from contextlib import redirect_stdout, suppress
+from dataclasses import replace
 import json
 import sys
 from typing import TextIO
@@ -17,7 +18,7 @@ from ..context.messages import ToolCall
 from ..log import record
 from ..model.browser_paths import resolve_screenshot_reference
 from ..model.image_base64 import read_image
-from ..tools.adapter import ToolAdapter
+from ..tools.adapter import ToolAdapter, ToolSnapshot
 from ..tools.documentation import render_documentation
 from ..tools.presentation import PurposeExtension
 
@@ -39,11 +40,17 @@ class AdapterMCPServer:
         # 适配器校验参数并提供字段路径，保持 MCP 和 Worker 的拒绝原因一致。
         self.server.call_tool(validate_input=False)(self.call_tool)
 
+    def _published_snapshot(self) -> ToolSnapshot:
+        '''出站连接的会话授权仅供 Worker 使用。示例：列举与执行共用此入站视图。'''
+        snapshot = self.adapter.snapshot()
+        specs = tuple(spec for spec in snapshot.specs if not spec.outbound_only)
+        return replace(snapshot, specs=specs)
+
     async def list_tools(self) -> list[types.Tool]:
         '''读取目前启用的工具和字段说明。示例：await server.list_tools()。'''
         if self.adapter.closed:
             return []
-        snapshot = self.adapter.snapshot()
+        snapshot = self._published_snapshot()
         definitions = [spec.model_schema()["function"] for spec in snapshot.specs]
         schemas = {item["name"]: item["parameters"] for item in definitions}
         tools: list[types.Tool] = []
@@ -61,7 +68,9 @@ class AdapterMCPServer:
     def _execute(self, name: str, arguments: dict[str, object]) -> types.CallToolResult:
         '''执行一次调用并保留结构化结果。示例：_execute("skill", args)。'''
         call = ToolCall("mcp_" + uuid4().hex, name, arguments)
-        message, = self.adapter.execute_tool_calls([call], parallel=False)
+        message, = self.adapter.execute_tool_calls(
+            [call], parallel=False, snapshot=self._published_snapshot(),
+        )
         value = message.content
         text = value if isinstance(value, str) else json.dumps(
             value, ensure_ascii=False, allow_nan=False,

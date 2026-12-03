@@ -35,6 +35,8 @@ class ToolSpec:
     function: Callable
     instructions: str = ''
     requires_tools: tuple[str, ...] = ()
+    # 宿主导入的工具只能供该会话使用；包装函数和快照转换均保留此授权范围。
+    outbound_only: bool = False
 
     def __post_init__(self) -> None:
         '''校验发布元数据；示例：ToolSpec('example.echo', echo)。'''

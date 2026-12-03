@@ -1,4 +1,4 @@
-"""Agent-org 的运行参数。时间单位为秒，输出上限的单位为 token。"""
+'''Agent-org 的运行参数。时间单位为秒，输出上限的单位为 token。'''
 import math
 import os
 
@@ -26,6 +26,9 @@ PLUGIN_TOOL_WORKERS = 3
 EXPLICIT_TOOL_WORKERS = 1
 CONTROL_TOOL_WORKERS = 2
 EXECUTION_MAX_ACTIVE = 3
+# MCP 建连及完整目录发现的总期限，以及单次远端业务调用的期限（秒）。
+MCP_DISCOVERY_TIMEOUT_SECONDS: float = 15.0
+MCP_CALL_TIMEOUT_SECONDS: float = 60.0
 
 
 def _value(name, alias=None):
