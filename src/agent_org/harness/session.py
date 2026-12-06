@@ -12,7 +12,7 @@ from uuid import uuid4
 
 from .agent_loop.loop import AgentLoop
 from .context.history import MessageHistory
-from .context.messages import AssistantMessage, ToolMessage, SystemMessage, UserMessage, message_record
+from .context.messages import AssistantMessage, ToolCall, ToolMessage, SystemMessage, UserMessage, message_record
 from .context.recovery import load_records
 from .context.policy import ContextPolicy, ContextTurn
 from .context.plugins import ContextBinding
@@ -54,9 +54,15 @@ class ConversationSession:
         self.context_binding: ContextBinding | None = None
         self.context_facts: Callable[[], dict[str, object]] | None = None
         self._maintenance_cancel: Event | None = None
+        self._bound_adapter: ToolAdapter | None = None
+        self._sandbox_agent: str | None = None
+        self._sandbox_task: tuple[str, str] | None = None
 
     @classmethod
-    def restore(cls, system_prompt, output_path):
+    def restore(
+        cls, system_prompt: str, output_path: Path, *, adapter: ToolAdapter | None = None,
+    ) -> ConversationSession:
+        '''从检查点恢复，可显式关联已核实的沙箱。示例：restore(prompt, path, adapter=adapter)。'''
         session = cls(system_prompt, output_path)
         try:
             messages, saved = load_records(session.output_path)
@@ -73,10 +79,43 @@ class ConversationSession:
                     if isinstance(query, str) and isinstance(message.content, str) and not message.content.startswith('[Sandbox Skill: documentation only.'):
                         session.active_skills.add(query.strip())
             session.usage = saved.get('usage')
-            session._settle_tool_results()
+            session._sandbox_agent = saved.get('sandbox_agent')
+            if 'sandbox_task' in saved:
+                project, task = saved['sandbox_task']
+                session._sandbox_task = (project, task)
+            session._bound_adapter = adapter
+            if adapter is not None and session._sandbox_agent is not None:
+                session._sandbox_adapter(adapter)
+            session._settle_tool_results(adapter, defer_sandbox=adapter is None)
         except Exception as exc:
             raise SessionStateError('会话记录无法恢复，原文件已保留，请检查记录完整性。') from exc
         return session
+
+    def _sandbox_adapter(self, adapter: ToolAdapter | None) -> ToolAdapter:
+        '''核对可信控制操作的对象。示例：pause() 默认访问本会话上次使用的适配器。'''
+        selected = adapter or self._bound_adapter
+        if selected is None or selected.sandbox_tools is None:
+            raise SessionStateError('会话尚未绑定沙箱')
+        if self._sandbox_agent is not None and selected.sandbox_tools.agent_id != self._sandbox_agent:
+            raise SessionStateError('沙箱绑定属于另一个 Agent')
+        binding = selected.sandbox_tools.session.binding
+        if self._sandbox_task is not None and self._sandbox_task != (binding.project_id, binding.task_id):
+            raise SessionStateError('沙箱绑定属于另一事项')
+        return selected
+
+    def pause(self, *, adapter: ToolAdapter | None = None) -> str:
+        '''请求用户主动暂停，已启动作业保留在后台。示例：conversation.pause()。'''
+        return self._sandbox_adapter(adapter).sandbox_tools.session.pause()
+
+    def resume(self, *, adapter: ToolAdapter | None = None) -> None:
+        '''用户主动恢复当前已确认绑定。示例：conversation.resume(adapter=rebound_adapter)。'''
+        self._sandbox_adapter(adapter).sandbox_tools.session.resume()
+
+    def interject(self, text: str, *, adapter: ToolAdapter | None = None) -> None:
+        '''保存一条用户提示并解除前台等待。示例：conversation.interject('报价统一按含税口径')。'''
+        bound = self._sandbox_adapter(adapter).sandbox_tools
+        bound.ledger.enqueue_user(text)
+        bound.session.interrupt_wait()
 
     def request_cancel(self):
         with self._active_lock:
@@ -124,25 +163,37 @@ class ConversationSession:
         finally:
             self._turn_lock.release()
 
-    def _settle_tool_results(self):
-        # Cancellation can land after a complete tool-call message is saved but
-        # before dispatch. Supply explicit cancellation results, never run it again.
-        pending = {}
+    def _settle_tool_results(
+        self, adapter: ToolAdapter | None = None, *, defer_sandbox: bool = False,
+    ) -> None:
+        '''在原生协议要求的位置补齐未配对回执。示例：重启后依据原调用记录，不重放启动。'''
+        # 普通工具保留原有中断语义。沙箱工具只能根据可信意图或原作业回执判断。
+        from .sandbox_tools import OPERATIONS
+
+        bound = getattr(adapter, 'sandbox_tools', None)
+        pending: dict[str, ToolCall] = {}
         repaired = []
+
+        def settle() -> None:
+            '''补齐同一助手批次。示例：挂起的 powershell 与同时完成的文件结果分别配对。'''
+            for call in pending.values():
+                if call.name in OPERATIONS and bound is not None:
+                    repaired.append(bound.recovered(call))
+                elif call.name not in OPERATIONS or not defer_sandbox:
+                    repaired.append(ToolMessage(call.id, {
+                        'success': False, 'status': 'cancelled', 'error': {'code': 'TASK_CANCELLED'},
+                    }))
+            pending.clear()
+
         for message in self.history:
             if not isinstance(message, ToolMessage) and pending:
-                for call_id in pending:
-                    repaired.append(ToolMessage(call_id, {"success": False,
-                        "status": "cancelled", "error": {"code": "TASK_CANCELLED"}}))
-                pending.clear()
+                settle()
             repaired.append(message)
             if isinstance(message, AssistantMessage):
                 pending.update({call.id: call for call in message.tool_calls})
             elif isinstance(message, ToolMessage):
                 pending.pop(message.tool_call_id, None)
-        for call_id in pending:
-            repaired.append(ToolMessage(call_id, {"success": False,
-                "status": "cancelled", "error": {"code": "TASK_CANCELLED"}}))
+        settle()
         self.history.messages[:] = repaired
 
     def checkpoint(self, status):
@@ -151,6 +202,10 @@ class ConversationSession:
         data = {"version": 1, "status": status, "active_skills": sorted(self.active_skills), "usage": self.usage,
                 "journal_bytes": self.output_path.stat().st_size if self.output_path.exists() else 0,
                 "messages": [message_record(m) for m in self.history]}
+        if self._sandbox_agent is not None:
+            data['sandbox_agent'] = self._sandbox_agent
+        if self._sandbox_task is not None:
+            data['sandbox_task'] = self._sandbox_task
         pending = path.with_suffix('.pending')
         pending.write_text(json.dumps(data, ensure_ascii=False, default=str), encoding='utf-8')
         pending.replace(path)
@@ -174,17 +229,29 @@ class ConversationSession:
         '''
         if not self._turn_lock.acquire(blocking=False):
             raise RuntimeError('Previous conversation turn has not exited')
+        if self._sandbox_agent is not None:
+            try:
+                self._sandbox_adapter(adapter)
+            except BaseException:
+                self._turn_lock.release()
+                raise
         status = 'failed'
         request_history = None
         prior_count = 0
         context_policy = self.context_policy
         context_scope = ExitStack()
         try:
+            bound = getattr(adapter, 'sandbox_tools', None)
+            if bound is not None:
+                self._sandbox_agent = bound.agent_id
+                self._sandbox_task = (bound.session.binding.project_id, bound.session.binding.task_id)
+                self._bound_adapter = adapter
+                context_scope.enter_context(bound.session.dispatch_scope())
             if self.context_binding is not None:
                 if self.context_binding.closed or self.context_binding.cleanup_error is not None:
                     raise SessionStateError('上下文插件资源已关闭或清理失败')
                 self.context_binding.context.cancel.clear()
-            self._settle_tool_results()
+            self._settle_tool_results(adapter)
             # 只保留宿主公开的只读事实出口，维护操作无需重建工具或访问任务内部对象。
             self.context_facts = adapter.context_facts
             capabilities = getattr(model, 'capabilities', None)
@@ -264,7 +331,7 @@ class ConversationSession:
                     self.history.messages.extend(request_history.messages[prior_count:])
                     # 持久化当前激活集合，撤销的 Skill 不能在恢复时被旧并集重新激活。
                     self.active_skills = set(adapter.active_skill_ids)
-                self._settle_tool_results()
+                self._settle_tool_results(adapter)
                 try:
                     self.checkpoint(status)
                 except Exception as exc:

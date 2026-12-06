@@ -1,29 +1,40 @@
 '''使用独立异步任务将网络流转换为同步迭代器，统一超时、背压和取消。'''
 
 import asyncio
+from collections.abc import AsyncIterator, Awaitable, Callable
 from queue import Empty, Full, Queue
 from threading import Event, Lock, Thread
 from contextvars import copy_context
 from time import monotonic
 
-from openai import AsyncOpenAI
+from openai import AsyncOpenAI, AsyncStream
 from . import stream_policy
+from .. import configuration as cfg
 from agent_org.harness.configuration import env_seconds
 
 
 class CancellableStream:
-    def __init__(self, options: dict, request: dict, *, client_factory=AsyncOpenAI, on_request_sent=None, on_request_error=None,
-                 first_chunk_timeout=None, idle_chunk_timeout=None, close_timeout=None, receiver=None,
-                 create_stream=None):
-        # The shared AgentLoop owns the total request budget. SDK retries would
-        # multiply three attempts into up to nine upstream requests.
+    '''把异步模型流转成可中断的迭代器。例如遍历 CancellableStream(options, request) 后 close()。'''
+
+    def __init__(
+        self, options: dict[str, object], request: dict[str, object], *,
+        client_factory: Callable[..., AsyncOpenAI] = AsyncOpenAI,
+        on_request_sent: Callable[[dict[str, object]], None] | None = None,
+        on_request_error: Callable[[Exception], None] | None = None,
+        first_chunk_timeout: float | None = None, idle_chunk_timeout: float | None = None,
+        close_timeout: float | None = None, receiver: Callable[[], AsyncIterator[object]] | None = None,
+        create_stream: Callable[[AsyncOpenAI, dict[str, object]],
+                                Awaitable[tuple[AsyncStream, dict[str, object]]]] | None = None,
+    ) -> None:
+        '''配置流式请求。例如传 receiver 可读取记录回放，省略各超时时从统一配置读取。'''
+        # 总重试次数由 AgentLoop 管理，SDK 层不再叠加重试。
         self._options, self._request = {**options, 'max_retries': 0}, request
         self._on_request_sent = on_request_sent
         self._on_request_error = on_request_error
         self._client_factory = client_factory
         self._receiver = receiver
         self._create_stream = create_stream
-        self._queue = Queue(maxsize=8)
+        self._queue = Queue(maxsize=cfg.STREAM_QUEUE_CHUNKS)
         self._cancelled, self._done = Event(), Event()
         self._lock = Lock()
         self._loop = self._task = self._thread = None
@@ -39,7 +50,8 @@ class CancellableStream:
     def __iter__(self):
         return self
 
-    def __next__(self):
+    def __next__(self) -> object:
+        '''返回一段模型流或在取消后结束。例如 next(stream)。'''
         # Count time spent waiting for HTTP, not time the caller spends logging,
         # rendering or executing tools. Empty chunks do not reset this budget.
         started = monotonic()
@@ -49,7 +61,8 @@ class CancellableStream:
                 self._thread.start()
         while not self._cancelled.is_set():
             try:
-                chunk = self._queue.get(timeout=min(0.05, max(0, self._remaining)))
+                interval = min(cfg.STREAM_CANCEL_CHECK_SECONDS, max(0, self._remaining))
+                chunk = self._queue.get(timeout=interval)
             except Empty:
                 if self._done.is_set():
                     if self._error is not None:
@@ -109,7 +122,7 @@ class CancellableStream:
                 self._queue.put_nowait(chunk)
                 break
             except Full:
-                await asyncio.sleep(0.01)
+                await asyncio.sleep(cfg.STREAM_BACKPRESSURE_RETRY_SECONDS)
 
     def _worker(self):
         try:

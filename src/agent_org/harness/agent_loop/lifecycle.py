@@ -1,50 +1,89 @@
-"""Optional execution hooks. The loop knows no task or sandbox state."""
-from contextlib import contextmanager
-from functools import wraps
-from typing import Protocol
+'''管理可选的请求投递回调和宿主提供的回合执行作用域。'''
+from __future__ import annotations
 
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager, nullcontext
+from functools import wraps
+from pathlib import Path
+from typing import TYPE_CHECKING, Protocol, cast
+
+from ..context.history import MessageHistory
+from ..context.messages import AssistantMessage, ToolMessage, UserMessage
+
+if TYPE_CHECKING:
+    from .loop import AgentLoop
+    from ..model.base import ModelAdapter
 
 class RequestDelivery(Protocol):
-    def append_pending(self, history, path): ...
-    def included_in_request(self): ...
-    def decorate_results(self, results): ...
+    '''已有插件的可选投递契约。例如 AgentLifecycle(delivery) 转发真实请求回执。'''
+
+    def append_pending(self, history: MessageHistory, path: Path) -> None:
+        '''将待投递内容加入请求历史。例如在 before_request 时调用。'''
+        ...
+
+    def included_in_request(self, receipt: Mapping[str, object]) -> None:
+        '''确认请求中的实际消息。例如 SDK 响应建立后调用。'''
+        ...
+
+    def decorate_results(self, results: Sequence[ToolMessage]) -> None:
+        '''在历史结算前处理原工具结果。例如 decorate_results([result])。'''
+        ...
 
 
 class AgentLifecycle:
-    def __init__(self, delivery: RequestDelivery | None = None):
+    '''为 Agent 循环提供可组合的宿主钩子。例如 AgentLifecycle(delivery).before_request(...)。'''
+
+    def __init__(self, delivery: RequestDelivery | None = None) -> None:
+        '''设置可选的请求投递实现。例如 AgentLifecycle() 使用默认生命周期。'''
         self.delivery = delivery
 
     @contextmanager
-    def scope(self, loop, prompt, output_path):
+    def scope(
+        self, loop: AgentLoop, prompt: str | UserMessage, output_path: str | Path | None,
+    ) -> Iterator[str | Path | None]:
+        '''允许宿主指定这次循环的记录位置。例如 with lifecycle.scope(loop, prompt, path)。'''
         yield output_path
 
-    def request_allowed(self):
+    def request_allowed(self) -> bool:
+        '''确认当前步骤仍可请求模型。例如循环发起流请求前调用。'''
         return True
 
-    def completion_text(self):
+    def completion_text(self) -> str | None:
+        '''返回宿主提前结算的文本。例如普通会话返回 None。'''
         return None
 
-    def record_message(self, message, *, interrupted=False):
+    def record_message(self, message: AssistantMessage, *, interrupted: bool = False) -> None:
+        '''可选的助手消息观察点。例如宿主接收已停止的输出时使用 interrupted=True。'''
         pass
 
-    def before_request(self, history, path, model):
+    def before_request(self, history: MessageHistory, path: Path, model: ModelAdapter) -> None:
+        '''绑定一轮的待投递内容及回执。例如模型准备请求前调用。'''
         if self.delivery is not None:
             self.delivery.append_pending(history, path)
             model.on_request_sent = self.delivery.included_in_request
 
-    def after_interruption(self, history, path):
+    def after_interruption(self, history: MessageHistory, path: Path) -> None:
+        '''允许原有服务整理中断后的历史。例如模型流已退出时调用。'''
         if self.delivery is not None:
             self.delivery.append_pending(history, path)
 
-    def decorate_results(self, results):
+    def decorate_results(self, results: Sequence[ToolMessage]) -> None:
+        '''向已有服务转交完整批次。例如工具结果进入历史前调用。'''
         if self.delivery is not None:
             self.delivery.decorate_results(results)
 
 
-def lifecycle_scope(function):
+def lifecycle_scope(function: Callable[..., AssistantMessage]) -> Callable[..., AssistantMessage]:
+    '''为循环方法接入可选沙箱名额与控制边界。例如 @lifecycle_scope 修饰 AgentLoop.run。'''
     @wraps(function)
-    def run(loop, prompt, *args, **kwargs):
-        with loop.lifecycle.scope(loop, prompt, kwargs.get('output_path')) as path:
+    def run(
+        loop: AgentLoop, prompt: str | UserMessage, *args: object, **kwargs: object,
+    ) -> AssistantMessage:
+        '''进入宿主作用域，在退出时归还名额。例如 loop.run('继续', output_path=path)。'''
+        sandbox = getattr(loop.tool_adapter, 'sandbox_tools', None)
+        turn = sandbox.turn(loop) if sandbox is not None else nullcontext()
+        output_path = cast(str | Path | None, kwargs.get('output_path'))
+        with turn, loop.lifecycle.scope(loop, prompt, output_path) as path:
             if path is not None:
                 kwargs['output_path'] = path
             return function(loop, prompt, *args, **kwargs)

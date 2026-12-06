@@ -1,10 +1,12 @@
 '''统一将浏览器和 view_image 工具结果投影为图片输入，不改变历史或压缩图像。'''
 
 import json
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 from .base import ModelAdapter
+from .. import configuration as cfg
 from .image_base64 import image_to_base64
 from .browser_paths import public_browser_result, resolve_screenshot_reference
 
@@ -14,12 +16,17 @@ class ScreenshotInputs:
 
     include_screenshots: bool
     screenshot_directory: Path | None
-    max_request_images: int | None = 50
+    screenshot_reader: Callable[[Path, int], bytes] | None = None
+    max_request_images: int | None = cfg.SCREENSHOT_MAX_REQUEST_IMAGES
     _parse_tool_arguments = staticmethod(ModelAdapter._parse_tool_arguments)
 
     def bind_screenshot_directory(self, directory: str | Path) -> None:
         """绑定可信截图目录；示例：model.bind_screenshot_directory(run_dir)。"""
         self.screenshot_directory = Path(directory)
+
+    def bind_screenshot_reader(self, reader: Callable[[Path, int], bytes] | None) -> None:
+        '''绑定本轮实际读取端口。例如 model.bind_screenshot_reader(session.read_screenshot)。'''
+        self.screenshot_reader = reader
 
     def project_screenshots(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """复用现有截图回传，保留工具批次的配对和顺序。"""
@@ -136,15 +143,16 @@ class ScreenshotInputs:
                         local_path,
                         allowed_directory=self.screenshot_directory,
                         data_url=True,
+                        reader=self.screenshot_reader,
                     )
                 except (OSError, ValueError, SyntaxError, RuntimeError):
                     parts.append(
                         {
                             'type': 'text',
                             'text': (
-                                f'Screenshot {path} from tool call {call_id} was NOT attached: '
-                                'image unavailable or invalid; capture a new PNG/JPEG viewport image '
-                                'below 5 MB and within 6000 x 6000 pixels.'
+                                f'调用 {call_id} 的截图 {path} 未能附入请求。请重新截取 PNG/JPEG，'
+                                f'小于 {cfg.SCREENSHOT_MAX_BYTES} 字节，'
+                                f'宽高分别在 {cfg.SCREENSHOT_MAX_DIMENSION} 像素以内。'
                             ),
                         }
                     )

@@ -68,7 +68,7 @@ class ProtocolModel(ScreenshotInputs, ModelAdapter):
         self.capabilities = ModelCapabilities(protocol, images=images, screenshots=images)
         self.supports_user_images = images
         self.include_screenshots = images
-        self.max_request_images = None
+        self.max_request_images = configuration.PROTOCOL_MAX_REQUEST_IMAGES
         self.screenshot_directory = None
         self.pdf_inputs_enabled = False
         self.context_window = context_window

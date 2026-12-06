@@ -9,13 +9,13 @@ import sys
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from agent_org.harness.log import record, observed, LogWriteError
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from pathlib import Path
 from threading import Event, RLock
-from typing import Any
+from typing import Any, TYPE_CHECKING
 from uuid import uuid4
 
 from .. import configuration
@@ -29,8 +29,21 @@ from .documentation import render_documentation
 from .catalog import plugin_documents, manifest_from_document, plugin_enabled
 from .plugins import ToolPluginManifest
 
+if TYPE_CHECKING:
+    from agent_org.sandbox import SandboxSession
+    from ..sandbox_tools import SandboxTools
+
 
 DEFAULT_SKILLS_DIRECTORY: Path = Path(__file__).resolve().parents[4] / "tools"
+
+
+def diagnostic_arguments(call: ToolCall) -> dict[str, object] | str:
+    '''为诊断日志遮蔽标准输入，原生调用仍按原值执行。例如 diagnostic_arguments(stdin_call)。'''
+    if call.name != 'write_stdin':
+        return call.arguments
+    if isinstance(call.arguments, str):
+        return '[已省略未解析的输入]'
+    return {**call.arguments, 'input': '[已省略输入正文]'}
 
 
 @dataclass(frozen=True)
@@ -67,6 +80,7 @@ class ToolSnapshot:
     specs: tuple[ToolSpec, ...]
     skills: tuple[SkillSpec, ...] = ()
     catalog: tuple[tuple[str, str], ...] = ()
+    environment: str = ''
 
     @property
     def functions(self):
@@ -83,6 +97,8 @@ class ToolSnapshot:
             if missing:
                 raise ValueError('TOOL_DEPENDENCY_MISSING: ' + spec.name + ': ' + ', '.join(sorted(missing)))
         sections = ['## 本轮已启用的工具与 Skill\n仅本轮 API tools 中的工具可调用，历史说明不代表当前授权。']
+        if self.environment:
+            sections.append(self.environment)
         if strict:
             sections.append('当前为严格参数模式：声明字段须列全；未使用的可选字段用 null。下列示例已转换为本轮格式。')
         for spec in self.specs:
@@ -103,6 +119,9 @@ class ToolAdapter:
     indexed without importing their Python modules or reading Skill contents.
     Pass get_tools() to the model adapter's bind_tools() for schema generation.
     """
+
+    # 没有显式宿主绑定的旧 Worker 及入站 MCP 沿用原有工具目录。
+    sandbox_tools: SandboxTools | None = None
 
     # 校验并发度和插件目录，加载 common 工具并索引可选插件。
     def __init__(
@@ -279,6 +298,42 @@ class ToolAdapter:
             if interrupt is not None:
                 self._interruptors.add(interrupt)
                 self._cleanup.callback(self._interruptors.discard, interrupt)
+
+    def bind_sandbox(
+        self, session: SandboxSession, *, publish_to_mcp: bool = False,
+    ) -> SandboxTools:
+        '''为当前适配器发布获准的本机工具。示例：adapter.bind_sandbox(manager.open_session(binding))。
+
+        专用入站 MCP 连接由宿主显式传入 publish_to_mcp=True。重新绑定须先确认旧会话关闭。
+        '''
+        from ..sandbox_tools import SandboxTools
+
+        with self._lock:
+            if self.closed:
+                raise ValueError('TOOL_ADAPTER_CLOSED')
+            if self.sandbox_tools is not None:
+                if not self.sandbox_tools.session.closed:
+                    raise ValueError('SANDBOX_ALREADY_BOUND')
+                self.sandbox_tools.close()
+                self.sandbox_tools = None
+            bound = SandboxTools(session)
+            bound.install(self, DEFAULT_SKILLS_DIRECTORY / 'sandbox', publish_to_mcp=publish_to_mcp,
+                          allowed=self._remote_allowed, transforms=self._remote_transforms)
+            self.sandbox_tools = bound
+            # 同一适配器可在用户暂停后换代。只注册一份当前绑定的回调，避免持有所有旧会话。
+            if self._interrupt_sandbox not in self._interruptors:
+                self.add_cleanup(self._close_sandbox, interrupt=self._interrupt_sandbox)
+            return bound
+
+    def _interrupt_sandbox(self) -> None:
+        '''通知当前绑定解除前台等待。例如当前 Agent 取消模型回合时调用。'''
+        if self.sandbox_tools is not None:
+            self.sandbox_tools.interrupt()
+
+    def _close_sandbox(self) -> None:
+        '''释放最后发布的沙箱工具与资源。例如 adapter.close() 会触发此回调。'''
+        if self.sandbox_tools is not None:
+            self.sandbox_tools.close()
 
     def release_skill_tools(self, bindings):
         """Revoke only the supplied host bindings and their activated functions."""
@@ -607,18 +662,27 @@ class ToolAdapter:
                 self._remote_transforms += (transform,)
 
     def get_tools(self) -> list[Callable[..., Any]]:
-        """Return a function-list snapshot for the model adapter, not schemas."""
+        '''返回本次真实可用的函数。例如实际派发前再次核对旧请求是否已被撤权。'''
         with self._lock:
-            functions = [spec.function for spec in self.registry.specs()
-                         if spec.name not in self._disabled_tools]
+            facts = self.sandbox_tools.description() if self.sandbox_tools is not None else None
+            return self._tools_for(facts)
+
+    def _tools_for(self, facts: dict[str, object] | None) -> list[Callable[..., Any]]:
+        '''使用同一份能力事实筛选目录。例如 snapshot 同步构建模型说明和函数清单。'''
+        functions = [
+            spec.function for spec in self.registry.specs() if spec.name not in self._disabled_tools
+            and (facts is None or self.sandbox_tools.allowed(spec.name, facts))
+        ]
         policy = getattr(self, 'execution_policy', None)
         if policy is not None and getattr(policy, 'id', None) not in self.extensions:
             functions = policy.tools(functions)
         return self.extensions.tools(functions)
 
-    def snapshot(self):
-        """Keep model descriptions and execution on the same admitted functions."""
+    def snapshot(self) -> ToolSnapshot:
+        '''生成一次模型请求与原调用批次共同使用的快照。例如 adapter.snapshot().instructions()。'''
         with self._lock:
+            facts = self.sandbox_tools.description() if self.sandbox_tools is not None else None
+            functions = self._tools_for(facts) if facts is not None else self.get_tools()
             specs = {spec.name: spec for spec in self.registry.specs()}
             for row in self._plugins.values():
                 members = set(row.eager_names)
@@ -626,9 +690,18 @@ class ToolAdapter:
                     raise ValueError('PLUGIN_REGISTRATION_INCOMPLETE: ' + row.manifest.id)
             snapshot = ToolSnapshot(self, tuple(
                 specs[function.__name__].with_function(function) if function.__name__ in specs
-                else tool_spec(function) for function in self.get_tools()),
+                else tool_spec(function) for function in functions),
                 tuple(skill for skill in self._loaded_skills.values() if self._skill_enabled(skill.id)),
                 tuple((item['id'], item['description']) for item in self.get_skill_descriptions()))
+            if facts is not None:
+                visible = {spec.name for spec in snapshot.specs}
+                # 截图也使用当前绑定的授权。普通 Worker 的截图上下文不能借入站 MCP 共享。
+                projected = tuple(
+                    replace(spec, outbound_only=True) if spec.name == 'view_image'
+                    and not self.sandbox_tools.publish_to_mcp else spec for spec in snapshot.specs
+                )
+                snapshot = replace(snapshot, specs=projected,
+                                   environment=self.sandbox_tools.model_description(facts, visible))
             snapshot.instructions()
             return snapshot
 
@@ -776,6 +849,12 @@ class ToolAdapter:
         if snapshot.owner is not self:
             raise ValueError('TOOL_SNAPSHOT_OWNER_MISMATCH')
         functions = {function.__name__: function for function in snapshot.functions}
+        sandbox = self.sandbox_tools
+        conditions = {}
+        if sandbox is not None and any(call.name == 'write_file' for call in calls):
+            current = {function.__name__ for function in self.get_tools()}
+            conditions = sandbox.freeze(calls, current & functions.keys())
+        quiet_in_batch: dict[str, int] = {}
         schemas = snapshot.schemas()
         has_barrier = any(
             getattr(functions.get(call.name), "scheduling_barrier", False)
@@ -820,7 +899,9 @@ class ToolAdapter:
                 policy = getattr(self, 'execution_policy', None)
                 if policy is not None and getattr(policy, 'id', None) not in self.extensions:
                     execute = lambda current, selected: policy.dispatch(current, selected, self._execute_call, cancelled=self.closed)
-                return self.extensions.dispatch(call, registry, execute, cancelled=self.closed)
+                scope = sandbox.dispatch(call, conditions.get(call.id), quiet_in_batch) if sandbox else nullcontext()
+                with scope:
+                    return self.extensions.dispatch(call, registry, execute, cancelled=self.closed)
             finally:
                 with self._lock:
                     self._inflight_tools[call.name] -= 1
@@ -870,8 +951,8 @@ class ToolAdapter:
         call: ToolCall,
         functions: dict[str, Callable[..., Any]],
     ) -> ToolMessage:
-        record("tool.input", component="tool", reason="记录模型实际请求的工具和参数",
-               tool_call_id=call.id, name=call.name, arguments=call.arguments)
+        record("tool.input", component="tool", reason="记录工具调用与诊断参数",
+               tool_call_id=call.id, name=call.name, arguments=diagnostic_arguments(call))
         # 为当前工具调用构造带原始 ID 的结构化失败结果。
         def failure(code: str, message: str) -> ToolMessage:
             record("tool.rejected", component="tool", level="ERROR", reason=message,
@@ -882,7 +963,7 @@ class ToolAdapter:
 
         if not isinstance(call.arguments, dict):
             record("tool.invalid_arguments", component="tool", level="ERROR", reason="工具参数不是 JSON 对象，调用未执行",
-                   tool_call_id=call.id, name=call.name, arguments=call.arguments)
+                   tool_call_id=call.id, name=call.name, arguments=diagnostic_arguments(call))
             return ToolMessage(tool_call_id=call.id, content="工具格式错误")
         if not isinstance(call.name, str):
             return failure("INVALID_ARGUMENT", "Tool name must be a string")

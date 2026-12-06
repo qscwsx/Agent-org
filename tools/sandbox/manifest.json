@@ -1,0 +1,15 @@
+{
+  "id": "builtin.sandbox",
+  "name": "Windows 本机沙箱",
+  "description": "在已绑定的工作区读写文件，执行并管理本 Agent 的命令作业。",
+  "plugins": [
+    {"id": "sandbox.read", "name": "读取文件", "description": "按页读取文本。", "function_name": "read_file"},
+    {"id": "sandbox.write", "name": "保存文件", "description": "按模型实际读取的版本发布文件。", "function_name": "write_file"},
+    {"id": "sandbox.powershell", "name": "运行 PowerShell", "description": "创建本会话的本机作业。", "function_name": "powershell"},
+    {"id": "sandbox.output", "name": "读取作业输出", "description": "按游标读取作业输出。", "function_name": "read_job_output"},
+    {"id": "sandbox.input", "name": "写入作业输入", "description": "向运行中的作业提交原始文本。", "function_name": "write_stdin"},
+    {"id": "sandbox.wait", "name": "等待作业", "description": "有限等待指定作业的状态或交互。", "function_name": "wait_job"},
+    {"id": "sandbox.cancel", "name": "取消作业", "description": "请求终止所属作业。", "function_name": "cancel_job"},
+    {"id": "sandbox.jobs", "name": "列举作业", "description": "查看本会话可见的命令作业。", "function_name": "list_jobs"}
+  ]
+}

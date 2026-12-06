@@ -1,5 +1,7 @@
 # Agent-org Windows 本机沙箱设计报告
 
+现行管理 API、Windows 执行条件、配置和回归入口见[沙箱接入与验收](Windows沙箱接入与验收.md)。
+
 **首版用受限令牌、强制完整性控制（MIC）和删除权限保护，约束 PowerShell 对受管工作区的写入、删除与重命名。** 宿主为每个 Agent 选择文件访问模式和命令调用权限。只读与工作区可写模式启用三层保护，显式授权的完全访问模式使用宿主原令牌。
 
 这里的「本机」指运行执行服务的 Windows 机器。宿主用同一份会话授权配置文件工具和命令执行器。`powershell` 开关决定能否启动命令，文件访问模式决定启动时使用哪个令牌。[Windows 访问令牌](https://learn.microsoft.com/en-us/windows/win32/secauthz/access-tokens)

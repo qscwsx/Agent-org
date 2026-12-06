@@ -4,7 +4,7 @@ from .common import JsonObject
 
 
 def delivery_receipt(body: JsonObject, protocol: str) -> JsonObject:
-    """仅投影真实请求中的系统通知与工具结果；示例：delivery_receipt(body, 'anthropic-messages')。"""
+    """投影真实请求中的工具结果、宿主通知与用户消息。例如 delivery_receipt(body, 'anthropic-messages')。"""
     if protocol == 'openai-completions':
         return body
     messages: list[JsonObject] = []
@@ -28,8 +28,8 @@ def delivery_receipt(body: JsonObject, protocol: str) -> JsonObject:
                             'tool_call_id': part['tool_use_id'],
                         }
                     )
-                elif message['role'] == 'system' and part.get('type') == 'text':
-                    messages.append({'role': 'system', 'content': part['text']})
+                elif message['role'] in {'system', 'user'} and part.get('type') == 'text':
+                    messages.append({'role': message['role'], 'content': part['text']})
     else:
         for item in body.get('input', []):
             if item.get('type') == 'function_call_output':
@@ -40,8 +40,8 @@ def delivery_receipt(body: JsonObject, protocol: str) -> JsonObject:
                         'tool_call_id': item['call_id'],
                     }
                 )
-            elif item.get('role') == 'system':
+            elif item.get('role') in {'system', 'user'}:
                 for part in item.get('content', []):
                     if part.get('type') == 'input_text':
-                        messages.append({'role': 'system', 'content': part['text']})
+                        messages.append({'role': item['role'], 'content': part['text']})
     return {'model': body.get('model'), 'messages': messages}

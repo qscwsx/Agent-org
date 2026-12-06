@@ -1,6 +1,7 @@
-"""Private JSONL diagnostics. Reasons describe observations, never guessed causes."""
+'''记录宿主私有诊断日志，按统一预算控制单条记录和日志轮转。'''
 
 from contextlib import contextmanager
+from collections.abc import Callable
 from contextvars import ContextVar
 from datetime import datetime, timezone
 from dataclasses import asdict, is_dataclass
@@ -16,7 +17,8 @@ from threading import RLock
 from time import monotonic
 import traceback
 from uuid import uuid4
-from .policy import diagnostic_policy, validate_level
+from .policy import DiagnosticPolicy, diagnostic_policy, validate_level
+from .. import configuration as cfg
 
 
 _current = ContextVar("diagnostic_logger", default=None)
@@ -99,16 +101,18 @@ def result_failed(value):
         or (isinstance(value.get("exit_code"), int) and value["exit_code"] != 0))
 
 
-def brief(value, depth=0):
-    """Bound diagnostic copies; original messages/results remain in their stores."""
+def brief(value: object, depth: int = 0) -> object:
+    '''生成有限大小的诊断副本。例如 brief(result) 仅截取供定位故障使用的字段。'''
     if isinstance(value, str):
         if value.startswith('data:'):
             return {"omitted": "binary", "characters": len(value)}
         value = redact(value)
-        return value if len(value) <= 512 else {"preview": value[:512], "characters": len(value), "truncated": True}
+        if len(value) <= cfg.LOG_PREVIEW_CHARS:
+            return value
+        return {"preview": value[:cfg.LOG_PREVIEW_CHARS], "characters": len(value), "truncated": True}
     if isinstance(value, bytes):
         return {"bytes": len(value)}
-    if depth >= 5:
+    if depth >= cfg.LOG_PREVIEW_DEPTH:
         return {"omitted_type": type(value).__name__}
     if is_dataclass(value) and not isinstance(value, type):
         from dataclasses import fields
@@ -116,27 +120,36 @@ def brief(value, depth=0):
     if isinstance(value, dict):
         from itertools import islice
         result = {str(key): '[REDACTED]' if _secret_key.search(str(key)) else brief(item, depth + 1)
-                  for key, item in islice(value.items(), 16)}
+                  for key, item in islice(value.items(), cfg.LOG_PREVIEW_FIELDS)}
         if len(value) > len(result):
             result['_omitted_fields'] = len(value) - len(result)
         return result
     if isinstance(value, (list, tuple)):
-        if len(value) <= 4:
+        if len(value) <= cfg.LOG_PREVIEW_ITEMS:
             return [brief(item, depth + 1) for item in value]
-        return {"count": len(value), "sample": [brief(item, depth + 1) for item in value[:4]]}
+        return {"count": len(value), "sample": [
+            brief(item, depth + 1) for item in value[:cfg.LOG_PREVIEW_ITEMS]
+        ]}
     return value
 
 
 class JsonlLogger:
-    def __init__(self, path, *, run_id=None, workspace_id=None, project_id=None,
-                 policy=None, max_bytes=8 * 1024 * 1024, backups=4):
+    '''将一次运行的诊断保存在受管日志中。例如 JsonlLogger(path, run_id=rid).emit(...)。'''
+
+    def __init__(
+        self, path: str | Path, *, run_id: str | None = None, workspace_id: str | None = None,
+        project_id: str | None = None, policy: DiagnosticPolicy | None = None,
+        max_bytes: int = cfg.LOG_ROTATION_BYTES, backups: int = cfg.LOG_BACKUP_COUNT,
+    ) -> None:
+        '''检查已有日志的归属和顺序。例如 JsonlLogger(path, run_id='演示')。'''
         self.path = Path(path)
         self.identity = dict(run_id=run_id, workspace_id=workspace_id, project_id=project_id)
         self.lock = RLock()
         self.sequence = 0
         self.failed = False
         self.policy = policy or diagnostic_policy
-        if type(max_bytes) is not int or max_bytes < 1024 or type(backups) is not int or not 1 <= backups <= 32:
+        if (type(max_bytes) is not int or max_bytes < cfg.LOG_MIN_ROTATION_BYTES
+                or type(backups) is not int or not 1 <= backups <= cfg.LOG_MAX_BACKUP_COUNT):
             raise ValueError("Invalid diagnostic rotation limits")
         self.max_bytes, self.backups = max_bytes, backups
         try:
@@ -217,7 +230,12 @@ class JsonlLogger:
                                  "exception": exception_details(exc)}), ensure_ascii=False), file=sys.stderr, flush=True)
         raise LogWriteError("运行日志写入失败，已停止继续执行；请检查磁盘、权限或日志文件完整性。") from exc
 
-    def emit(self, event, *, component, reason, level="INFO", exception=None, data_factory=None, **data):
+    def emit(
+        self, event: str, *, component: str, reason: str, level: str = "INFO",
+        exception: BaseException | None = None, data_factory: Callable[[], dict[str, object]] | None = None,
+        **data: object,
+    ) -> str:
+        '''记录已观测的事件，按配置裁剪。示例：emit('run.closed',component='host',reason='进程组已退出')。'''
         validate_level(level)
         if not self.enabled(level):
             return "filtered"
@@ -232,14 +250,14 @@ class JsonlLogger:
                       "evidence": brief(data)}
             if exception is not None:
                 details = exception_details(exception)
-                details['message'] = details['message'][:2048]
-                details['traceback'] = details['traceback'][-16000:]
+                details['message'] = details['message'][:cfg.LOG_EXCEPTION_CHARS]
+                details['traceback'] = details['traceback'][-cfg.LOG_TRACEBACK_CHARS:]
                 record["exception"] = details
             try:
                 raw = (json.dumps(redact(record), ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
-                if len(raw) > 65536:
+                if len(raw) > cfg.LOG_RECORD_BYTES:
                     record['evidence'] = {'omitted': 'diagnostic_size_limit', 'serialized_bytes': len(raw)}
-                    record['reason'] = record['reason'][:1024]
+                    record['reason'] = record['reason'][:cfg.LOG_REASON_CHARS]
                     raw = (json.dumps(redact(record), ensure_ascii=False, allow_nan=False) + '\n').encode('utf-8')
                 self._check_parents()
                 before = self._check_file()

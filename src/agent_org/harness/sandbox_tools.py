@@ -1,0 +1,358 @@
+'''在显式绑定的 ToolAdapter 中发布沙箱工具，转换短编号并保留真实调用归属。'''
+from __future__ import annotations
+
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from contextlib import ExitStack, contextmanager, nullcontext
+from contextvars import ContextVar
+from dataclasses import replace
+import importlib.util
+import json
+from pathlib import Path
+from threading import Lock
+from typing import TYPE_CHECKING
+from weakref import WeakValueDictionary
+
+from agent_org.sandbox.contracts import SandboxError
+from agent_org.sandbox.session import TOOL_OPERATIONS as OPERATIONS
+
+from . import configuration as cfg
+from .context.messages import ToolCall, ToolMessage
+from .sandbox_delivery import DeliveryLedger, quiet_generation, result_digest, result_pages
+from .sandbox_scheduler import scheduler_for
+from .tools.catalog import manifest_from_document, plugin_documents
+from .tools.contracts import ToolSpec
+from .tools.schema import function_to_tool
+
+if TYPE_CHECKING:
+    from agent_org.sandbox import SandboxSession
+    from .agent_loop.loop import AgentLoop
+    from .tools.adapter import ToolAdapter
+
+
+# 公开端按字段投影。后端增加进程句柄、私有目录等诊断字段时不会自动泄露。
+PUBLIC_FIELDS = frozenset({
+    'success', 'error', 'status', 'wake_reason', 'message', 'exists', 'complete', 'content',
+    'offset', 'start_offset', 'next_offset', 'size', 'size_bytes', 'total_bytes',
+    'bytes_read', 'bytes_written',
+    'command_summary', 'stdout', 'stderr', 'start_cursor', 'next_cursor', 'earliest_cursor',
+    'output_cursor', 'missing_range', 'output_truncated', 'output_complete', 'output_incomplete',
+    'output_generation', 'last_no_change_notified_generation', 'no_change_timeout_seconds',
+    'seconds_since_last_output', 'elapsed_seconds', 'started_at', 'finished_at', 'last_output_at',
+    'last_input_at', 'last_progress_at', 'last_health_check_at', 'health_status', 'health_reason',
+    'process_group_exited', 'exit_code', 'termination_reason', 'interaction_state',
+    'interaction_required', 'prompt', 'choices', 'source', 'output_range', 'input_status',
+    'submitted', 'detected_at', 'observed_at', 'io_mode', 'deadline', 'timeout_ms', 'has_more',
+})
+
+# 同一进程的宿主通过状态目录独占所有权。一个绑定也只允许一个适配器接管回合中断与审批等待。
+_owners: WeakValueDictionary[tuple[Path, str], SandboxTools] = WeakValueDictionary()
+_owner_lock = Lock()
+
+
+class SandboxTools:
+    '''一个适配器与一个宿主绑定。示例：tools = adapter.bind_sandbox(session)。'''
+
+    def __init__(self, session: SandboxSession) -> None:
+        '''连接既有绑定的持久短编号表和调度队列。示例：SandboxTools(session)。'''
+        self.session = session
+        self.agent_id = session.binding.agent_id
+        self.ledger = DeliveryLedger(
+            session.manager.state_directory, self.agent_id, session.session_id, session.generation,
+            project=session.binding.project_id, task=session.binding.task_id,
+        )
+        self.scheduler = scheduler_for(session.manager.state_directory)
+        self._dispatch: ContextVar[
+            tuple[ToolCall, str | None | SandboxError, dict[str, int]] | None
+        ] = ContextVar('sandbox_dispatch', default=None)
+        self._resources = ExitStack()
+        self._lock = Lock()
+        self._candidates: set[str] = self.ledger.active_jobs()
+        self._loop: AgentLoop | None = None
+        self.detached = False
+        self.publish_to_mcp = False
+        self._owner_key = (session.manager.state_directory.resolve(), session.session_id)
+
+    def _release_owner(self) -> None:
+        '''解除本次绑定的会话回调。示例：安装回滚或关闭后释放这一代的占用。'''
+        with _owner_lock:
+            if _owners.get(self._owner_key) is self:
+                del _owners[self._owner_key]
+            if self.session.interrupt_agent == self.interrupt_agent:
+                self.session.interrupt_agent = lambda: None
+                self.session.approval_wait = nullcontext
+
+    def install(
+        self, adapter: ToolAdapter, directory: Path, *, publish_to_mcp: bool,
+        allowed: Collection[str] | None, transforms: Sequence[Callable],
+    ) -> None:
+        '''按实际授权注册可信工具清单。示例：adapter.bind_sandbox 会调用 install。'''
+        if self.session.closed:
+            raise ValueError('SANDBOX_SESSION_CLOSED')
+        entry = importlib.util.spec_from_file_location('agent_org_bound_tools', directory / 'tools.py')
+        if entry is None or entry.loader is None:
+            raise ImportError('沙箱工具入口无法加载')
+        module = importlib.util.module_from_spec(entry)
+        entry.loader.exec_module(module)
+        functions = {function.__name__: function for function in module.build_tools(self.invoke)}
+        operations = self.session.describe()['operations']
+        self.publish_to_mcp = publish_to_mcp
+        with ExitStack() as preparing:
+            with _owner_lock:
+                previous = _owners.get(self._owner_key)
+                if previous is not None and not previous.session.closed:
+                    raise ValueError('SANDBOX_ADAPTER_ALREADY_BOUND')
+                _owners[self._owner_key] = self
+            preparing.callback(self._release_owner)
+            for item in plugin_documents(directory / 'manifest.json'):
+                manifest = manifest_from_document(item)
+                name = manifest.tools[0].id
+                if operations[OPERATIONS[name]] not in ('allow', 'ask') or (
+                    allowed is not None and name not in allowed
+                ):
+                    continue
+                function = functions[name]
+                if name == 'powershell' and not cfg.JOB_NO_CHANGE_ENABLED:
+                    schema = function_to_tool(function)['function']['parameters']
+                    schema['properties'].pop('no_change_timeout_seconds')
+                    function.mcp_input_schema = schema
+                # 等待或审批期间可以归还整个 Agent 的名额。其余同批调用在安全边界排队。
+                function.scheduling_barrier = True
+                spec = replace(ToolSpec.from_function(function, plugin_id=manifest.id),
+                               outbound_only=not publish_to_mcp)
+                for transform in transforms:
+                    spec = spec.with_function(transform(spec.function))
+                preparing.callback(adapter.register_plugin(manifest, (spec,)))
+            if operations['command.control'] == 'allow':
+                preparing.callback(self.session.subscribe_events(self.event))
+            self.session.interrupt_agent = self.interrupt_agent
+            self.session.approval_wait = lambda: self.scheduler.waiting('WAITING_APPROVAL')
+            self._resources = preparing.pop_all()
+
+    def description(self) -> dict[str, object]:
+        '''读当前真实授权；已关闭的对象不再访问宿主句柄。示例：snapshot 只调用一次。'''
+        if self.session.closed:
+            return {'operations': {}, 'model_description': '该代 Windows 本机沙箱已关闭。'}
+        return self.session.describe()
+
+    @staticmethod
+    def allowed(name: str, description: dict[str, object]) -> bool:
+        '''按本次描述筛选工具。例如工作区待清理时不再发布旧快照中的写入入口。'''
+        operation = 'fs.read' if name == 'view_image' else OPERATIONS.get(name)
+        if operation is None:
+            return True
+        return description['operations'].get(operation) in ('allow', 'ask')
+
+    def model_description(self, description: dict[str, object], visible: set[str]) -> str:
+        '''同时反映权限绑定与本轮发布目录。例如只勾选读取时显示实际可调用工具。'''
+        expected = {name for name in OPERATIONS if self.allowed(name, description)}
+        if expected <= visible:
+            return description['model_description']
+        labels = {'allow': '允许', 'ask': '需审批'}
+        enabled: list[str] = []
+        for name in sorted(visible & (set(OPERATIONS) | {'view_image'})):
+            operation = 'fs.read' if name == 'view_image' else OPERATIONS[name]
+            decision = description['operations'][operation]
+            enabled.append(f'{name}（{labels[decision]}）')
+        scope = description.get('model_scope') or description.get('scope') or 'Windows 本机沙箱'
+        text = f'{str(scope).rstrip("。")}。本轮发布的本机工具为{"、".join(enabled) or "无"}。'
+        if 'powershell' in visible:
+            text += ('可接收后端的明确交互请求。' if description.get('explicit_interactions')
+                     else '交互线索来自程序输出。')
+        return text
+
+    def event(self, event: dict[str, object]) -> None:
+        '''只按匹配身份的事件更新候选集。示例：JOB_NO_OUTPUT 在请求前再查当前代次。'''
+        if (event.get('session_id') != self.session.session_id
+                or event.get('binding_generation') != self.session.generation
+                or event.get('agent_id') != self.agent_id):
+            return
+        job = event.get('job_id')
+        if not isinstance(job, str):
+            return
+        with self._lock:
+            if event.get('type') in {'JOB_COMPLETED', 'JOB_FAILED', 'JOB_CANCELLED', 'JOB_TIMED_OUT'}:
+                self._candidates.discard(job)
+            elif event.get('type') in {'JOB_NO_OUTPUT', 'INTERACTION_REQUIRED'}:
+                self._candidates.add(job)
+
+    def candidate_jobs(self) -> tuple[str, ...]:
+        '''取得需要复核提醒的作业。示例：for job in bound.candidate_jobs(): ...。'''
+        with self._lock:
+            return tuple(sorted(self._candidates))
+
+    def interrupt(self) -> None:
+        '''只解除前台调用或队列等待。示例：AgentLoop 中断当前回合时调用。'''
+        self.scheduler.wake()
+        if not self.detached:
+            self.session.interrupt_wait()
+
+    def interrupt_agent(self) -> None:
+        '''宿主暂停或关闭时唤醒名额等待并中断在途模型流。示例：session.pause() 触发。'''
+        with self._lock:
+            loop = self._loop
+        if loop is not None:
+            loop.request_cancel()
+        self.scheduler.wake()
+
+    @contextmanager
+    def turn(self, loop: AgentLoop) -> Iterator[None]:
+        '''将完整模型回合登记为在途操作。示例：with bound.turn(loop): loop.run(...)。'''
+        with self._lock:
+            if self._loop is not None:
+                raise RuntimeError('AGENT_TURN_BUSY')
+            self._loop = loop
+        try:
+            with self.session.dispatch_scope(), self.scheduler.turn(self.agent_id, loop.cancel_event):
+                try:
+                    yield
+                finally:
+                    if loop.cancel_event.is_set():
+                        self.ledger.interrupted()
+        finally:
+            with self._lock:
+                self._loop = None
+
+    def close(self) -> None:
+        '''关闭本绑定并撤销工具；待回收会话保留可信清理入口。示例：adapter.close()。'''
+        if self.detached:
+            return
+        if not self.session.closed and self.session.close() != 'closed':
+            raise RuntimeError('SANDBOX_CLEANUP_PENDING')
+        # 同一 Python 宿主可重新打开已 shutdown 的管理器。迟到的旧适配器关闭不能作废新作业。
+        with _owner_lock:
+            if _owners.get(self._owner_key) is self:
+                self.ledger.invalidate()
+        self._resources.close()
+        self.detached = True
+
+    def freeze(
+        self, calls: Sequence[ToolCall], available: Collection[str],
+    ) -> dict[str, str | None | SandboxError]:
+        '''在批次派发前固定修改条件。示例：两次覆盖同一文件均使用同一份旧版本。'''
+        fixed: dict[str, str | None | SandboxError] = {}
+        if 'write_file' not in available:
+            return fixed
+        for call in calls:
+            if (call.name != 'write_file' or not isinstance(call.arguments, dict)
+                    or not isinstance(call.arguments.get('path'), str)):
+                continue
+            try:
+                fixed[call.id] = self.session.freeze_write(call.arguments['path'])
+            except SandboxError as exc:
+                fixed[call.id] = exc
+        return fixed
+
+    @contextmanager
+    def dispatch(
+        self, call: ToolCall, condition: str | None | SandboxError, quiet_in_batch: dict[str, int],
+    ) -> Iterator[None]:
+        '''在同一线程内把可信标识交给工具。示例：with bound.dispatch(call, version, batch_quiet): ...。'''
+        context = self._dispatch.set((call, condition, quiet_in_batch))
+        try:
+            yield
+        finally:
+            self._dispatch.reset(context)
+
+    def project(self, raw: Mapping[str, object], *, live: bool = True) -> dict[str, object]:
+        '''以本 Agent 短编号生成模型可见快照。示例：project(runtime_page)['job_id']。'''
+        result = {key: value for key, value in raw.items() if key in PUBLIC_FIELDS}
+        for kind in ('job', 'interaction'):
+            key = kind + '_id'
+            identifier = raw.get(key)
+            if isinstance(identifier, str) and identifier:
+                result[key] = self.ledger.local_id(kind, identifier, live=live)
+        if isinstance(raw.get('jobs'), list):
+            jobs: list[dict[str, object]] = []
+            for row in raw['jobs']:
+                if isinstance(row, dict):
+                    summary = self.project(row, live=live)
+                    if isinstance(row.get('command'), str):
+                        command = ' '.join(row['command'].split())
+                        summary['command_summary'] = command[:cfg.JOB_COMMAND_SUMMARY_CHARS]
+                    jobs.append(summary)
+            result['jobs'] = jobs
+        return result
+
+    def invoke(self, name: str, arguments: dict[str, object]) -> dict[str, object]:
+        '''校验短编号，调用绑定会话并记录有限回执。示例：由 read_job_output(1) 转入此处。'''
+        context = self._dispatch.get()
+        if context is None or context[0].name != name:
+            raise RuntimeError('沙箱工具须由已准入的工具调用派发')
+        call, condition, quiet_in_batch = context
+        if isinstance(condition, SandboxError):
+            return condition.result()
+        params = {key: value for key, value in arguments.items() if value is not None}
+        if isinstance(call.arguments, dict) and 'purpose' in call.arguments:
+            params['purpose'] = call.arguments['purpose']
+        options: dict[str, object] = {}
+        try:
+            if name == 'write_file':
+                options['condition'] = condition
+            if 'job_id' in params:
+                job = self.ledger.resolve('job', params['job_id'])
+                params['job_id'] = job['internal']
+                if name == 'read_job_output':
+                    params.setdefault('cursor', job['cursor'])
+            if 'interaction_id' in params:
+                params['interaction_id'] = self.ledger.resolve(
+                    'interaction', params['interaction_id'],
+                )['internal']
+            if name == 'wait_job':
+                jobs = [self.ledger.resolve('job', item) for item in params['job_ids']]
+                params['job_ids'] = [row['internal'] for row in jobs]
+                # 同批较早工具已携带的事件无需再次解除另一个等待。跨批送达仍以请求回执为准。
+                options['delivered_no_output'] = {
+                    row['internal']: max(row['quiet'], quiet_in_batch.get(row['internal'], -1))
+                    for row in jobs
+                }
+                options['cursors'] = {row['internal']: row['cursor'] for row in jobs}
+        except LookupError as error:
+            return {'success': False, 'error': {'code': 'UNKNOWN_REFERENCE', 'message': str(error)}}
+        self.ledger.begin(call.id, name)
+        waiting = self.scheduler.waiting('WAITING_TOOL') if name == 'wait_job' else nullcontext()
+        with waiting:
+            raw = self.session.invoke(name, params, call.id, **options)
+            result = self.project(raw)
+            for page in result_pages(raw):
+                quiet = quiet_generation(page)
+                internal = page.get('job_id')
+                if quiet is not None and isinstance(internal, str):
+                    quiet_in_batch[internal] = quiet
+            paused = name in {'powershell', 'wait_job'} and (
+                raw.get('wake_reason') == 'interrupted' or
+                (self._loop is not None and self._loop.cancel_event.is_set())
+            )
+            self.ledger.result(call.id, result, resume=paused)
+        return result
+
+    def recovered(self, call: ToolCall) -> ToolMessage:
+        '''只为原调用补配对回执，核对已启动、未派发和结果待确认。示例：recovered(call)。'''
+        row = self.ledger.find_call(call.id)
+        if row is not None and row['tool'] == call.name and row['result'] is not None:
+            result = json.loads(row['result'])
+        elif row is None or row['session'] == self.session.session_id:
+            raw = self.session.receipt(call.id)
+            if raw is not None:
+                result = self.project(raw, live=row is None or bool(row['live']))
+                self.ledger.begin(call.id, call.name)
+                self.ledger.result(call.id, result, resume=call.name in {'powershell', 'wait_job'})
+            elif row is not None and row['digest'] is not None:
+                result = {'success': False, 'status': 'result_unavailable', 'error': {
+                    'code': 'RESULT_BODY_UNAVAILABLE', 'message': '已执行的原调用正文未保留，请重新读取。',
+                }}
+            else:
+                result = {'success': False, 'status': 'not_started', 'error': {'code': 'NOT_DISPATCHED'}}
+        else:
+            result = {'success': False, 'status': 'state_unknown',
+                      'error': {'code': 'PREVIOUS_BINDING_STATE_UNKNOWN'}}
+        return ToolMessage(call.id, result)
+
+    def confirm_result(self, call_id: str, value: dict[str, object]) -> None:
+        '''由可信交付边界确认结果。示例：完整送达 result 后传入其 call_id 与正文。'''
+        row = self.ledger.find_call(call_id)
+        if (row is None or row['session'] != self.session.session_id
+                or row['acknowledged'] or row['digest'] != result_digest(value)):
+            return
+        if row['tool'] == 'read_file':
+            self.session.confirm_read(call_id)
+        self.ledger.received(value, self.ledger.round(), call=call_id)

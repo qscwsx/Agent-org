@@ -1,5 +1,7 @@
 # Agent-org Harness 后台作业调度与交互管理设计
 
+实际工具绑定、暂停续聊和回放入口见[沙箱接入与验收](Windows沙箱接入与验收.md)。
+
 **首版设计提案。** Agent 启动命令后，可以继续处理文件、向原进程输入、等它结束，或接收用户插话。沙箱报告进程和交互事实。Harness 把这些事实与正确的 Agent、等待中的工具调用和实际发出的模型请求关联起来。进程权限、Job Object、输入输出及事件协议见[沙箱报告的 ProcessRuntime 设计](Windows本机沙箱设计报告.md#processruntime-与后台命令执行)。
 
 ![用户、Router、Agent、Harness 调度层与沙箱进程运行层的职责](assets/command-jobs/architecture.png)

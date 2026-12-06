@@ -8,6 +8,7 @@ from ..tools.validation import validate_call, FormatRecovery, ToolFormatRecovery
 
 import json
 from collections.abc import Callable
+from contextlib import ExitStack
 from time import monotonic, time
 from threading import Event, Lock
 from dataclasses import asdict
@@ -34,7 +35,7 @@ from ..model.base import ModelAdapter
 from ..model import stream_policy
 from ..model.stream_policy import IncompleteModelResponse, StreamRetriesExhausted
 from ..model.context_usage import usage_snapshot, ContextWindowFull
-from ..tools.adapter import ToolAdapter
+from ..tools.adapter import ToolAdapter, diagnostic_arguments
 from .lifecycle import AgentLifecycle, lifecycle_scope
 
 
@@ -197,6 +198,10 @@ class AgentLoop:
         bind_screenshots = getattr(self.model, "bind_screenshot_directory", None)
         if bind_screenshots is not None:
             bind_screenshots(self.tool_adapter.context_directory / "screenshots")
+        sandbox = getattr(self.tool_adapter, 'sandbox_tools', None)
+        bind_reader = getattr(self.model, 'bind_screenshot_reader', None)
+        if bind_reader is not None:
+            bind_reader(sandbox.session.read_screenshot if sandbox is not None else None)
 
         bind_attachments = getattr(self.model, 'bind_attachment_directory', None)
         if bind_attachments is not None:
@@ -276,6 +281,7 @@ class AgentLoop:
             stream_attempt = 0
             status_id = f'model-{timestamp}-{step}'
             context_recovery_attempted = False
+            pending_user_ids: set[int] = set()
             while True:
                 if not self._request_is_current():
                     return self._completed(history) or self._interrupted(history)
@@ -289,10 +295,21 @@ class AgentLoop:
                 retry_stream = False
                 received_progress = False
                 retry_delay = self.stream_retry_delays[min(stream_attempt - 1, len(self.stream_retry_delays) - 1)]
+                delivery_scope = ExitStack()
                 try:
                     self.model.diagnostic_turn_id = message_id
                     self.model.diagnostic_stream_attempt = stream_attempt
-                    stream = self.model.stream(model_history)
+                    request_view = model_history
+                    if sandbox is not None:
+                        # 压缩和重试均可改变实际请求，逐次核对最终发送的工具页与运行时通知。
+                        from ..sandbox_notifications import receipt_scope
+                        pending_user_ids = {row['id'] for row in sandbox.ledger.user_messages()}
+                        request_view = delivery_scope.enter_context(receipt_scope(
+                            sandbox, self.model, model_history, history, self.output_path,
+                        ))
+                        if not self._request_is_current():
+                            return self._interrupted(history)
+                    stream = self.model.stream(request_view)
                     with self._stream_lock:
                         self._active_stream = stream
                     if self._is_cancelled():
@@ -433,6 +450,7 @@ class AgentLoop:
                                        attempt=stream_attempt, max_attempts=self.max_stream_attempts, reason='request')
                             raise
                 finally:
+                    delivery_scope.close()
                     with self._stream_lock:
                         self._active_stream = None
                     try:
@@ -470,7 +488,7 @@ class AgentLoop:
                 self._print("[ASSISTANT · TOOL CALLS]", flush=True)
                 self._print(json.dumps(
                     [
-                        {"id": call.id, "name": call.name, "arguments": call.arguments}
+                        {"id": call.id, "name": call.name, "arguments": diagnostic_arguments(call)}
                         for call in assistant_message.tool_calls
                     ],
                     ensure_ascii=False,
@@ -492,6 +510,11 @@ class AgentLoop:
                     self._emit("text_end", id=message_id, channel=channel,
                                final=channel == 'content' and not assistant_message.has_tool_calls)
             if not assistant_message.has_tool_calls:
+                if (sandbox is not None and not self._is_cancelled()
+                        and any(row['id'] not in pending_user_ids for row in sandbox.ledger.user_messages())):
+                    # 已被宿主接收的用户插话可在完整回复边界开启下一步，保持本次提示的来源与顺序。
+                    # 已尝试送出的消息回执丢失时保留待核实状态，避免重试同一请求形成空转。
+                    continue
                 if context_policy is not None:
                     try:
                         context_policy.prepare(
@@ -525,14 +548,15 @@ class AgentLoop:
                            stage='schema_validation', turn_id=message_id,
                            model_request_id=getattr(self.model, 'last_request_id', None),
                            code=failure['error']['code'], issues=failure['error']['issues'],
-                           tool_call_id=call.id, name=call.name, arguments=call.arguments)
+                           tool_call_id=call.id, name=call.name, arguments=diagnostic_arguments(call))
                 else:
                     executable_calls.append(ToolCall(
                         id=call.id, name=call.name,
                         arguments=call.arguments if self._extended_tools else
                             {key: value for key, value in call.arguments.items() if key != 'purpose'},
                     ))
-                self._emit("tool_start", id=call.id, name=call.name, arguments=call.arguments, purpose=purpose)
+                self._emit("tool_start", id=call.id, name=call.name,
+                           arguments=diagnostic_arguments(call), purpose=purpose)
             exhausted = format_recovery.observe(assistant_message.tool_calls, rejected)
             if rejected:
                 record('tool.format_recovery', component='tool', level='WARNING',
@@ -558,6 +582,8 @@ class AgentLoop:
                     self.output_path,
                     tool_message,
                 )
+            if sandbox is not None:
+                sandbox.ledger.finish_batch([message.tool_call_id for message in tool_messages])
             if exhausted:
                 message = ('工具参数格式连续错误，已停止本次运行以避免重复调用：' + '、'.join(exhausted)
                            + f'（连续 {format_recovery.limit} 轮）。工具结果和错误路径已保留，可修正后继续。')

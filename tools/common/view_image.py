@@ -33,7 +33,9 @@ def view_image(
     except (ValueError, RuntimeError, OSError):
         return {"success": False, "error": {"code": "INVALID_IMAGE_PATH"}}
     try:
-        read_image(local_path, allowed_directory=directory)
+        bound = _adapter.sandbox_tools
+        read_image(local_path, allowed_directory=directory,
+                   reader=bound.session.read_screenshot if bound is not None else None)
     except FileNotFoundError:
         return {"success": False, "error": {"code": "IMAGE_NOT_FOUND"}}
     except PermissionError:
