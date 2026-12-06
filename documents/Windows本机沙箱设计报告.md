@@ -71,7 +71,7 @@ Worker 继续走内部调用。入站 MCP 如需发布本机命令，由宿主�
 | --- | --- | --- |
 | `files.read(path) → FileRead` | 文件后端返回内容、目标标识和版本。Harness 根据实际交给模型的内容登记观测。 | 将来替换存储、限定可读目录或增加按范围读取。 |
 | `files.write(path, data, condition) → FileChange` | Harness 提供仅新建或匹配旧版本的条件。文件后端核对后写入，返回已确认的新版本。 | 补丁工具解析出的创建、更新走此接口，后续删除、移动也由文件后端实现。 |
-| `commands.run(spec, cancel) → CommandResult` | 创建命令作业，前台等待完成、明确交互请求或等待期限，返回当前结果和作业引用。 | 同一作业可继续读取、输入、等待或取消，见下文的 ProcessRuntime 接口。 |
+| `commands.run(spec, cancel) → CommandResult` | 创建命令作业，有限等待结束、明确交互、新无输出事件或前台期限，返回当前结果和作业引用。 | 同一作业可继续读取、输入、等待或取消，见下文的 ProcessRuntime 接口。 |
 | `policy.check(context, operation) → allow / deny / ask` | 文件与命令在产生副作用前经过同一判断。按会话授权决定是否调用；单次放行只在绑定的文件访问模式内生效。 | 增加角色配置、路径范围、命令规则或特定系统管理动作。 |
 | `approval.decide(request, cancel) → approve_once / reject / cancelled / unavailable` | 只在 `ask` 时调用。支持宿主回调和无交互的测试实现。缺少答复渠道时返回 `APPROVAL_UNAVAILABLE`。 | 桌面确认框或后续宿主持久审批都可消费同一种请求。 |
 
@@ -179,9 +179,19 @@ Harness 的文件操作策略层按会话保存 Agent 实际掌握的单文件�
 
 ### 前台等待与运行期限
 
-`yield_time_ms` 是本次前台调用最多等待的毫秒数，`timeout_ms` 是命令从实际启动到运行期限的毫秒数。例如，前台等 10 秒、命令限时 600 秒，前台届满后返回作业引用，原进程继续运行。作业结束则返回最终结果；支持结构化交互的后端一旦明确要求输入，立即返回交互请求。三个分支都携带已收集的输出范围。转后台保留原进程、令牌、绑定代次、工作目录和通信句柄，继续沿用原截止时间。等待输入或暂停 Agent 期间，运行期限仍然有效。
+每次启动必须提供 `yield_time_ms` 和 `timeout_ms`（毫秒），可选 `no_change_timeout_seconds`（秒）。完成、明确待答请求或新发生且仍有效的无输出事件均可提前结束前台等待，返回作业状态和已收集的输出范围。前台等待到期时，原进程保留令牌、绑定代次、工作目录和通信通道继续运行。命令从实际启动起计算硬期限，审批等待不计入，等待输入或暂停 Agent 也不延长硬期限。单次 `wait_job` 的等待期限由 Harness 管理。[四类时间参数](AgentOrg_后台命令执行与交互调度设计.md#四类时间参数)
 
-![PowerShell 前台调用的三个返回分支](assets/command-jobs/foreground.png)
+![未启用无输出软超时时的前台返回分支](assets/command-jobs/foreground.png)
+
+启用软超时时，`JOB_NO_OUTPUT` 另可提前结束本次前台等待，返回 `wake_reason=no_change_timeout`。
+
+### ProcessMonitor 的无输出软超时
+
+stdout 或 stderr 收到非空新增字节即开始新的静默区间，相同文本再次输出也会刷新计时。监控在收集器接收输出时更新，独立于缓存淘汰和模型是否读取。查询状态、读取缓存、提交输入、用户提醒和执行器心跳都不算新增进程输出。如果接入 ConPTY，按实际终端输出计数；改用屏幕快照的后端应单独描述其观测语义。
+
+1. 实际启动时建立首个静默区间，`last_output_at` 初始为空。启用软超时时，按本作业阈值安排异步定时器。作业有新输出时更新最近输出时间、增加 `output_generation` 并重设到期点。
+2. 回调在同一作业的同步边界内复核绑定、运行状态、当前单调时间、输出代次和已通知代次。仍在运行且当前区间首次到期才发出 `JOB_NO_OUTPUT`，载荷含阈值、最近输出时间、静默时长、输出代次与当时状态，沿用完整的作业事件身份。
+3. 同一静默区间只发一次。即使 Agent 多次等待、查询或输入也不重发。新输出使下一段静默重新有资格触发；关闭功能、进入回收或结束时撤销相关定时器。每个作业独立计时，沙箱无需轮询进程或请求模型。静默状态可与 `RUNNING` 并存，交互状态仅由明确交互事件更新。
 
 ### JobRegistry 和作业状态
 
@@ -194,8 +204,12 @@ Harness 的文件操作策略层按会话保存 Agent 实际掌握的单文件�
 | 时间与结束事实 | `status`、`started_at`、`deadline`、`finished_at`、`exit_code`、`termination_reason`、`error` 和异步等待使用的 `completion_event`。主进程退出码与进程组状态分别保存。 |
 | 输入输出 | `stdout`、`stderr` 分别指向缓冲区或受管日志。`output_truncated` 标记历史输出缺失。`stdin_handle`、`input_lock` 和 `io_mode` 记录输入通道、串行写入和管道或终端类型。 |
 | 交互 | `interaction_state`、`interaction_id` 标记当前明确请求及其状态。例如作业为 `RUNNING` 时，交互状态可以同时为 `WAITING_INPUT`。 |
+| 最近信号 | `last_output_at`、`last_input_at` 分别记实际新增输出和已确认提交的输入。只有可信后端明确报告进度时才填写 `last_progress_at`。`last_health_check_at` 记录实际检查时间。 |
+| 观测状态 | `health_status`（如 `NORMAL`、`NO_OUTPUT`、`UNKNOWN`）、`health_reason` 保存观测事实及其依据。 |
+| 每作业静默计时 | `no_change_timeout_seconds` 和单调时间到期点 `no_change_deadline` 在关闭功能时为空。`output_generation` 标记新输出代次，`last_no_change_notified_generation` 记录沙箱已发出事件的代次；模型送达由 Harness 另记。 |
+| 顺序与输出位置 | `event_sequence` 供订阅方排序、重放与去重。`output_cursor` 标记稳定位置，可分 stdout、stderr 维护。 |
 
-`ProcessMonitor` 跟踪 `STARTING`、`RUNNING` 和 `STOPPING`。确认结束后记录 `SUCCEEDED`、`FAILED`、`CANCELLED` 或 `TIMED_OUT`。启动失败可以直接进入 `FAILED`。截止时间到达时先发起终止，取消或超时的终态都要等进程组退出得到确认。若已启动但退出事实暂时无法核实，发出 `JOB_STATE_UNKNOWN` 并保留记录。前台与后台描述调用方是否仍在等结果，Agent 的等待状态由调度层另行保存。
+`ProcessMonitor` 跟踪 `STARTING`、`RUNNING` 和 `STOPPING`。确认结束后记录 `SUCCEEDED`、`FAILED`、`CANCELLED` 或 `TIMED_OUT`。启动失败可以直接进入 `FAILED`。截止时间到达时先发起终止，取消或超时的终态都要等进程组退出得到确认。若已启动但退出事实暂时无法核实，记录 `STATE_UNKNOWN`、发出 `JOB_STATE_UNKNOWN` 并保留诊断信息。前台与后台描述调用方是否仍在等结果，Agent 的等待状态由调度层另行保存。
 
 ![作业启动、运行、停止与结束状态](assets/command-jobs/job-states.png)
 
@@ -214,11 +228,11 @@ Harness 的文件操作策略层按会话保存 Agent 实际掌握的单文件�
 
 ![ProcessRuntime 向进程发送 stdin 并持续收集 stdout 和 stderr](assets/command-jobs/stdio.png)
 
-**OutputBuffer。** 启动时并行排空 stdout 和 stderr，持续解码、区分流并按稳定游标分页。内存达到预算后可写入受管日志，磁盘容量也受限。到达保留上限仍继续读取管道，按策略丢弃历史，并返回最早可读游标、已返回范围、是否截断和下一游标。回收旧页后游标不重新编号。进程退出后继续读到管道结束，再交付尾部输出。
+**OutputBuffer。** 启动时并行排空 stdout 和 stderr，持续解码、区分流并按稳定游标分页。内存达到预算后可写入受管日志，磁盘容量也受限。到达保留上限仍继续读取管道，按策略丢弃历史，并返回最早可读游标、已返回范围、是否截断和下一游标。回收旧页后游标不重新编号。进程退出后继续读到管道结束，再交付尾部输出。无法排空时标明输出不完整。读取已淘汰区间时报告缺失范围。伪终端只提供合流输出时，由后端如实描述。
 
 **InputController。** 首版保持标准输入可用，按请求顺序将输入送入原作业。写入前核对会话、绑定代次、作业状态、输入权限、审批及通道有效性。若指定 `interaction_id`，同时核对它仍是该作业的当前请求。在串行队列中轮到该输入时复核，过期输入直接拒绝。成功仅证明通道收到了输入；回执不确定时记录状态，不自动重发。标准管道用于文本程序，依赖终端语义的程序预留 ConPTY 后端，待兼容性验证后接入。
 
-**InteractionEvent。** 只有后端的结构化通道能产生明确交互请求。事件携带交互编号、类型、提示、可选项，并可关联输出范围。普通 `pwsh.exe`、标准管道和 ConPTY 均不能保证发现程序何时需要输入。普通输出中的 `Y/n`、CPU 变化和静默时长都不触发事件。Agent 可以主动读取输出并输入，用户也可主动提醒。沙箱通过 `describe_session` 公布该后端是否支持标准输入和明确交互事件。
+**InteractionEvent。** 只有后端的结构化通道能产生明确交互请求。事件携带交互编号、类型、提示、可选项，并可关联输出范围。普通 `pwsh.exe`、标准管道和 ConPTY 均不能保证发现程序何时需要输入。普通输出中的 `Y/n`、CPU 变化和静默时长都不触发 `INTERACTION_REQUIRED`。Agent 可以主动读取输出并输入，用户也可主动提醒。沙箱通过 `describe_session` 公布该后端是否支持标准输入和明确交互事件。
 
 首版计划开发并验证自定义 PowerShell Host。可由 `PSHostUserInterface` 的 `ReadLine()`、`PromptForChoice()` 和 `Prompt()` 发出结构化请求并接收答复；选择题可由 Host 将文字答复转换成选项。对 `ReadLineAsSecureString()`、`PromptForCredential()`，交给用户或可信凭证接口。第三方程序直接读 stdin 时，可使用普通输入通道。自定义 Host 与三层权限保护联合运行仍待实机验证。
 
@@ -226,10 +240,10 @@ Harness 的文件操作策略层按会话保存 Agent 实际掌握的单文件�
 
 | 内部接口 | 契约 |
 | --- | --- |
-| `commands.run()` | 创建并启动一次作业，返回前台最终结果、仍在运行的作业或明确交互请求。 |
+| `commands.run()` | 启动一次，返回前台完成结果、等待期限到达时的运行状态、明确交互或新无输出软超时。 |
 | `commands.get_status()`、`commands.read_output()` | 分别查询权威作业状态和指定游标起的输出页。 |
 | `commands.write_stdin()` | 对指定作业输入，可绑定一个仍有效的明确交互编号。 |
-| `commands.wait()` | 异步等待结束或明确交互。登记等待者与检查当前状态并发协调，已有结果或待答请求立即返回。取消等待解除该等待者。 |
+| `commands.wait()` | 提供异步状态和事件等待。登记等待者与检查快照并发协调。Harness 决定本次等待的期限并传入取消信号，解除等待后保留作业。 |
 | `commands.cancel()` | 请求终止目标作业，返回当前已确认的状态。 |
 | `commands.list_jobs()`、`commands.subscribe_events()` | 分别列出本会话作业和向可信组件发送授权范围内的作业事件。 |
 
@@ -238,17 +252,21 @@ Harness 的文件操作策略层按会话保存 Agent 实际掌握的单文件�
 | 事件 | 交付的事实 |
 | --- | --- |
 | `JOB_STARTED`、`JOB_OUTPUT_AVAILABLE` | 进程已启动、有可读的新输出。可合并输出通知，输出本身通过游标读取。 |
+| `JOB_NO_OUTPUT` | 当前输出代次首次达到静默阈值，携带运行状态。进程继续运行。 |
 | `INTERACTION_REQUIRED`、`INPUT_SENT`、`INTERACTION_RESOLVED` | 后端明确提出请求、输入已提交、后端确认请求已解决。三者分别记录。 |
 | `JOB_COMPLETED`、`JOB_FAILED` | 作业正常完成或失败，携带退出和输出信息。 |
-| `JOB_TIMED_OUT`、`JOB_CANCELLED`、`JOB_STATE_UNKNOWN` | 达到运行期限、已确认取消、执行或退出状态待确认。超时事件携带当前状态，区分已请求终止与已确认退出。 |
+| `JOB_TIMEOUT_REQUESTED` | 硬运行期限到达，已请求终止，进入 `STOPPING`。 |
+| `JOB_TIMED_OUT`、`JOB_CANCELLED`、`JOB_STATE_UNKNOWN` | 分别表示超时后已确认整组退出、取消后已确认退出、执行或退出状态待核实。主进程退出、进程组退出、输出排空和最终结果发布分别记录。 |
 
-前台等待和运行期限的默认值与上限、作业并发、内存和磁盘输出预算、完成结果的保留容量与 TTL 均从[统一运行配置](../src/agent_org/harness/configuration.py)读取。首版保持每次命令独立启动，暂缓持久终端、重启后接管旧作业和跨 Agent 共享作业。PowerShell 与文件工具之间沿用本文已有的并发边界。
+各工具独立的选填项缺省策略、时间参数合法范围与上限、作业并发、内存和磁盘输出预算、完成结果的保留容量与 TTL 均从[统一运行配置](../src/agent_org/harness/configuration.py)读取。两个必填启动期限只取本次调用的显式值。首版保持每次命令独立启动，暂缓持久终端、重启后接管旧作业和跨 Agent 共享作业。PowerShell 与文件工具之间沿用本文已有的并发边界。
 
 ### 后台命令的沙箱验收
 
 在隔离工作区验证短命令前台完成，长命令在前台期限后只启动一次并从原截止时间超时。并行作业各自产生大量双流输出，验证收集不中断、游标稳定、截断可辨、退出尾部可续读。分别验证普通管道输入、结构化选择答复、过期交互、并发输入及结果未知时的重复发送防护。
 
-分别制造启动失败、等待登记与退出并发、进程组停止待确认、会话销毁及权限降级，核对实际进程、旧绑定回执、剩余句柄和作业名额。普通后端只输出提示文字时应仅有输出事件；声明支持交互事件的后端应能在前台期限前交付明确请求，输入后按后端反馈记录解决状态。调度与模型交付另按 [Harness 验收场景](Harness后台作业调度与交互管理设计.md#验收场景) 核对。
+分别验证启动后始终静默、stdout/stderr 任一路收到新字节、相同日志重复、没有输出的连续等待，以及静默回调与结束并发。两个作业使用不同阈值，断言事件代次、硬期限和最终状态各自独立。[跨层时序与验收](AgentOrg_后台命令执行与交互调度设计.md#联调验收场景)
+
+分别制造启动失败、等待登记与退出并发、进程组停止待确认、会话销毁及权限降级，核对实际进程、旧绑定回执、剩余句柄和作业名额。普通后端只输出提示文字时不会仅凭文字生成交互事件；声明支持交互事件的后端应能在前台期限前交付明确请求，输入后按后端反馈记录解决状态。调度与模型交付另按 [Harness 验收场景](Harness后台作业调度与交互管理设计.md#验收场景) 核对。
 
 ## 命令审批和系统管理权限
 

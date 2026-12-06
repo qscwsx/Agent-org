@@ -10,7 +10,7 @@
 | --- | --- |
 | ToolAdapter、AgentIdMapping | 根据可信调用身份转换作业与交互编号，校验工具参数，把模型工具映射到沙箱会话操作，记录已交付的输出游标。 |
 | EventDispatcher、InteractionTracker | 接收并去重沙箱事件，追踪提示是否进入模型请求、何时需要再次提醒，以及输入提交后的状态。 |
-| AgentScheduler、ConcurrencyController | 管理 Agent 状态、等待者、就绪队列与执行名额。用户消息、暂停、恢复、停止和审批答复由宿主控制入口接收。 |
+| AgentScheduler、WaitController、ConcurrencyController | 分别管理 Agent 状态和就绪队列、单次等待的条件与期限、执行名额。用户消息、暂停、恢复、停止和审批答复由宿主控制入口接收。 |
 
 沙箱内的 JobRegistry、OutputBuffer、InputController、ProcessMonitor、InteractionEvent 与 JobConcurrency 管理真实作业。Harness 按内部事件标识去重，根据会话、Agent 和权限绑定代次路由；遇到重复、乱序或待确认的通知，可查询沙箱当前状态。高频输出可合并通知，只向模型交付本次决策所需的内容。
 
@@ -22,10 +22,10 @@
 
 | 首版模型工具 | 业务参数和结果 |
 | --- | --- |
-| `powershell` | `command`、`yield_time_ms`、`timeout_ms`。完成则返回结果；仍在运行则返回短 `job_id`、状态、已收集输出和交互信息。 |
-| `read_job_output` | 输入短 `job_id`，可指定 `cursor`。返回状态、增量输出范围、截断信息和交互状态。默认从该 Agent 上次实际交付的输出位置续读。 |
+| `powershell` | 传入 `command`、工作目录 `cwd`（省略时用会话目录），按会话约定填写 `purpose`。`yield_time_ms` 和 `timeout_ms` 每次必填，缺失即拒绝启动。选填 `no_change_timeout_seconds`。返回短作业编号、状态、输出及触发返回的原因。 |
+| `read_job_output` | 输入短 `job_id`，可指定 `cursor`。返回状态、增量输出范围、截断信息和交互状态。默认从该 Agent 上次实际交付的输出位置续读。仅在内容确实进入模型请求后推进默认游标，并发读取和重试均须保留尚未交付的区间。 |
 | `write_stdin` | 输入短 `job_id`、原始 `input`，可附短 `interaction_id` 以限定答复对象。返回输入提交结果。 |
-| `wait_job` | 输入 `job_ids` 和 `wait_mode`。模式 `any` 等任一作业结束，`all` 等全部结束；任一目标出现未解决的明确交互时，两种模式均可提前返回，并携带相关作业和交互编号。 |
+| `wait_job` | 输入 `job_ids`、`wait_mode`（`all` 或 `any`），选填 `wait_timeout_ms`。完成条件、明确交互、有效的新静默事件、作业异常、等待到期或用户插话均可解除等待。 |
 | `cancel_job` | 输入短 `job_id`，请求停止该作业并返回已确认的状态。 |
 | `list_jobs` | 通过当前 Agent 的可信身份列出可访问作业的短编号、命令摘要、运行和交互状态。 |
 
@@ -49,14 +49,27 @@ InteractionTracker 为每个请求保存以下信息。
 
 **现有接入点。** 设计中的 `after_tool_batch` 对应当前 AgentLoop 将整批工具结果写入历史后的 `on_tool_results` 时点，目前该回调承接用户消息；接入运行时通知时需保存各自的来源。请求前投递及已发出确认可复用 `AgentLifecycle.before_request`、`RequestDelivery` 与 `on_request_sent`。`ContextPolicy.prepare` 负责请求上下文整理，进度报告接宿主事件出口，停止请求接 `request_cancel`。这些入口还需要接入后台事件队列和送达记录。[工具批次边界](../src/agent_org/harness/agent_loop/loop.py) · [请求投递生命周期](../src/agent_org/harness/agent_loop/lifecycle.py) · [上下文策略](../src/agent_org/harness/context/policy.py) · [会话事件与中断](../src/agent_org/harness/session.py)
 
+**静默事件的投递。** EventDispatcher 按 `(job_id, binding_generation, output_generation)` 合并 `JOB_NO_OUTPUT`。前台返回、等待结果和后台通知共享送达记录，实际交付后同一静默区间只唤醒一次。待送达期间若已产生新输出，合并或撤销过时通知，并附最新快照。再次等待到期仍可展示当前静默事实，返回原因是 `wait_timeout`。按工具批次重复提醒只适用于仍待处理的明确交互。用户消息带上用户来源，不能构成可信后端的交互确认。
+
 ## Agent 等待、唤醒与并发
 
-`wait_job` 保留原工具调用标识，登记等待条件，同时检查作业是否已经完成或已有待答交互。登记与状态检查必须并发协调，使得完成事件即便早于登记也能从状态中取到。满足条件立即返回；否则转为 `WAITING_TOOL`，释放 Agent 执行名额。等待期间由事件驱动，不轮询、不请求模型。唤醒时进入 `READY` 队列，获得名额后以原调用的工具结果恢复。普通输出到达本身不满足完成或交互等待条件。
+WaitController 为每次 `wait_job` 保存原工具调用、目标作业集、`all` / `any` 条件、单调时间到期点、已处理事件位置和取消信号。每次等待单独接受 `wait_timeout_ms`，省略时采用本工具配置的有限期限。登记等待与检查当前快照、订阅事件并发协调，以免错过已经完成的作业。条件尚未满足时转入 `WAITING_TOOL` 释放 Agent 执行名额，异步挂起期间无需模型请求。四个时间参数的归属见[后台命令执行与交互调度设计](AgentOrg_后台命令执行与交互调度设计.md#四类时间参数)。
+
+| 解除等待的条件 | 返回给发起方的结果 |
+| --- | --- |
+| `all` 全部完成或 `any` 任一完成 | 返回满足条件的作业结果。普通输出留在输出缓冲区。 |
+| 任一目标已有待处理的明确交互 | 两种等待模式都提前返回交互编号与提示；输入已提交、正等后端确认时，避免反复以同一请求唤醒。 |
+| 新的、尚未送达且仍有效的 `JOB_NO_OUTPUT` | 返回 `no_change_timeout`、短作业编号、当前状态和可用的新输出。 |
+| 严重运行错误、`JOB_TIMEOUT_REQUESTED` 或退出待确认 | 返回实际状态与原因。请求终止时可仍为 `STOPPING`，超时后的退出确认由后续 `JOB_TIMED_OUT` 表示。 |
+| 单次等待到期 | 返回 `wait_timeout` 与最新状态。解除本次订阅，作业继续按原硬期限运行。 |
+| 用户插话或取消等待 | 解除原等待并保留作业，插话通过宿主消息入口送达。若另有终止命令的授权，再调用作业取消接口。 |
+
+多个条件同时满足时，原等待调用只完成一次。唤醒后进入 `READY` 队列，获得名额并复核 Agent 状态、会话与绑定代次后交付原调用的结果。已暂停的 Agent 保留消息直至用户恢复。Agent 再次主动等待可指定新的等待时长。
 
 | Agent 状态 | 后台事件和控制操作 |
 | --- | --- |
 | `READY`、`RUNNING` | 就绪时按队列获取名额。模型请求途中保存新事件，执行工具时在安全批次边界交付。 |
-| `WAITING_TOOL` | 满足所登记的完成或交互条件后只入队一次。用户仅取消等待时解除等待者，后台命令仍按原策略运行。 |
+| `WAITING_TOOL` | 满足所登记的返回条件后只入队一次。用户仅取消等待时解除等待者，后台命令仍按原策略运行。 |
 | `WAITING_APPROVAL` | 保存事件并继续等待所属事项的审批决定。 |
 | `PAUSED` | 停止新的模型步骤，保留消息和事件；默认保留后台命令，宿主策略也可取消。用户恢复后重新入队。 |
 | `STOPPING`、`FINISHED`、`FAILED` | 停止时阻止新的派发，协调沙箱取消所属作业。终态保留必要记录，销毁 Agent 时关闭所属会话并回收资源。 |
@@ -66,9 +79,9 @@ InteractionTracker 为每个请求保存以下信息。
 | 拟用配置项 | 作用范围 |
 | --- | --- |
 | `MAX_ACTIVE_AGENTS` | ConcurrencyController 限制获得执行名额的 Agent 数。 |
-| `MAX_RUNNING_JOBS`、`MAX_JOBS_PER_SESSION` | 沙箱 JobConcurrency 限制全局和单会话的运行作业。满额返回 `JOB_LIMIT_REACHED`。 |
+| `MAX_RUNNING_JOBS`、`MAX_JOBS_PER_SESSION` | 各 Worker 共享的沙箱 JobConcurrency 限制全局和单会话的运行作业。满额返回 `JOB_LIMIT_REACHED`。 |
 
-运行数值由[项目统一运行配置](../src/agent_org/harness/configuration.py)管理。例如 A 等作业时仍占用一个命令作业名额，其他 Agent 可以使用释放的 Agent 名额。作业结束后，A 按队列等待调度。首版采用事件等待，无需创建专门的等待 Agent。
+运行数值由[项目统一运行配置](../src/agent_org/harness/configuration.py)管理。例如 A 等作业时仍占用一个命令作业名额，其他 Agent 可以使用释放的 Agent 名额。作业结束后，A 按队列等待调度。首版采用事件等待，无需创建专门的等待 Agent。 作业名额满时仍能读取、等待和取消已有作业，宿主继续接收用户控制消息。
 
 ## 一次后台交互
 
@@ -84,6 +97,7 @@ Agent 启动安装程序，前台等待届满后得到作业 1，随即读取其
 | 首次返回或主动读取已含提示 | 两个投递入口共用送达状态，一次请求中只出现一次提示；未发出的请求保留待交付项。 |
 | 后台出现明确交互、多轮未答 | 在安全批次边界通知，按配置间隔再次提醒。有效输入暂停提醒，旧交互编号被拒，后端确认解决后关闭记录。普通提示文字可由 Agent 主动处理。 |
 | `wait_job` 的 `any`、`all` | 覆盖登记前已结束、登记与退出同时发生、已有交互及等待中出现交互。每次等待有且只有一个原调用结果。 |
+| 有限等待、静默去重与插话 | 同一作业两次等待可设不同期限；省略期限仍有限。未交付且有效的静默事件仅唤醒一次，普通查询不重置。用户插话可解除等待，暂停仍由用户决定何时恢复。 |
 | 名额已满与用户插话 | 等作业的 Agent 释放执行名额，命令继续占作业名额。完成后进入队列；暂停、审批、用户补充和停止按所属事项处理。 |
 | 暂停、停止、降级和销毁 | 暂停时事件不自动恢复 Agent，取消等待不终止命令；停止和销毁核对进程组回收，权限降级后旧事件不能驱动新绑定。 |
 
