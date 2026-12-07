@@ -9,7 +9,7 @@
 | 本地 DSH 调用 Agent-org | Agent-org 作为 MCP Server，对外发布工具 | 已有 stdio 服务。通过云端 URL 接单还需要 HTTP 入口和面向事项的宿主接口 |
 | Agent-org Worker 调用第三方工具 | Agent-org 作为 MCP Client，发现并调用对方发布的工具 | 宿主为 Worker 的适配器创建 `MCPServices`，按服务和工具名配置 |
 
-本方案解决第二行。现有服务端的具体用法见[工具使用说明](工具使用说明.md)，现有测试的连接方式见 [test_mcp_tools.py](../tests/test_mcp_tools.py)。
+本方案解决第二行。现有服务端的具体用法见[工具使用说明](工具使用说明.md)，入站 stdio 的连接方式见[服务端回归](../tests/test_mcp_tools.py)，Worker 出站的配置、目录刷新和调用回放见[客户端回归](../tests/test_mcp_client.py)。
 
 ## 给业务设置页的接口
 
@@ -57,7 +57,7 @@ HTTP 认证示例为 `"headers_from_env": {"Authorization": "QUOTES_AUTH_HEADER"
 | 提供一个通用的 `call_mcp(server, tool, arguments)` | 模型需要自己选服务、选工具，再构造嵌套参数 | 适合人工连通性调试。对模型而言会失去逐工具的字段提示，增加一层参数包装 |
 | Worker 的所有工具一律经 MCP 调用 | 本地工具也要处理连接、取消和会话恢复 | 适用于明确要求工具统一跨进程执行的部署。目前没有这个前提 |
 
-DSH 的 MCP 客户端采用第一条路线。它读取远端工具的 `inputSchema`，用带服务名的本地名称注册，转发时使用远端原名。Agent-org 可以沿用这个边界，保留自己的 Python 调度和回合快照。[DSH 本地参考源码](../../Penetration_agent/deepseek_harness/packages/mcp/mcp-client/src/tools.ts)
+DSH 的 MCP 客户端采用第一条路线。它读取远端工具的 `inputSchema`，用带服务名的本地名称注册，转发时使用远端原名。Agent-org 已实现这一映射，使用自己的 Python 调度和回合快照。[远端工具映射](../src/agent_org/harness/mcp/remote_tools.py)
 
 ## 一次报价查询怎么走
 
@@ -102,4 +102,4 @@ DSH 的 MCP 客户端采用第一条路线。它读取远端工具的 `inputSche
 3. **验证故障隔离。** 用测试服务模拟目录刷新、撤权、慢响应、断线和重启。报价 Worker 等待远端时，纪要 Worker 仍能使用本地工具。断线后检查测试服务的写入计数，确认未重复执行。
 4. **再验证模型使用效果。** 用固定任务和权限配置，对照首次参数合法率、纠错次数、重复调用、任务完成率、耗时及上下文开销。协议和 Schema 测试通过只能证明接入正确；比较真实模型效果须另按用户授权执行。
 
-首版完成的判据是：一个获授权的 Worker 能发现第三方工具、成功调用并续读，另一会话看不到未授权工具；远端故障后，本地工具仍可用，已发送的操作不会被自动执行第二次。
+现有隔离回归覆盖上述协议接入、目录刷新、授权隔离、超时后的未知结果，以及 stdio 和 Streamable HTTP 两种传输。报价服务和模型响应均来自测试夹具。第四项的真实模型效果对照仍需单独验证。[客户端回归](../tests/test_mcp_client.py) · [报价服务夹具](../tests/fixtures/mcp_quotes.py)
