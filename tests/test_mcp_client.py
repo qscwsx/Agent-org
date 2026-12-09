@@ -1,6 +1,5 @@
 '''以隔离报价服务验证出站 MCP 探测、选择和转发。示例：python -m unittest discover -s tests。'''
 
-import asyncio
 import json
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -21,7 +20,6 @@ from agent_org.harness.model.protocol_model import ProtocolModel
 from agent_org.harness.mcp.client import (
     HttpEndpoint, MCPServices, ServiceSelection, StdioEndpoint, test_connection as probe,
 )
-from agent_org.harness.mcp.server import AdapterMCPServer
 from agent_org.harness.tools.adapter import ToolAdapter, ToolSnapshot
 from agent_org.harness.tools.presentation import PurposeExtension
 from agent_org.harness.tools.strict_codec import decode_arguments, encode_arguments
@@ -75,9 +73,6 @@ class ClientTest(unittest.TestCase):
         self.services.configure(self.config)
         self.assertTrue(self.call("read", {"currency": "USD"}, snapshot)["success"])
         self.assertFalse(self.call("retire", {})["success"])
-        inbound = AdapterMCPServer(self.adapter)
-        self.assertNotIn(spec.name, [t.name for t in asyncio.run(inbound.list_tools())])
-        self.assertTrue(asyncio.run(inbound.call_tool(spec.name, fields)).isError)
         changed = self.config.model_copy(update={"tools": frozenset({"retire"})})
         self.services.configure(changed)
         self.assertFalse(self.call("read", {"currency": "CNY"}, snapshot)["success"])

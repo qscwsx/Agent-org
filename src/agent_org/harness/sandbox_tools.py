@@ -4,7 +4,6 @@ from __future__ import annotations
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
-from dataclasses import replace
 import importlib.util
 import json
 from pathlib import Path
@@ -69,7 +68,6 @@ class SandboxTools:
         self._candidates: set[str] = self.ledger.active_jobs()
         self._loop: AgentLoop | None = None
         self.detached = False
-        self.publish_to_mcp = False
         self._owner_key = (session.manager.state_directory.resolve(), session.session_id)
 
     def _release_owner(self) -> None:
@@ -82,7 +80,7 @@ class SandboxTools:
                 self.session.approval_wait = nullcontext
 
     def install(
-        self, adapter: ToolAdapter, directory: Path, *, publish_to_mcp: bool,
+        self, adapter: ToolAdapter, directory: Path, *,
         allowed: Collection[str] | None, transforms: Sequence[Callable],
     ) -> None:
         '''按实际授权注册可信工具清单。示例：adapter.bind_sandbox 会调用 install。'''
@@ -95,7 +93,6 @@ class SandboxTools:
         entry.loader.exec_module(module)
         functions = {function.__name__: function for function in module.build_tools(self.invoke)}
         operations = self.session.describe()['operations']
-        self.publish_to_mcp = publish_to_mcp
         with ExitStack() as preparing:
             with _owner_lock:
                 previous = _owners.get(self._owner_key)
@@ -117,8 +114,7 @@ class SandboxTools:
                     function.mcp_input_schema = schema
                 # 等待或审批期间可以归还整个 Agent 的名额。其余同批调用在安全边界排队。
                 function.scheduling_barrier = True
-                spec = replace(ToolSpec.from_function(function, plugin_id=manifest.id),
-                               outbound_only=not publish_to_mcp)
+                spec = ToolSpec.from_function(function, plugin_id=manifest.id)
                 for transform in transforms:
                     spec = spec.with_function(transform(spec.function))
                 preparing.callback(adapter.register_plugin(manifest, (spec,)))

@@ -5,7 +5,6 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import replace
 import os
-import asyncio
 from pathlib import Path
 import shutil
 import sqlite3
@@ -140,10 +139,8 @@ class ManagerTests(TestCase):
         self.assertTrue(changed.invoke('write_file', args, '新确认')['success'])
 
     def test_missing_executor_and_read_only_snapshot(self) -> None:
-        '''指定的执行器缺失时不发布命令绑定；未授权的普通 MCP 保持旧目录。'''
+        '''核对执行器缺失与只读绑定。例如只读 Worker 可读取文件。'''
         from agent_org.harness.tools.adapter import ToolAdapter
-        from agent_org.harness.mcp.server import AdapterMCPServer
-        import asyncio
         self.manager._shell_paths['7'] = self.root / '不存在.exe'
         with self.assertRaisesRegex(SandboxError, 'pwsh.exe'):
             self.manager.open_session(replace(self.binding, operations={'command.run': 'allow'}))
@@ -154,9 +151,6 @@ class ManagerTests(TestCase):
         self.assertIn('read_file', adapter.snapshot().schemas())
         self.assertNotIn('write_file', adapter.snapshot().schemas())
         self.assertNotIn('powershell', adapter.snapshot().schemas())
-        self.assertNotIn('read_file', [
-            t.name for t in asyncio.run(AdapterMCPServer(adapter).list_tools())
-        ])
 
     def test_restart_at_rebind_and_one_time_call(self) -> None:
         '''让独立宿主在记录重绑意图后退出，核实授权、代次、暂停状态及原文件回执。'''
@@ -310,44 +304,10 @@ os._exit(0)
         changed = self.manager.rebind_session(writer.session_id, self.binding, request_id='重新选择')
         self.assertTrue(changed.paused)
 
-    def test_mcp_file_delivery_and_screenshot_policy(self) -> None:
-        '''用独立入站 stdio 身份验证读后立即写，并在模型投射与 MCP 编码时重新核实截图读取权限。'''
-        from mcp import ClientSession, StdioServerParameters
-        from mcp.client.stdio import stdio_client
+    def test_screenshot_policy(self) -> None:
+        '''验证截图读取遵循当前沙箱权限。例如暂停后拒绝读取。'''
         from PIL import Image
         from agent_org.harness.model.image_base64 import read_image
-        target = self.root / '材料.txt'
-        target.write_text('原文', encoding='utf-8')
-        code = """
-import asyncio, sys
-from pathlib import Path
-from agent_org.sandbox import SandboxManager, SessionBinding, PermissionProfile
-from agent_org.harness.tools.adapter import ToolAdapter
-from agent_org.harness.mcp.server import AdapterMCPServer
-with SandboxManager(Path(sys.argv[1])) as manager:
-    session = manager.open_session(SessionBinding('项目','事项','入站',Path(sys.argv[2]),
-        PermissionProfile.FULL_ACCESS,operations={'fs.read':'allow','fs.write':'allow'}))
-    adapter = ToolAdapter()
-    adapter.bind_sandbox(session,publish_to_mcp=True)
-    asyncio.run(AdapterMCPServer(adapter).run_stdio())
-"""
-        async def check_wire() -> None:
-            '''客户端实际收到读取结果后才发起覆盖，宿主需在写入准入前确认原页送达。'''
-            params = StdioServerParameters(
-                command=sys.executable,
-                args=['-s', '-c', code, str(self.private.parent / '入站库'), str(self.root)],
-                env={'PYTHONPATH': str(Path(__file__).resolve().parents[1] / 'src'), 'PYTHONUTF8': '1'},
-            )
-            async with stdio_client(params) as streams, ClientSession(*streams) as client:
-                await client.initialize()
-                observed = await client.call_tool('read_file', {'path': target.name, 'purpose': '查看全文'})
-                self.assertEqual('原文', observed.structuredContent['content'])
-                saved = await client.call_tool('write_file', {
-                    'path': target.name, 'content': '客户端修改', 'purpose': '修改已读材料',
-                })
-                self.assertFalse(saved.isError, saved)
-        asyncio.run(check_wire())
-        self.assertEqual('客户端修改', target.read_text(encoding='utf-8'))
         picture = self.root / '原图.png'
         Image.new('RGB', (2, 2)).save(picture)
         view = self.manager.open_session(replace(self.binding, profile_id=PermissionProfile.FULL_ACCESS))

@@ -6,7 +6,7 @@
 
 ## 接入 Worker
 
-宿主使用已经建立的 `SandboxSession` 创建专属适配器，再交给 `ConversationSession.run`。一个活跃绑定只能由一个适配器接管中断与审批等待。入站 MCP 使用独立绑定，发布方式见[工具使用说明](工具使用说明.md#从宿主发布)。
+宿主使用已经建立的 `SandboxSession` 创建专属适配器，再交给 `ConversationSession.run`。一个活跃绑定只能由一个适配器接管中断与审批等待。
 
 ```python
 from threading import Event
@@ -34,7 +34,7 @@ reply = conversation.run(
 | 条件满足 | 后端返回完成、交互、静默、单次等待到期或中断等原因。仍需执行且未被取消的回合重新排队，获得名额后处理原调用的结果。 |
 | 用户插话 | 宿主调用 `conversation.interject(text)` 将补充保存到所属 Agent，并解除前台等待。确认暂停和恢复由用户另行发起。 |
 
-调度器按回合分配名额，宿主直接调用或入站 MCP 调用不会占用模型回合名额。作业并发及四类时间参数见[后端的命令与作业](Windows沙箱接入与验收.md#命令与作业)。[调度器实现](../src/agent_org/harness/sandbox_scheduler.py) · [统一运行配置](../src/agent_org/harness/configuration.py)
+调度器按回合分配名额，宿主直接调用不会占用模型回合名额。作业并发及四类时间参数见[后端的命令与作业](Windows沙箱接入与验收.md#命令与作业)。[调度器实现](../src/agent_org/harness/sandbox_scheduler.py) · [统一运行配置](../src/agent_org/harness/configuration.py)
 
 ## 工具快照与短编号
 
@@ -46,7 +46,7 @@ reply = conversation.run(
 
 1. **登记候选。** 启用 `command.control=allow` 的绑定订阅作业事件，按会话、代次和 Agent 核对来源。明确交互及静默事件加入候选，作业结束时移除。普通 stdout/stderr 仍是程序输出。
 2. **构造下一次请求。** `AgentLoop` 在整批工具完成后登记批次；上下文策略准备好本次模型历史后，`receipt_scope` 重新查询候选状态。若本次请求已有工具结果完整展示同一交互或静默事件，就跳过重复提醒。后台新提示作为宿主通知加入，保留原调用的工具结果。[回合循环](../src/agent_org/harness/agent_loop/loop.py) · [通知与请求视图](../src/agent_org/harness/sandbox_notifications.py)
-3. **确认送达。** 模型传输建立响应后，按实际请求的回执核对工具调用 ID、结果内容和新增消息，再推进文件观测、连续输出游标及通知状态。发送未获确认时保留待投递项。入站 MCP 在对应 stdio 回复成功刷出后确认结构化结果。[协议回执](../src/agent_org/harness/model/protocols/receipts.py) · [MCP 回复确认](../src/agent_org/harness/mcp/server.py)
+3. **确认送达。** 模型传输建立响应后，按实际请求的回执核对工具调用 ID、结果内容和新增消息，再推进文件观测、连续输出游标及通知状态。发送未获确认时保留待投递项。[协议回执](../src/agent_org/harness/model/protocols/receipts.py)
 4. **再次提醒。** 明确交互仍待答时，按完整工具批次数及 `INTERACTION_REMINDER_INTERVAL_ROUNDS` 再提醒。输入已提交时停止重复提示，后端确认或产生新请求后更新。静默事件按作业和输出代次去重；实际请求前出现了新输出，先前的静默提醒随之失效。
 
 ## 暂停后的续聊投递

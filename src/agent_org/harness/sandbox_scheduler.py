@@ -85,7 +85,7 @@ class AgentScheduler:
         '''作业或审批等待期间让出名额，唤醒后重新入队。示例：with scheduler.waiting('WAITING_TOOL'): ...。'''
         item = self._current.get()
         if item is None or item.state != 'RUNNING':
-            # 宿主直接调用和入站 MCP 没有占用模型名额。
+            # 宿主直接调用 没有占用模型名额。
             yield
             return
         with self._changed:

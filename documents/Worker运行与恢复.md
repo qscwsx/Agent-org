@@ -40,4 +40,4 @@ finally:
 
 流式请求分别限制等待首个片段、后续片段空闲和关闭的时间。`usage_snapshot` 根据最近一次请求的供应商用量和已知模型窗口计算占用；窗口未知时返回 `unknown`。需要排查中断或上下文告警时，可查看对应模块。[流执行与取消](../src/agent_org/harness/model/cancellable_stream.py) · [流重试策略](../src/agent_org/harness/model/stream_policy.py) · [上下文用量](../src/agent_org/harness/model/context_usage.py)
 
-工具集按每一步生成快照。`adapter.snapshot().schemas()` 包含取快照时已安装的工具扩展；Worker 和入站 MCP 在各自初始化时加入 `purpose`。如模型启用了严格传输，另需核对编码后的模型请求。[工具适配器](../src/agent_org/harness/tools/adapter.py) · [严格参数编解码](../src/agent_org/harness/tools/strict_codec.py) · [Worker 与入站 MCP 的 Schema 回归](../tests/test_mcp_tools.py)
+工具集按每一步生成快照。`adapter.snapshot().schemas()` 包含取快照时已安装的工具扩展。Worker 初始化时加入 `purpose`。如模型启用了严格传输，另需核对编码后的模型请求。[工具适配器](../src/agent_org/harness/tools/adapter.py) · [严格参数编解码](../src/agent_org/harness/tools/strict_codec.py) · [Worker 工具 Schema 回归](../tests/test_internal_tools.py)

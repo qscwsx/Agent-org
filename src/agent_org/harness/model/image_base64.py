@@ -35,7 +35,7 @@ def read_image(
         with image_path.open("rb") as source:
             raw = source.read(cfg.SCREENSHOT_MAX_BYTES)
     else:
-        # 校验、模型投递和入站 MCP 投递均通过此读取端口。
+        # 校验与模型投递均通过此读取端口。
         raw = reader(image_path, cfg.SCREENSHOT_MAX_BYTES)
     if len(raw) >= cfg.SCREENSHOT_MAX_BYTES:
         raise ValueError(f'截图大小须小于 {cfg.SCREENSHOT_MAX_BYTES} 字节')

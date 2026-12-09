@@ -120,7 +120,7 @@ class ToolAdapter:
     Pass get_tools() to the model adapter's bind_tools() for schema generation.
     """
 
-    # 没有显式宿主绑定的旧 Worker 及入站 MCP 沿用原有工具目录。
+    # 没有显式宿主绑定的旧 Worker 沿用原有工具目录。
     sandbox_tools: SandboxTools | None = None
 
     # 校验并发度和插件目录，加载 common 工具并索引可选插件。
@@ -300,11 +300,11 @@ class ToolAdapter:
                 self._cleanup.callback(self._interruptors.discard, interrupt)
 
     def bind_sandbox(
-        self, session: SandboxSession, *, publish_to_mcp: bool = False,
+        self, session: SandboxSession,
     ) -> SandboxTools:
         '''为当前适配器发布获准的本机工具。示例：adapter.bind_sandbox(manager.open_session(binding))。
 
-        专用入站 MCP 连接由宿主显式传入 publish_to_mcp=True。重新绑定须先确认旧会话关闭。
+        重新绑定须先确认旧会话关闭。
         '''
         from ..sandbox_tools import SandboxTools
 
@@ -317,8 +317,10 @@ class ToolAdapter:
                 self.sandbox_tools.close()
                 self.sandbox_tools = None
             bound = SandboxTools(session)
-            bound.install(self, DEFAULT_SKILLS_DIRECTORY / 'sandbox', publish_to_mcp=publish_to_mcp,
-                          allowed=self._remote_allowed, transforms=self._remote_transforms)
+            bound.install(
+                self, DEFAULT_SKILLS_DIRECTORY / 'sandbox',
+                allowed=self._remote_allowed, transforms=self._remote_transforms,
+            )
             self.sandbox_tools = bound
             # 同一适配器可在用户暂停后换代。只注册一份当前绑定的回调，避免持有所有旧会话。
             if self._interrupt_sandbox not in self._interruptors:
@@ -695,13 +697,9 @@ class ToolAdapter:
                 tuple((item['id'], item['description']) for item in self.get_skill_descriptions()))
             if facts is not None:
                 visible = {spec.name for spec in snapshot.specs}
-                # 截图也使用当前绑定的授权。普通 Worker 的截图上下文不能借入站 MCP 共享。
-                projected = tuple(
-                    replace(spec, outbound_only=True) if spec.name == 'view_image'
-                    and not self.sandbox_tools.publish_to_mcp else spec for spec in snapshot.specs
+                snapshot = replace(
+                    snapshot, environment=self.sandbox_tools.model_description(facts, visible),
                 )
-                snapshot = replace(snapshot, specs=projected,
-                                   environment=self.sandbox_tools.model_description(facts, visible))
             snapshot.instructions()
             return snapshot
 
@@ -871,8 +869,7 @@ class ToolAdapter:
                 return ToolMessage(call.id, {'success': False, 'error': {
                     'code': 'INVALID_ARGUMENT', 'message': 'Tool name must be a string'}})
             from .validation import validate_call
-            # Direct host calls use the same validation as model/MCP calls, with
-            # purpose required only when that input extension was installed.
+            # 宿主直接调用与模型调用共用校验逻辑，启用用途扩展时要求填写 purpose。
             if not isinstance(call.arguments, dict) and 'presentation.purpose' not in self.extensions:
                 return ToolMessage(call.id, '工具格式错误')
             schema = schemas.get(call.name) if isinstance(call.name, str) else None

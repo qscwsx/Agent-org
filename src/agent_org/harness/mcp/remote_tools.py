@@ -97,4 +97,4 @@ def remote_spec(
     forward.__name__ = tool.public_name
     forward.__doc__ = tool.description
     forward.mcp_input_schema = deepcopy(tool.input_schema)
-    return ToolSpec("mcp." + tool.public_name, forward, outbound_only=True)
+    return ToolSpec("mcp." + tool.public_name, forward)

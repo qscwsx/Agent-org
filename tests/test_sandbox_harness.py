@@ -1,7 +1,6 @@
 '''用隔离账本、进程事件及固定模型回放验证工具目录、调度、送达和暂停续聊。'''
 from __future__ import annotations
 
-import asyncio
 from collections import Counter
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
@@ -23,7 +22,6 @@ from agent_org.harness.context.history import MessageHistory
 from agent_org.harness.context.messages import (
     AssistantMessage, ToolCall, ToolMessage, UserMessage, message_record,
 )
-from agent_org.harness.mcp.server import AdapterMCPServer
 from agent_org.harness.model.base import ModelAdapter
 from agent_org.harness.model.protocol_model import ProtocolModel
 from agent_org.harness.model.protocols.common import Chunk, FunctionDelta, ToolDelta, chunk
@@ -301,7 +299,7 @@ class SandboxHarnessTest(TestCase):
         return message.content
 
     def test_schema_permissions_and_limits(self) -> None:
-        '''验证会话目录、必填字段、统一上限及 MCP 独立发布。示例：未获准入站连接看不到 powershell。'''
+        '''验证 Worker 工具的权限与参数上限。例如缺少读取权限时目录隐藏 read_file。'''
         session = _Binding(self.root, '复核')
         session.operations['fs.read'] = 'deny'
         session.operations['fs.write'] = 'deny'
@@ -322,13 +320,6 @@ class SandboxHarnessTest(TestCase):
                 rejected = self.call(adapter, str(fields), 'powershell', command='echo', **fields)
                 self.assertFalse(rejected['success'])
             self.assertEqual(session.calls, [])
-        self.assertNotIn('powershell', [tool.name for tool in asyncio.run(AdapterMCPServer(adapter).list_tools())])
-        separate = ToolAdapter()
-        self.addCleanup(separate.close)
-        separate.bind_sandbox(_Binding(self.root, '显式入站'), publish_to_mcp=True)
-        published = asyncio.run(AdapterMCPServer(separate).list_tools())
-        self.assertIn('powershell', {tool.name for tool in published})
-        self.assertIn('purpose', next(tool for tool in published if tool.name == 'powershell').inputSchema['required'])
 
     def test_live_quarantine_and_plugin_selection(self) -> None:
         '''同一份快照只查一次授权；从已发布到派发之间发生隔离时拒绝旧工具和截图。'''
@@ -336,7 +327,7 @@ class SandboxHarnessTest(TestCase):
         with patch.object(session, 'describe', wraps=session.describe) as observed:
             before = adapter.snapshot()
             self.assertEqual(observed.call_count, 1)
-        self.assertTrue(next(spec for spec in before.specs if spec.name == 'view_image').outbound_only)
+        self.assertIn('view_image', before.schemas())
         adapter.configure_plugins({'sandbox.powershell': False})
         environment = adapter.snapshot().environment
         self.assertIn('read_file', environment)
@@ -497,7 +488,7 @@ class SandboxHarnessTest(TestCase):
         other = ToolAdapter()
         self.addCleanup(other.close)
         with self.assertRaisesRegex(ValueError, 'ALREADY_BOUND'):
-            other.bind_sandbox(old, publish_to_mcp=True)
+            other.bind_sandbox(old)
         old.block = 'powershell'
         old.interrupted.set()
         page = self.call(adapter, '原启动', 'powershell', command='echo', yield_time_ms=5, timeout_ms=50)

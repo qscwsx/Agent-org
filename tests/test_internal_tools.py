@@ -84,3 +84,20 @@ class BuiltinToolsTest(TestCase):
             projected = model.project_screenshots(messages)
             self.assertIn("data:image/png;base64,", json.dumps(projected[-1]))
             self.assertNotIn("base64", json.dumps(messages))
+
+    def test_skill_purpose_schema(self) -> None:
+        '''检查 Worker 的技能参数。例如目录查询须提供非空 purpose，并能经严格模式往返。'''
+        snapshot = self.adapter.snapshot()
+        skill = next(spec for spec in snapshot.specs if spec.name == "skill")
+        schema = skill.model_schema()["function"]["parameters"]
+        arguments = {"query": "list all", "purpose": "检查技能目录"}
+        validator = Draft7Validator(schema)
+        validator.validate(arguments)
+        for invalid in (
+            {"query": "list all"},
+            {**arguments, "purpose": ""},
+            {**arguments, "purpose": "  "},
+        ):
+            self.assertFalse(validator.is_valid(invalid))
+        snapshot.instructions(strict=True)
+        self.assertEqual(decode_arguments(encode_arguments(arguments, schema), schema), arguments)
