@@ -1,6 +1,8 @@
 '''Agent-org 的运行参数。时间单位为秒，输出上限的单位为 token。'''
 import math
 import os
+from pathlib import Path
+import tomllib
 
 
 # 单次 run 的模型轮数；None 沿用参考实现，直到任务结束或被取消。
@@ -89,6 +91,29 @@ LOG_TRACEBACK_CHARS: int = 16_000
 # MCP 建连及完整目录发现的总期限，以及单次远端业务调用的期限（秒）。
 MCP_DISCOVERY_TIMEOUT_SECONDS: float = 15.0
 MCP_CALL_TIMEOUT_SECONDS: float = 60.0
+
+
+SANDBOX_CONFIG_PATH: Path = Path(__file__).resolve().parents[3] / 'config' / 'sandbox.toml'
+
+
+def sandbox_process_environment() -> dict[str, str]:
+    '''按部署配置返回新作业的环境副本。示例：env = sandbox_process_environment()。
+
+    已有部署未提供配置文件时沿用完整继承。配置文件存在时核对继承模式，
+    字段缺失或模式不受支持会在创建子进程前报错。
+    '''
+    try:
+        with SANDBOX_CONFIG_PATH.open('rb') as stream:
+            settings = tomllib.load(stream)
+    except FileNotFoundError:
+        return os.environ.copy()
+    try:
+        mode = settings['sandbox']['environment']['inherit']
+    except (KeyError, TypeError) as exc:
+        raise ValueError('sandbox.toml 需要设置 sandbox.environment.inherit = "all"') from exc
+    if mode != 'all':
+        raise ValueError('sandbox.environment.inherit 当前仅支持 "all"')
+    return os.environ.copy()
 
 
 def _value(name, alias=None):

@@ -188,7 +188,7 @@ def _launcher(
     app = system / 'cmd.exe'
     key = 'AGENTORG_COMMAND_' + uuid4().hex.upper()
     exe, src = key + '_EXE', key + '_SRC'
-    env = os.environ.copy()
+    env = cfg.sandbox_process_environment()
     env[exe] = str(shell)
     env[src] = f'Remove-Item Env:{src},Env:{exe} -ErrorAction Stop\n' + script
     # Windows 环境块按不区分大小写的名称排序并以双 NUL 结束。

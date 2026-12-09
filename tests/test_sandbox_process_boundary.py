@@ -10,8 +10,10 @@ import subprocess
 from tempfile import TemporaryDirectory
 from threading import Event
 from unittest import TestCase, skipUnless
+from unittest.mock import patch
 from uuid import uuid4
 
+from agent_org.harness import configuration as cfg
 from agent_org.sandbox.processes import ProcessRuntime
 from agent_org.sandbox.windows_security import SecurityContext, WorkspaceSecurity
 
@@ -78,6 +80,27 @@ class NativeBoundaryTests(TestCase):
         if not shells:
             self.skipTest('本机未安装 PowerShell')
         return shells
+
+    def test_environment_inheritance(self) -> None:
+        '''用虚构变量验证 all 模式。例如只读 PowerShell 也收到启动时的中文值。'''
+        _, _, reader = self.bindings()
+        with patch.dict(os.environ, {'AGENTORG_TEST_INHERIT': '报价 样例'}):
+            result = self.invoke(self.runtime, reader, self.shells()[0], '$env:AGENTORG_TEST_INHERIT')
+        self.assertEqual(result['exit_code'], 0, result)
+        self.assertEqual(result['stdout'].strip(), '报价 样例')
+
+    def test_environment_config_validation(self) -> None:
+        '''在临时目录模拟旧部署和非法配置，例如 inherit 填 none 时拒绝构造启动环境。'''
+        config = self.base / 'sandbox.toml'
+        with patch.object(cfg, 'SANDBOX_CONFIG_PATH', config), patch.dict(
+            os.environ, {'AGENTORG_TEST_INHERIT': '样例'}, clear=True,
+        ):
+            self.assertEqual(cfg.sandbox_process_environment(), {'AGENTORG_TEST_INHERIT': '样例'})
+            for field in ('inherit = "none"', 'inherit = true', 'other = "all"'):
+                with self.subTest(field=field):
+                    config.write_text('[sandbox.environment]\n' + field, encoding='utf-8')
+                    with self.assertRaisesRegex(ValueError, r'sandbox\.environment\.inherit'):
+                        cfg.sandbox_process_environment()
 
     def test_write_rename_delete_and_cross_workspace_protection(self) -> None:
         '''分别核验正常写入、同标签跨目录删除及只读重命名/创建拒绝，确认磁盘原文。'''

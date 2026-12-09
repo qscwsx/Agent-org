@@ -73,6 +73,15 @@ description = manager.describe_session(session.session_id)
 
 ## 命令与作业
 
+宿主通过[沙箱配置文件](../config/sandbox.toml)设置 PowerShell 的环境变量继承方式。
+
+```toml
+[sandbox.environment]
+inherit = "all"
+```
+
+`all` 是默认值，也是当前唯一支持的模式。每个作业启动时复制宿主进程当时的全部环境变量，包括宿主已经设置的代理、开发环境变量和 API 密钥。此设置适用于全部 Windows 权限模式和自定义 PowerShell Host。修改配置在下次启动作业时生效。旧部署缺少此文件时沿用完整继承；已提供的配置缺少该字段或填写其他值时，启动会报错。
+
 每次启动产生一个会话所属的内部作业和独立的 Windows Job Object。运行时使用绑定选定的令牌、PowerShell 和工作目录，隐藏控制台并收集 UTF-8 输出。查询、输入、等待和取消都按会话与代次核对作业归属。取消或超时先请求停止，再核实整个进程组退出；主进程退出后还须核对组内其余进程。退出待确认期间继续占用作业名额。[作业运行时](../src/agent_org/sandbox/processes.py) · [Windows 进程组](../src/agent_org/sandbox/windows_process.py)
 
 ![Windows Job Object 管理受管进程及其子进程](assets/command-jobs/windows-job.png)
