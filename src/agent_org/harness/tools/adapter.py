@@ -98,7 +98,7 @@ class ToolSnapshot:
             missing = set(spec.requires_tools) - schemas.keys()
             if missing:
                 raise ValueError('TOOL_DEPENDENCY_MISSING: ' + spec.name + ': ' + ', '.join(sorted(missing)))
-        sections = ['## 本轮已启用的工具与 Skill\n仅本轮 API tools 中的工具可调用，历史说明不代表当前授权。']
+        sections = ['## 本轮已启用的工具与 Skill']
         if self.environment:
             sections.append(self.environment)
         if strict:
