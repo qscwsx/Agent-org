@@ -52,7 +52,7 @@ def validate_call(call, schema=None, *, require_purpose=True):
             and 'arguments' not in schema.get('properties', {})):
         return _error('TOOL_ARGUMENT_NESTING',
                       '工具未执行：已改为扁平参数。请移除内层 arguments 包装，将 operation、command、'
-                      'session_id、query 等所需字段直接放入 function.arguments 编码的同一个 JSON 对象。'
+                      'query 等本次 Schema 声明的字段直接放入 function.arguments 编码的同一个 JSON 对象。'
                       '字段顺序不影响层级；只调整包装，不要重写业务内容。',
                       [{'path': '$.arguments', 'rule': 'unexpected_wrapper', 'expected_path': '$'}])
     purpose = args.get('purpose')

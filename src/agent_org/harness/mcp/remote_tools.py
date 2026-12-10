@@ -9,6 +9,7 @@ from mcp import types
 from pydantic import BaseModel, ConfigDict
 
 from ..tools.contracts import ToolSpec
+from . import TOOL_PREFIX
 
 
 class RemoteTool(BaseModel):
@@ -66,7 +67,7 @@ def _fields(node: dict, root: dict, path: str, refs: tuple[str, ...] = ()) -> di
 
 def describe_remote(server: str, tool: types.Tool) -> RemoteTool:
     '''保留上游身份及诊断，名称冲突由目录统一处理。示例：describe_remote("quotes", tool)。'''
-    name = "mcp__" + server + "__" + re.sub(r"[^A-Za-z0-9_-]", "_", tool.name)
+    name = TOOL_PREFIX + server + "__" + re.sub(r"[^A-Za-z0-9_-]", "_", tool.name)
     issue: str | None = None
     schema = tool.inputSchema
     try:

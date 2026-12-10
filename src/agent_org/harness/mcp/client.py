@@ -21,6 +21,7 @@ from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field
 from .. import configuration
 from ..tools.adapter import ToolAdapter
 from ..tools.contracts import ToolSpec
+from . import unknown_result
 from .remote_tools import RemoteTool, describe_remote, remote_spec
 
 
@@ -214,30 +215,31 @@ class _Binding:
         if (self.adapter.closed or self.session is None
                 or self.changed.is_set() or tool.name not in self.config.tools
                 or not any(current is tool for current in self.catalog)):
-            return {"success": False, "error": {"code": "MCP_TOOL_UNAVAILABLE"}}
+            return {
+                "success": False, "status": "not_started",
+                "error": {"code": "MCP_TOOL_UNAVAILABLE", "message": "工具未获本次准入，请求未发出。"},
+            }
         request = asyncio.create_task(self.session.call_tool(tool.name, args))
         self.pending.add(request)
         try:
             async with asyncio.timeout(configuration.MCP_CALL_TIMEOUT_SECONDS):
                 result = await request
         except asyncio.CancelledError:
-            return {"success": False, "error": {"code": "MCP_CALL_CANCELLED"}, "outcome": "unknown"}
+            return unknown_result("MCP_CALL_CANCELLED", "本地已取消等待远端回执。")
         except McpError as error:
+            reason = "未取得远端工具回执。"
             if error.error.code == types.CONNECTION_CLOSED:
                 self.error = "call_tool: CONNECTION_CLOSED"
+                reason = "MCP 连接已断开。"
                 await self.stop()
-            return {
-                "success": False,
-                "error": {"code": "MCP_REQUEST_ERROR", "rpc_code": error.error.code},
-                "outcome": "unknown",
-            }
+            elif error.error.code == httpx.codes.REQUEST_TIMEOUT:
+                reason = "等待远端回执超时。"
+            return unknown_result("MCP_REQUEST_ERROR", reason, rpc_code=error.error.code)
         except Exception as error:
             self.error = _diagnostic("call_tool", error)
             await self.stop()
-            return {
-                "success": False, "error": {"code": "MCP_CALL_UNCONFIRMED"},
-                "reason": type(error).__name__, "outcome": "unknown",
-            }
+            reason = "等待远端回执超时。" if isinstance(error, TimeoutError) else "MCP 调用异常中断。"
+            return {**unknown_result("MCP_CALL_UNCONFIRMED", reason), "reason": type(error).__name__}
         finally:
             self.pending.discard(request)
         if any(block.type != "text" for block in result.content):

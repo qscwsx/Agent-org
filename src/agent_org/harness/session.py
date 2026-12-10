@@ -16,6 +16,7 @@ from .context.messages import AssistantMessage, ToolCall, ToolMessage, SystemMes
 from .context.recovery import load_records
 from .context.policy import ContextPolicy, ContextTurn
 from .context.plugins import ContextBinding
+from .mcp import TOOL_PREFIX, unknown_result
 
 if TYPE_CHECKING:
     from .model.base import ModelAdapter
@@ -179,6 +180,10 @@ class ConversationSession:
             for call in pending.values():
                 if call.name in OPERATIONS and bound is not None:
                     repaired.append(bound.recovered(call))
+                elif call.name.startswith(TOOL_PREFIX):
+                    repaired.append(ToolMessage(call.id, unknown_result(
+                        'MCP_CALL_UNCONFIRMED', '会话缺少原工具回执，发送和执行状态待核实。',
+                    )))
                 elif call.name not in OPERATIONS or not defer_sandbox:
                     repaired.append(ToolMessage(call.id, {
                         'success': False, 'status': 'cancelled', 'error': {'code': 'TASK_CANCELLED'},

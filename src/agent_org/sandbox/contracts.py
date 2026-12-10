@@ -129,6 +129,8 @@ class Operation:
     target_key: str | None = None
     interaction_id: str | None = None
     stdin: str | None = field(default=None, repr=False)
+    # 旧宿主仍可用原位置参数重建记录；沙箱发出的新审批均填写具体动作。
+    action: str = field(default='', kw_only=True)
 
 
 class ApprovalPort(Protocol):

@@ -2,11 +2,29 @@
 from __future__ import annotations
 from dataclasses import dataclass, replace
 import inspect
+from functools import wraps
 import re
 from typing import Callable
 
 from ..plugin_metadata import validate_plugin_metadata
 from .schema import function_to_tool, validation_schema
+
+
+def bind_tool_auth(
+    function: Callable[..., dict[str, object]], auth: str,
+) -> Callable[..., dict[str, object]]:
+    '''绑定本代内部凭证，仅向模型发布业务字段。例如 bind_tool_auth(read_file, sid)。'''
+    signature = inspect.signature(function)
+    public = [p for name, p in signature.parameters.items() if name != 'auth']
+
+    @wraps(function)
+    def invoke(**arguments: object) -> dict[str, object]:
+        '''调用已绑定工具。例如 invoke(path='报价.md') 使用本代凭证。'''
+        # 每一代拥有独立的函数身份；旧快照与排队调用无法取得新一代的凭证。
+        return function(auth=auth, **arguments)
+
+    invoke.__signature__ = signature.replace(parameters=public)
+    return invoke
 
 
 @dataclass(frozen=True)

@@ -242,7 +242,8 @@ class SandboxManager:
             self._subscriptions[sid] = session.subscribe_events(self._on_job_event)
             state = 'paused' if recovery or row['previous'] else 'active'
             session._set_state(state)
-            self._sessions[sid] = session
+            with self._guard:
+                self._sessions[sid] = session
             return session
         except Exception as exc:
             if cancel := self._subscriptions.pop(sid, None):
@@ -268,6 +269,12 @@ class SandboxManager:
                 with self._guard:
                     if not self._closed:
                         self.journal.confirm_exit(str(event['session_id']), str(event['job_id']), event)
+
+    def require_session(self, auth: str | None, expected: SandboxSession) -> None:
+        '''验证凭证仍指向发起方绑定。例如 require_session(auth, bound) 拒绝跨 Agent 或旧代。'''
+        with self._guard:
+            if not isinstance(auth, str) or self._sessions.get(auth) is not expected:
+                raise SandboxError('PERMISSION_DENIED', '此调用的沙箱凭证无效或已撤销')
 
     def session(self, session_id: str) -> SandboxSession:
         '''取回派工时保存的会话标识。例如 manager.session(saved_id).resume()。'''
@@ -314,7 +321,9 @@ class SandboxManager:
         )
         if commands:
             description += f'标准输入{_LABELS[operations["command.input"]]}。'
+            description += f'作业查询与控制{_LABELS[operations["command.control"]]}。'
             description += '可接收后端的明确交互请求。' if interactions else '交互线索来自程序输出。'
+        description += '已启用的工具仍受上述权限约束。'
         return {
             'session_id': session_id, 'agent_id': spec.agent_id, 'project_id': spec.project_id,
             'task_id': spec.task_id, 'backend_id': spec.backend_id, 'profile_id': spec.profile_id.value,
@@ -387,7 +396,8 @@ class SandboxManager:
             if live is not None:
                 live._pending_reads.clear()
                 live._set_state('closed')
-                del self._sessions[session_id]
+                with self._guard:
+                    del self._sessions[session_id]
             else:
                 self.journal.state(session_id, 'closed')
             with self._guard:

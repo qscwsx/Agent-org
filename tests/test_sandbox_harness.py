@@ -31,6 +31,7 @@ from agent_org.harness.sandbox_delivery import DeliveryLedger
 from agent_org.harness.session import ConversationSession
 from agent_org.harness.tools.adapter import ToolAdapter
 from agent_org.sandbox.contracts import SandboxError
+from agent_org.sandbox.session import TOOL_OPERATIONS
 
 
 class _Binding:
@@ -110,6 +111,14 @@ class _Binding:
         self.paused = False
         self.interrupted.clear()
 
+    @contextmanager
+    def admission(self, auth: str) -> Iterator[None]:
+        '''模拟服务端凭证核对。例如错代凭证在执行前返回权限拒绝。'''
+        if auth != self.session_id:
+            raise SandboxError('PERMISSION_DENIED', '测试凭证不匹配')
+        with self.dispatch_scope():
+            yield
+
     def interrupt_wait(self) -> None:
         '''只唤醒当前模拟等待。示例：宿主收到用户插话时调用。'''
         self.interrupted.set()
@@ -142,14 +151,17 @@ class _Binding:
         '''找到原调用的确认结果。示例：receipt('启动')。'''
         return self.replies.get(call)
 
-    def read_screenshot(self, path: Path, limit: int) -> bytes:
+    def read_image_bytes(self, path: Path, limit: int, *, auth: str) -> bytes:
         '''测试绑定未提供图片。例如模型若尝试读取则拒绝。'''
         raise PermissionError('本次回放没有截图输入')
 
-    def invoke(
-        self, name: str, args: dict[str, object], call: str, **options: object,
+    def execute(
+        self, name: str, args: dict[str, object], call: str, *, auth: str, **options: object,
     ) -> dict[str, object]:
         '''记录真实入参并返回可控制的进程页。示例：invoke('read_job_output', args, call)。'''
+        with self.admission(auth):
+            if self.operations[TOOL_OPERATIONS[name]] == 'deny':
+                return SandboxError('PERMISSION_DENIED', '绑定禁止此操作').result()
         self.calls.append((name, args))
         if name == self.block:
             self.started.set()
@@ -299,7 +311,7 @@ class SandboxHarnessTest(TestCase):
         return message.content
 
     def test_schema_permissions_and_limits(self) -> None:
-        '''验证 Worker 工具的权限与参数上限。例如缺少读取权限时目录隐藏 read_file。'''
+        '''验证工具可见性、执行拒绝与内部字段隔离。例如只读 Worker 可见写工具。'''
         session = _Binding(self.root, '复核')
         session.operations['fs.read'] = 'deny'
         session.operations['fs.write'] = 'deny'
@@ -309,8 +321,14 @@ class SandboxHarnessTest(TestCase):
         with patch.object(cfg, 'JOB_MAX_TIMEOUT_MS', 1234), patch.object(cfg, 'JOB_NO_CHANGE_ENABLED', False):
             adapter.bind_sandbox(session)
             schemas = adapter.snapshot().schemas()
-            for hidden in ('read_file', 'view_image', 'write_file', 'write_stdin'):
-                self.assertNotIn(hidden, schemas)
+            for name in ('read_file', 'view_image', 'write_file', 'write_stdin'):
+                self.assertIn(name, schemas)
+                self.assertNotIn('auth', schemas[name]['properties'])
+            self.assertEqual(
+                self.call(adapter, '拒绝写', 'write_file', path='报价', content='草稿')['error']['code'],
+                'PERMISSION_DENIED',
+            )
+            self.assertFalse(self.call(adapter, '伪造', 'read_file', path='报价', auth='x')['success'])
             power = schemas['powershell']
             self.assertEqual(set(power['required']), {'command', 'yield_time_ms', 'timeout_ms'})
             self.assertEqual(power['properties']['timeout_ms']['maximum'], 1234)

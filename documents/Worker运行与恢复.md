@@ -25,7 +25,7 @@ finally:
     adapter.close()
 ```
 
-- **续聊与重启。** 同一进程中继续调用同一实例的 `run`。重启后用 `ConversationSession.restore(prompt, journal, adapter=adapter)` 读取同名的 `.checkpoint.json` 和其后追加的完整 JSONL 记录。检查点保存消息、已加载 Skill、用量及已绑定的事项身份。宿主重新应用工具选择，有沙箱历史时须提供对应 Agent 和事项的有效绑定。缺失的沙箱工具回执按原调用核对，避免重复执行。[记录恢复](../src/agent_org/harness/context/recovery.py) · [沙箱绑定恢复](Windows沙箱接入与验收.md#暂停重绑与恢复)
+- **续聊与重启。** 同一进程中继续调用同一实例的 `run`。重启后用 `ConversationSession.restore(prompt, journal, adapter=adapter)` 读取同名的 `.checkpoint.json` 和其后追加的完整 JSONL 记录。检查点保存消息、已加载 Skill、用量及已绑定的事项身份。宿主重新应用工具选择，有沙箱历史时须提供对应 Agent 和事项的有效绑定。缺失的沙箱工具回执按原调用核对。第三方 MCP 调用有回执时沿用原结果，缺少回执时按原调用号报告结果未知。恢复连接后可用已授权的查询工具核实。[记录恢复](../src/agent_org/harness/context/recovery.py) · [沙箱绑定恢复](Windows沙箱接入与验收.md#暂停重绑与恢复)
 - **回合控制。** `run(..., on_event=callback)` 可观察用量和工具起止。`request_cancel()` 中断当前执行。同一会话的回合和 `run_maintenance` 共用执行锁。已绑定沙箱时，宿主另可用 `interject(text)` 投递用户补充，用 `pause()` 和 `resume()` 控制暂停与恢复。[会话实现](../src/agent_org/harness/session.py)
 
 ## 模型、上下文与诊断
@@ -33,7 +33,7 @@ finally:
 | 宿主要配置什么 | 实现与边界 |
 | --- | --- |
 | 模型端点和能力 | `ProviderConfig` 校验端点、协议和模型条目，内置目录提供已知模型的能力元数据。`ProtocolModel` 接受宿主解析出的模型与凭据，支持 `openai-completions`、`openai-responses`、`anthropic-messages`。三种协议各自转换消息、工具调用、流式结果和送达回执。[提供商配置](../src/agent_org/harness/model_providers/config.py) · [内置目录](../src/agent_org/harness/model_providers/builtin_catalog.py) · [模型入口](../src/agent_org/harness/model/protocol_model.py) · [协议实现](../src/agent_org/harness/model/protocols/) |
-| 附件与截图 | 用户附件随 `UserMessage` 传入。回合先检查附件类型与模型能力，再绑定记录目录下的 `attachments/` 与 `screenshots/`。截图工具返回逻辑路径，支持图像输入的模型在构造请求时读取图片。[能力检查](../src/agent_org/harness/model/capabilities.py) · [附件转换](../src/agent_org/harness/model/user_attachments.py) · [截图工具](工具使用说明.md#view_image) |
+| 附件与截图 | 用户附件随 `UserMessage` 传入。回合先检查附件类型与模型能力，再绑定记录目录下的 `attachments/` 与 `screenshots/`。上传时保存的图片副本仍可在原对话中使用。截图工具返回逻辑路径，支持图像输入的模型在构造请求时使用本代沙箱凭证读取截图。[能力检查](../src/agent_org/harness/model/capabilities.py) · [附件转换](../src/agent_org/harness/model/user_attachments.py) · [截图工具](工具使用说明.md#view_image) |
 | 上下文策略 | 普通会话默认使用消息历史。宿主可用 `ContextPluginRegistry.discover()` 从已安装包的 `agent_org.contexts` 入口发现插件，`create` 校验版本与配置并生成绑定。由宿主给会话设置 `context_binding` 和 `context_policy`。插件的 `prepare` 整理本次请求视图，声明手动压缩能力的插件还须实现 `compact`。具体压缩和检索策略由插件提供。[策略接口](../src/agent_org/harness/context/policy.py) · [插件注册与资源回收](../src/agent_org/harness/context/plugins.py) |
 | 诊断日志 | 宿主用 `JsonlLogger(path, run_id=...)` 和 `bind_logger` 绑定单独的诊断文件，按级别、记录大小和轮转预算写入。排查模型故障时，可按请求 ID 区分构造请求、建立响应和流失败。恢复对话使用上面的会话记录与检查点。[日志记录器](../src/agent_org/harness/log/recorder.py) · [模型请求事件](../src/agent_org/harness/model/request_log.py) |
 | 运行参数 | 模型轮数、重试与流超时、输出 token、工具并发、上下文预警、日志预算和 MCP 期限集中在 [configuration.py](../src/agent_org/harness/configuration.py)。后台命令的四类期限另见[时间参数表](Windows沙箱接入与验收.md#四类时间参数)。 |

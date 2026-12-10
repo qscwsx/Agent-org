@@ -14,7 +14,7 @@ from threading import Event
 from agent_org.harness.tools.adapter import ToolAdapter
 
 adapter = ToolAdapter()
-adapter.bind_sandbox(session)
+adapter.attach_sandbox(manager, auth=session.session_id)
 reply = conversation.run(
     "继续核对报价。",
     model=model,
@@ -23,7 +23,7 @@ reply = conversation.run(
 )
 ```
 
-示例中的 `conversation`、`model` 来自[Worker 会话](Worker运行与恢复.md)，`session` 来自[建立绑定](Windows沙箱接入与验收.md#建立绑定)。宿主使用同一适配器继续该 Worker 的后续回合。销毁时调用 `adapter.close()` 关闭相应工具会话；如需保留绑定以便宿主重启，则先按[后端的重启流程](Windows沙箱接入与验收.md#暂停重绑与恢复)处理。
+示例中的 `conversation`、`model` 来自[Worker 会话](Worker运行与恢复.md)，`session` 来自[建立绑定](Windows沙箱接入与验收.md#建立绑定)。宿主使用同一适配器继续该 Worker 的后续回合。结束时用 `adapter.close()` 卸载工具，宿主负责调用 `manager.close_session(session.session_id)` 销毁绑定。需跨重启保留绑定时按[后端的重启流程](Windows沙箱接入与验收.md#暂停重绑与恢复)处理。
 
 ## 执行名额与等待
 
@@ -38,7 +38,7 @@ reply = conversation.run(
 
 ## 工具快照与短编号
 
-- `SandboxTools` 读取本轮生效权限，只把获准且启用的工具加入快照。执行时再次核对可用性；旧快照失去权限后不能继续派发。同一批有写文件调用时，适配器在派发前固定各次写入的预期版本。[模型工具绑定](../src/agent_org/harness/sandbox_tools.py) · [快照和派发](../src/agent_org/harness/tools/adapter.py)
+- 适配器为每一步固定已启用的工具和环境说明。沙箱在实际执行时鉴权，隔离边界无法核实时撤下本机工具。批次派发前，`SandboxTools.prepare_batch()` 固定同批写入的预期版本和等待元数据。[模型工具绑定](../src/agent_org/harness/sandbox_tools.py) · [快照和派发](../src/agent_org/harness/tools/adapter.py)
 - 作业和明确交互分别分配从 1 开始的短整数。两个 Agent 可以各自有作业 1。映射保留内部标识、会话与代次；使用短编号前核对归属，失效编号返回 `UNKNOWN_REFERENCE`。同一历史的编号单调递增，旧代次的历史回执仍可展示。[编号与送达台账](../src/agent_org/harness/sandbox_delivery.py)
 - 省略 `read_job_output` 的 `cursor` 时，从该 Agent 上次确认收到的连续位置读取。工具函数返回只表示本地执行结束，带有输出的回执还须得到传输确认。工具名、业务字段和结果见[沙箱工具与权限操作表](Windows沙箱接入与验收.md#沙箱工具与权限操作)。
 
@@ -53,7 +53,7 @@ reply = conversation.run(
 
 用户暂停时，Harness 解除前台等待，保存原调用号、作业回执和待交付状态。续聊时先交付用户本次输入，再附上原工具结果。若作业在暂停期间结束，附加段可以同时说明原调用返回时和本次核实的状态；跨代次恢复时，旧作业只作为历史展示。协议历史中每个原调用只配对一次。重启后按原调用账本补齐回执，避免重启命令或再次提交输入。[对话恢复](../src/agent_org/harness/session.py) · [回执与编号持久化](../src/agent_org/harness/sandbox_delivery.py)
 
-权限变更由宿主在后端确认主动暂停后发起。获得新绑定后，用 `adapter.bind_sandbox(review)` 替换已关闭的旧绑定；用户明确恢复后调用 `conversation.resume(adapter=adapter)`。普通等待可被作业事件解除，主动暂停须由宿主处理用户的恢复决定。[绑定状态与重绑](Windows沙箱接入与验收.md#暂停重绑与恢复)
+权限变更由宿主在后端确认主动暂停后发起。获得新绑定后，用 `adapter.attach_sandbox(manager, auth=review.session_id)` 替换已关闭的旧绑定；用户明确恢复后调用 `conversation.resume(adapter=adapter)`。普通等待可被作业事件解除，主动暂停须由宿主处理用户的恢复决定。[绑定状态与重绑](Windows沙箱接入与验收.md#暂停重绑与恢复)
 
 ## 验收场景
 
@@ -64,4 +64,4 @@ reply = conversation.run(
 | 两个 Agent 都有作业 1，输出分页或回执延迟 | 只能使用本 Agent 的短编号，游标按实际送达的连续区间推进。重绑和重启后旧编号不能操作新作业。[映射与投递回放](../tests/test_sandbox_harness.py) |
 | 后台出现明确交互，或静默提示发出前已有新输出 | 在请求中核对提示次数，保留可答的交互编号，撤销过时的静默提醒。[原生 PSHost 联调](../tests/test_sandbox_harness_native.py) · [通知与固定协议回放](../tests/test_sandbox_harness.py) |
 
-固定协议回放用模拟模型完成读取报价、条件保存、启动检查和续读输出四个动作。首次启动故意缺少硬期限，四个动作中三个首次参数合法，修正一次后完成，重复启动为零。此前一次测量中，六个模拟请求的 UTF-8 消息合计 8,147 字节，含工具定义的 HTTP 正文合计 47,519 字节，端到端约 0.52 秒。该组数据用于比较协议开销；真实模型的参数质量和完成率需按固定任务与权限另行评估。[回放入口与断言](../tests/test_sandbox_harness.py)
+固定协议回放使用相同的可写绑定、模拟模型和四个报价动作。迁移前（`3ac016f`）与迁移后各运行三次，四个动作均有三个首次参数合法，修正一次缺失的硬期限后完成任务；重复启动和权限拒绝均为零。每次六个请求的 UTF-8 消息共 8,147 字节，含工具定义的 HTTP 正文共 47,519 字节。端到端耗时中位数分别为 0.495 秒和 0.516 秒。只读场景中的正确拒绝单独验收。真实模型的选工具效果需另行评估。[回放入口与断言](../tests/test_sandbox_harness.py)

@@ -9,10 +9,10 @@ import sys
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack
 from agent_org.harness.log import record, observed, LogWriteError
 from copy import deepcopy
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from threading import Event, RLock
 from typing import Any, TYPE_CHECKING
@@ -25,12 +25,13 @@ from .operation_contracts import operation_schemas, internal_arguments
 from .extensions import ToolExtensions
 from .contracts import SkillSpec, ToolSpec, tool_spec
 from .registry import ToolRegistry
+from .validation import validate_call
 from .documentation import render_documentation
 from .catalog import plugin_documents, manifest_from_document, plugin_enabled
 from .plugins import ToolPluginManifest
 
 if TYPE_CHECKING:
-    from agent_org.sandbox import SandboxSession
+    from agent_org.sandbox import SandboxManager, SandboxSession
     from ..sandbox_tools import SandboxTools
 
 
@@ -81,6 +82,7 @@ class ToolSnapshot:
     skills: tuple[SkillSpec, ...] = ()
     catalog: tuple[tuple[str, str], ...] = ()
     environment: str = ''
+    binding: SandboxTools | None = field(default=None, repr=False, compare=False)
 
     @property
     def functions(self):
@@ -306,17 +308,33 @@ class ToolAdapter:
 
         重新绑定须先确认旧会话关闭。
         '''
+        return self._install_sandbox(session, close_session=True)
+
+    def attach_sandbox(self, manager: SandboxManager, *, auth: str) -> SandboxTools:
+        '''挂载宿主管理的一代工具。例如 adapter.attach_sandbox(manager, auth=session.session_id)。
+
+        宿主自行暂停、重绑和关闭会话。关闭适配器会解除工具挂载。
+        '''
+        return self._install_sandbox(manager.session(auth), close_session=False)
+
+    def _install_sandbox(self, session: SandboxSession, *, close_session: bool) -> SandboxTools:
+        '''原子发布绑定，例如新接入口和兼容入口共用此过程，保留各自的清理责任。'''
         from ..sandbox_tools import SandboxTools
 
         with self._lock:
             if self.closed:
                 raise ValueError('TOOL_ADAPTER_CLOSED')
+            # 公共截图工具从适配器取读取端口，完成本次读取前不得交换端口。
+            if any(
+                self._inflight_tools.get(spec.name) and getattr(spec.function, 'uses_binding_reader', False)
+                for spec in self.registry.specs()
+            ):
+                raise ValueError('PLUGIN_BUSY: 请在截图读取完成后更换沙箱绑定。')
             if self.sandbox_tools is not None:
                 if not self.sandbox_tools.session.closed:
                     raise ValueError('SANDBOX_ALREADY_BOUND')
                 self.sandbox_tools.close()
-                self.sandbox_tools = None
-            bound = SandboxTools(session)
+            bound = SandboxTools(session, close_session=close_session)
             bound.install(
                 self, DEFAULT_SKILLS_DIRECTORY / 'sandbox',
                 allowed=self._remote_allowed, transforms=self._remote_transforms,
@@ -698,7 +716,8 @@ class ToolAdapter:
             if facts is not None:
                 visible = {spec.name for spec in snapshot.specs}
                 snapshot = replace(
-                    snapshot, environment=self.sandbox_tools.model_description(facts, visible),
+                    snapshot, binding=self.sandbox_tools,
+                    environment=self.sandbox_tools.model_description(facts, visible),
                 )
             snapshot.instructions()
             return snapshot
@@ -847,13 +866,24 @@ class ToolAdapter:
         if snapshot.owner is not self:
             raise ValueError('TOOL_SNAPSHOT_OWNER_MISMATCH')
         functions = {function.__name__: function for function in snapshot.functions}
-        sandbox = self.sandbox_tools
-        conditions = {}
-        if sandbox is not None and any(call.name == 'write_file' for call in calls):
-            current = {function.__name__ for function in self.get_tools()}
-            conditions = sandbox.freeze(calls, current & functions.keys())
-        quiet_in_batch: dict[str, int] = {}
         schemas = snapshot.schemas()
+        require_purpose = 'presentation.purpose' in self.extensions
+        # 批次准备也可能读取文件版本，仅把通过业务校验的调用交给后端。
+        failures = {
+            call.id: validate_call(call, schemas.get(call.name), require_purpose=require_purpose)
+            for call in calls if isinstance(call.name, str)
+        }
+        batch_scope = None
+        available: set[str] = set()
+        with self._lock:
+            if not self.closed and snapshot.binding is not None and snapshot.binding is self.sandbox_tools:
+                available = {
+                    f.__name__ for f in self.get_tools() if functions.get(f.__name__) is f
+                }
+        if snapshot.binding is not None and available:
+            # 持有原代快照，文件版本读取在目录锁外执行；撤权仍由沙箱准入核对。
+            admitted = [call for call in calls if call.id in failures and failures[call.id] is None]
+            batch_scope = snapshot.binding.prepare_batch(admitted, available)
         has_barrier = any(
             getattr(functions.get(call.name), "scheduling_barrier", False)
             for call in calls if isinstance(call.name, str)
@@ -868,17 +898,15 @@ class ToolAdapter:
             if not isinstance(call.name, str):
                 return ToolMessage(call.id, {'success': False, 'error': {
                     'code': 'INVALID_ARGUMENT', 'message': 'Tool name must be a string'}})
-            from .validation import validate_call
             # 宿主直接调用与模型调用共用校验逻辑，启用用途扩展时要求填写 purpose。
             if not isinstance(call.arguments, dict) and 'presentation.purpose' not in self.extensions:
                 return ToolMessage(call.id, '工具格式错误')
-            schema = schemas.get(call.name) if isinstance(call.name, str) else None
             # Unregistration/restriction may revoke an admitted tool, but newly
             # registered tools never expand an already-issued request snapshot.
             current = {function.__name__: function for function in self.get_tools()}
+            failure = failures[call.id]
             if current.get(call.name) is not registry.get(call.name):
-                schema = None
-            failure = validate_call(call, schema, require_purpose='presentation.purpose' in self.extensions)
+                failure = validate_call(call, None, require_purpose=require_purpose)
             if failure is not None:
                 record('tool.rejected', component='tool', level='ERROR', reason=failure['error']['message'],
                        stage='schema_validation', tool_call_id=call.id, name=call.name,
@@ -887,16 +915,23 @@ class ToolAdapter:
             # 准入与停用共用锁；检查资源空闲后不能再插入一个尚未记账的新调用。
             with self._lock:
                 current = {function.__name__: function for function in self.get_tools()}
-                if self.closed or current.get(call.name) is not registry.get(call.name):
+                changed_reader = (
+                    snapshot.binding is not self.sandbox_tools
+                    and getattr(registry.get(call.name), 'uses_binding_reader', False)
+                )
+                if self.closed or changed_reader or current.get(call.name) is not registry.get(call.name):
                     return ToolMessage(call.id, {'success': False, 'error': {
                         'code': 'TOOL_REVOKED', 'message': '此工具已撤销，调用未执行。'}})
+                # 先持有批次作用域再放开准入锁，关闭时可等到最后一个调用释放挂载。
+                scope = ExitStack()
+                if batch_scope is not None:
+                    scope.enter_context(batch_scope(call))
                 self._inflight_tools[call.name] = self._inflight_tools.get(call.name, 0) + 1
             try:
                 execute = self._execute_call
                 policy = getattr(self, 'execution_policy', None)
                 if policy is not None and getattr(policy, 'id', None) not in self.extensions:
                     execute = lambda current, selected: policy.dispatch(current, selected, self._execute_call, cancelled=self.closed)
-                scope = sandbox.dispatch(call, conditions.get(call.id), quiet_in_batch) if sandbox else nullcontext()
                 with scope:
                     return self.extensions.dispatch(call, registry, execute, cancelled=self.closed)
             finally:

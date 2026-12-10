@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 import importlib.util
 import json
@@ -19,7 +19,7 @@ from .context.messages import ToolCall, ToolMessage
 from .sandbox_delivery import DeliveryLedger, quiet_generation, result_digest, result_pages
 from .sandbox_scheduler import scheduler_for
 from .tools.catalog import manifest_from_document, plugin_documents
-from .tools.contracts import ToolSpec
+from .tools.contracts import ToolSpec, bind_tool_auth
 from .tools.schema import function_to_tool
 
 if TYPE_CHECKING:
@@ -51,9 +51,11 @@ _owner_lock = Lock()
 class SandboxTools:
     '''一个适配器与一个宿主绑定。示例：tools = adapter.bind_sandbox(session)。'''
 
-    def __init__(self, session: SandboxSession) -> None:
+    def __init__(self, session: SandboxSession, *, close_session: bool = True) -> None:
         '''连接既有绑定的持久短编号表和调度队列。示例：SandboxTools(session)。'''
         self.session = session
+        self._auth: str = session.session_id
+        self._close_session: bool = close_session
         self.agent_id = session.binding.agent_id
         self.ledger = DeliveryLedger(
             session.manager.state_directory, self.agent_id, session.session_id, session.generation,
@@ -67,6 +69,8 @@ class SandboxTools:
         self._lock = Lock()
         self._candidates: set[str] = self.ledger.active_jobs()
         self._loop: AgentLoop | None = None
+        self._users: int = 0
+        self._closing: bool = False
         self.detached = False
         self._owner_key = (session.manager.state_directory.resolve(), session.session_id)
 
@@ -83,7 +87,7 @@ class SandboxTools:
         self, adapter: ToolAdapter, directory: Path, *,
         allowed: Collection[str] | None, transforms: Sequence[Callable],
     ) -> None:
-        '''按实际授权注册可信工具清单。示例：adapter.bind_sandbox 会调用 install。'''
+        '''按宿主的工具选择注册业务签名。例如绑定只读会话也可发布 write_file。'''
         if self.session.closed:
             raise ValueError('SANDBOX_SESSION_CLOSED')
         entry = importlib.util.spec_from_file_location('agent_org_bound_tools', directory / 'tools.py')
@@ -103,11 +107,9 @@ class SandboxTools:
             for item in plugin_documents(directory / 'manifest.json'):
                 manifest = manifest_from_document(item)
                 name = manifest.tools[0].id
-                if operations[OPERATIONS[name]] not in ('allow', 'ask') or (
-                    allowed is not None and name not in allowed
-                ):
+                if allowed is not None and name not in allowed:
                     continue
-                function = functions[name]
+                function = bind_tool_auth(functions[name], self._auth)
                 if name == 'powershell' and not cfg.JOB_NO_CHANGE_ENABLED:
                     schema = function_to_tool(function)['function']['parameters']
                     schema['properties'].pop('no_change_timeout_seconds')
@@ -126,8 +128,8 @@ class SandboxTools:
 
     def description(self) -> dict[str, object]:
         '''读当前真实授权；已关闭的对象不再访问宿主句柄。示例：snapshot 只调用一次。'''
-        if self.session.closed:
-            return {'operations': {}, 'model_description': '该代 Windows 本机沙箱已关闭。'}
+        if self.session.closed or self._closing:
+            return {'operations': {}, 'model_description': '本次 Windows 沙箱工具挂载已关闭。'}
         return self.session.describe()
 
     @staticmethod
@@ -136,14 +138,14 @@ class SandboxTools:
         operation = 'fs.read' if name == 'view_image' else OPERATIONS.get(name)
         if operation is None:
             return True
-        return description['operations'].get(operation) in ('allow', 'ask')
+        return description['operations'].get(operation) in ('allow', 'ask', 'deny')
 
     def model_description(self, description: dict[str, object], visible: set[str]) -> str:
         '''同时反映权限绑定与本轮发布目录。例如只勾选读取时显示实际可调用工具。'''
         expected = {name for name in OPERATIONS if self.allowed(name, description)}
         if expected <= visible:
             return description['model_description']
-        labels = {'allow': '允许', 'ask': '需审批'}
+        labels = {'allow': '允许', 'ask': '需审批', 'deny': '禁止'}
         enabled: list[str] = []
         for name in sorted(visible & (set(OPERATIONS) | {'view_image'})):
             operation = 'fs.read' if name == 'view_image' else OPERATIONS[name]
@@ -191,6 +193,22 @@ class SandboxTools:
         self.scheduler.wake()
 
     @contextmanager
+    def _using_binding(self) -> Iterator[None]:
+        '''在途回合或工具仍归原适配器。示例：退出最后一个调用时完成延后的卸载。'''
+        with self._lock:
+            if self._closing or self.detached:
+                raise SandboxError('SESSION_INACTIVE', '沙箱工具挂载已关闭')
+            self._users += 1
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._users -= 1
+                release = self._closing and self._users == 0
+            if release:
+                self._release_resources()
+
+    @contextmanager
     def turn(self, loop: AgentLoop) -> Iterator[None]:
         '''将完整模型回合登记为在途操作。示例：with bound.turn(loop): loop.run(...)。'''
         with self._lock:
@@ -198,7 +216,11 @@ class SandboxTools:
                 raise RuntimeError('AGENT_TURN_BUSY')
             self._loop = loop
         try:
-            with self.session.dispatch_scope(), self.scheduler.turn(self.agent_id, loop.cancel_event):
+            with (
+                self._using_binding(),
+                self.session.dispatch_scope(),
+                self.scheduler.turn(self.agent_id, loop.cancel_event),
+            ):
                 try:
                     yield
                 finally:
@@ -212,11 +234,21 @@ class SandboxTools:
         '''关闭本绑定并撤销工具；待回收会话保留可信清理入口。示例：adapter.close()。'''
         if self.detached:
             return
-        if not self.session.closed and self.session.close() != 'closed':
+        if self._close_session and not self.session.closed and self.session.close() != 'closed':
             raise RuntimeError('SANDBOX_CLEANUP_PENDING')
+        with self._lock:
+            if self._closing:
+                return
+            self._closing = True
+            if self._users:
+                return
+        self._release_resources()
+
+    def _release_resources(self) -> None:
+        '''卸载本代注册和订阅。例如宿主保留会话时，下一适配器可以接管原作业。'''
         # 同一 Python 宿主可重新打开已 shutdown 的管理器。迟到的旧适配器关闭不能作废新作业。
         with _owner_lock:
-            if _owners.get(self._owner_key) is self:
+            if _owners.get(self._owner_key) is self and self.session.closed:
                 self.ledger.invalidate()
         self._resources.close()
         self.detached = True
@@ -233,21 +265,45 @@ class SandboxTools:
                     or not isinstance(call.arguments.get('path'), str)):
                 continue
             try:
-                fixed[call.id] = self.session.freeze_write(call.arguments['path'])
+                with self.session.admission(self._auth):
+                    fixed[call.id] = self.session.freeze_write(call.arguments['path'])
             except SandboxError as exc:
                 fixed[call.id] = exc
         return fixed
+
+    def prepare_batch(
+        self, calls: Sequence[ToolCall], available: Collection[str],
+    ) -> Callable[[ToolCall], AbstractContextManager[None]]:
+        '''固定批次内的写条件并共享静默事件进度。例如 scope = bound.prepare_batch(calls, names)。'''
+        fixed = self.freeze(calls, available)
+        quiet: dict[str, int] = {}
+        def scope(call: ToolCall) -> AbstractContextManager[None]:
+            '''仅为本地受保护工具提供调用元数据，例如第三方 MCP 继续独立派发。'''
+            if call.name in OPERATIONS or call.name == 'view_image':
+                return self.dispatch(call, fixed.get(call.id), quiet)
+            return nullcontext()
+
+        return scope
+
+    def read_screenshot(self, path: Path, limit: int) -> bytes:
+        '''以本代凭证读取实际图片。例如模型投影时传 reader=bound.read_screenshot。'''
+        try:
+            with self._using_binding():
+                return self.session.read_image_bytes(path, limit, auth=self._auth)
+        except SandboxError as exc:
+            raise PermissionError('截图读取未获授权') from exc
 
     @contextmanager
     def dispatch(
         self, call: ToolCall, condition: str | None | SandboxError, quiet_in_batch: dict[str, int],
     ) -> Iterator[None]:
         '''在同一线程内把可信标识交给工具。示例：with bound.dispatch(call, version, batch_quiet): ...。'''
-        context = self._dispatch.set((call, condition, quiet_in_batch))
-        try:
-            yield
-        finally:
-            self._dispatch.reset(context)
+        with self._using_binding():
+            context = self._dispatch.set((call, condition, quiet_in_batch))
+            try:
+                yield
+            finally:
+                self._dispatch.reset(context)
 
     def project(self, raw: Mapping[str, object], *, live: bool = True) -> dict[str, object]:
         '''以本 Agent 短编号生成模型可见快照。示例：project(runtime_page)['job_id']。'''
@@ -269,7 +325,7 @@ class SandboxTools:
             result['jobs'] = jobs
         return result
 
-    def invoke(self, name: str, arguments: dict[str, object]) -> dict[str, object]:
+    def invoke(self, name: str, arguments: dict[str, object], *, auth: str) -> dict[str, object]:
         '''校验短编号，调用绑定会话并记录有限回执。示例：由 read_job_output(1) 转入此处。'''
         context = self._dispatch.get()
         if context is None or context[0].name != name:
@@ -307,7 +363,7 @@ class SandboxTools:
         self.ledger.begin(call.id, name)
         waiting = self.scheduler.waiting('WAITING_TOOL') if name == 'wait_job' else nullcontext()
         with waiting:
-            raw = self.session.invoke(name, params, call.id, **options)
+            raw = self.session.execute(name, params, call.id, auth=auth, **options)
             result = self.project(raw)
             for page in result_pages(raw):
                 quiet = quiet_generation(page)

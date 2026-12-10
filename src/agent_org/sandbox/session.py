@@ -96,6 +96,13 @@ class SandboxSession:
                 self._active -= 1
                 self._cv.notify_all()
 
+    @contextmanager
+    def admission(self, auth: str | None) -> Iterator[None]:
+        '''核对执行凭证并占用本代准入。例如 with session.admission(auth): 读取写入条件。'''
+        self.manager.require_session(auth, self)
+        with self.dispatch_scope():
+            yield
+
     def interrupt_wait(self) -> None:
         '''仅解除当前等待。例如用户补充要求时调用，已启动的命令继续运行。'''
         with self._cv:
@@ -201,6 +208,7 @@ class SandboxSession:
         '''批次派发前读取写条件。例如两个同批写入各自保留同一个旧版本。'''
         if self.policy.check('fs.write') == 'deny':
             raise SandboxError('PERMISSION_DENIED', '该绑定禁止写入文件')
+        self.manager.check_boundary(self)
         target = self.manager.files.target_key(self.context, self._file_path(path))
         return self.manager.files.observations.get(self.session_id, target)
 
@@ -251,6 +259,7 @@ class SandboxSession:
             str(fields.get('purpose') or ''), target, command, self.shell, reads, writes, key,
             cast(str | None, fields.get('interaction_id')),
             _text(fields, 'input', empty=True) if name == 'write_stdin' else None,
+            action=name,
         )
 
     def _approve(self, request: Operation) -> str:
@@ -336,9 +345,13 @@ class SandboxSession:
         }
 
     def read_screenshot(self, path: Path, limit: int) -> bytes:
-        '''按本次绑定读取可信截图目录中的图片。例如 read_image(...,reader=session.read_screenshot)。'''
+        '''兼容宿主持有绑定的读取入口。例如 read_image(..., reader=session.read_screenshot)。'''
+        return self.read_image_bytes(path, limit, auth=self.session_id)
+
+    def read_image_bytes(self, path: Path, limit: int, *, auth: str) -> bytes:
+        '''按调用凭证读取有界截图。例如 session.read_image_bytes(path, limit, auth=sid)。'''
         try:
-            with self.dispatch_scope():
+            with self.admission(auth):
                 self.manager.check_boundary(self)
                 op = self._operation('read_file', {'path': str(path)}, uuid4().hex)
                 self._approve(op)
@@ -366,9 +379,21 @@ class SandboxSession:
         审批后再次核实代次并持久登记副作用。并发或恢复时的重复调用读取原回执。
         只读文件正文不写入宿主操作账本，观测随模型真实投递确认。
         '''
+        return self.execute(
+            tool_name, arguments, call_id, auth=self.session_id, condition=condition,
+            delivered_no_output=delivered_no_output, cursors=cursors,
+        )
+
+    def execute(
+        self, action: str, arguments: Mapping[str, object], call_id: str, *, auth: str | None = None,
+        condition: str | None | object = _UNSET,
+        delivered_no_output: Mapping[str, int] | None = None,
+        cursors: Mapping[str, int] | None = None,
+    ) -> dict[str, object]:
+        '''按凭证准入后执行实际动作。例如 execute('list_jobs', {}, cid, auth=sid) 返回作业页。'''
         try:
-            with self.dispatch_scope():
-                return self._invoke(tool_name, arguments, call_id, condition, delivered_no_output, cursors)
+            with self.admission(auth):
+                return self._invoke(action, arguments, call_id, condition, delivered_no_output, cursors)
         except SandboxError as exc:
             return exc.result()
 

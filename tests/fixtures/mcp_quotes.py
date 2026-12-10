@@ -28,6 +28,11 @@ async def catalog(request: types.ListToolsRequest) -> types.ListToolsResult:
     '''第二页包含管理工具和冲突样本。示例：SDK 用 nextCursor 继续列举。'''
     if not request.params or not request.params.cursor:
         tools = [] if retired else [types.Tool(name="read", description="读取报价", inputSchema=schema)]
+        if len(sys.argv) > 1:
+            tools.append(types.Tool(name="receipt", description="按业务编号核实原记录", inputSchema={
+                "type": "object", "properties": {"record": {"type": "string"}},
+                "required": ["record"], "additionalProperties": False,
+            }))
         return types.ListToolsResult(tools=tools, nextCursor="more")
     return types.ListToolsResult(tools=[
         types.Tool(name="retire", inputSchema={"type": "object", "properties": {}}),
@@ -44,6 +49,9 @@ async def invoke(name: str, arguments: dict[str, object]) -> types.CallToolResul
     '''回显参数或移除读取工具。示例：调用 read 返回计数和下一页游标。'''
     global calls, retired
     calls += 1
+    if name == "receipt":
+        rows = Path(sys.argv[1]).read_text(encoding="utf-8").splitlines()
+        return types.CallToolResult(content=[], structuredContent={"count": rows.count(arguments["record"])})
     if name in {"slow", "disconnect"}:
         # 测试方只向夹具提供临时回执路径，以便确认网络中断前调用已发生。
         with Path(sys.argv[1]).open("a", encoding="utf-8") as receipt:

@@ -201,7 +201,7 @@ class AgentLoop:
         sandbox = getattr(self.tool_adapter, 'sandbox_tools', None)
         bind_reader = getattr(self.model, 'bind_screenshot_reader', None)
         if bind_reader is not None:
-            bind_reader(sandbox.session.read_screenshot if sandbox is not None else None)
+            bind_reader(sandbox.read_screenshot if sandbox is not None else None)
 
         bind_attachments = getattr(self.model, 'bind_attachment_directory', None)
         if bind_attachments is not None:

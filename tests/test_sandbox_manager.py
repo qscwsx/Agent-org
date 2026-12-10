@@ -16,6 +16,9 @@ from unittest import TestCase, skipUnless
 from unittest.mock import patch
 
 from agent_org.harness import configuration as cfg
+from agent_org.harness.context.messages import ToolCall
+from agent_org.harness.tools.adapter import ToolAdapter
+from agent_org.harness.tools.presentation import PurposeExtension
 from agent_org.sandbox import Operation, PermissionProfile, SandboxError, SandboxManager, SessionBinding
 from agent_org.sandbox.contracts import ApprovalDecision
 from agent_org.sandbox.storage import connect
@@ -70,6 +73,100 @@ class ManagerTests(TestCase):
             '项目', '报价', '报价员', self.root, PermissionProfile.WORKSPACE_WRITE,
             operations={'fs.read': 'allow', 'fs.write': 'allow'},
         )
+
+    def test_host_owned_binding_and_stale_snapshot(self) -> None:
+        '''从宿主挂载真实适配器。例如升级到可写后，旧快照、旧凭证均不能创建文件。'''
+        reader = self.manager.open_session(replace(self.binding, profile_id=PermissionProfile.READ_ONLY))
+        other = self.manager.open_session(replace(self.binding, agent_id='纪要员'))
+        adapter = ToolAdapter()
+        self.addCleanup(adapter.close)
+        adapter.attach_sandbox(self.manager, auth=reader.session_id)
+        snapshot = adapter.snapshot()
+        args = {'path': '决定.txt', 'content': '统一含税'}
+        denied, = adapter.execute_tool_calls([ToolCall('原请求', 'write_file', args)], snapshot=snapshot)
+        self.assertEqual(denied.content['error']['code'], 'PERMISSION_DENIED')
+        self.assertIn('只读', snapshot.environment)
+        self.assertNotIn(reader.session_id, snapshot.instructions())
+        for auth in (None, '', '不存在', other.session_id):
+            result = reader.execute('read_file', {'path': '决定.txt'}, '读', auth=auth)
+            self.assertEqual(result['error']['code'], 'PERMISSION_DENIED')
+        self.assertEqual(reader.execute('list_jobs', {}, '缺凭证')['error']['code'], 'PERMISSION_DENIED')
+        reader.pause()
+        writer = self.manager.rebind_session(reader.session_id, self.binding, request_id='切换可写')
+        adapter.attach_sandbox(self.manager, auth=writer.session_id)
+        writer.resume()
+        stale, = adapter.execute_tool_calls([ToolCall('旧快照', 'write_file', args)], snapshot=snapshot)
+        self.assertFalse(stale.content['success'])
+        image, = adapter.execute_tool_calls(
+            [ToolCall('旧图片', 'view_image', {'path': '报价.png'})], snapshot=snapshot,
+        )
+        self.assertEqual(image.content['error']['code'], 'TOOL_REVOKED')
+        self.assertEqual(
+            writer.execute('write_file', args, '晚到', auth=reader.session_id)['error']['code'],
+            'PERMISSION_DENIED',
+        )
+        self.assertFalse((self.root / '决定.txt').exists())
+        written, = adapter.execute_tool_calls([ToolCall('新请求', 'write_file', args)])
+        self.assertEqual(written.content['status'], 'written')
+        self.assertEqual((self.root / '决定.txt').read_text(encoding='utf-8'), '统一含税')
+        adapter.close()
+        self.assertIs(self.manager.session(writer.session_id), writer)
+        self.assertEqual(self.manager.close_session(writer.session_id), 'closed')
+
+    def test_unmount_while_approval_is_pending(self) -> None:
+        '''卸载时已有请求仍由原接入层结算。例如原审批完成后才能接管同一绑定。'''
+        session = self.manager.open_session(replace(self.binding, operations={'fs.read': 'ask'}))
+        first = ToolAdapter()
+        second = ToolAdapter()
+        self.addCleanup(first.close)
+        self.addCleanup(second.close)
+        first.attach_sandbox(self.manager, auth=session.session_id)
+        with ThreadPoolExecutor() as pool:
+            pending = pool.submit(first.execute_tool_calls, [ToolCall('读取', 'read_file', {'path': '草稿'})])
+            self.assertTrue(self.gate.entered.wait(5))
+            try:
+                first.close()
+                with self.assertRaisesRegex(ValueError, 'ALREADY_BOUND'):
+                    second.attach_sandbox(self.manager, auth=session.session_id)
+            finally:
+                self.gate.release.set()
+            result, = pending.result(timeout=5)
+        self.assertTrue(result.content['success'])
+        second.attach_sandbox(self.manager, auth=session.session_id)
+        self.assertIn('read_file', second.snapshot().schemas())
+
+    def test_approval_distinguishes_read_and_cancel(self) -> None:
+        '''同目标同用途时按具体动作审批。例如允许读取输出、拒绝终止，后台作业继续。'''
+        session = self.manager.open_session(replace(
+            self.binding, profile_id=PermissionProfile.FULL_ACCESS, powershell='5.1',
+            operations={'command.run': 'allow', 'command.control': 'ask'},
+        ))
+        adapter = ToolAdapter()
+        self.addCleanup(adapter.close)
+        adapter.attach_sandbox(self.manager, auth=session.session_id)
+        start, = adapter.execute_tool_calls([ToolCall('启动', 'powershell', {
+            'command': 'Start-Sleep -Seconds 15', 'timeout_ms': 20000, 'yield_time_ms': 0,
+        })])
+        args = {'job_id': start.content['job_id'], 'purpose': '核对当前进度'}
+        adapter.extensions.add(PurposeExtension())
+
+        def decide(request: Operation, cancel: Event) -> ApprovalDecision:
+            '''按动作选择，例如 read_job_output 只放行一次。'''
+            self.gate.requests.append(request)
+            return 'approve_once' if request.action == 'read_job_output' else 'reject'
+
+        with patch.object(self.gate, 'decide', side_effect=decide):
+            page, denied = adapter.execute_tool_calls([
+                ToolCall('读输出', 'read_job_output', args), ToolCall('终止', 'cancel_job', args),
+            ])
+        self.assertEqual(page.content['status'], 'running')
+        self.assertEqual(denied.content['error']['code'], 'APPROVAL_REJECTED')
+        read, cancel = self.gate.requests
+        self.assertEqual((read.action, cancel.action), ('read_job_output', 'cancel_job'))
+        self.assertEqual((read.target, read.operation, read.purpose),
+                         (cancel.target, 'command.control', cancel.purpose))
+        self.assertEqual(cancel.operation, 'command.control')
+        self.assertEqual(session.get_status(read.target)['status'], 'running')
 
     def test_management_and_observed_write(self) -> None:
         '''通过五个管理入口验证描述、目录、真实写入、有限页、冲突和重复关闭。'''
@@ -149,8 +246,8 @@ class ManagerTests(TestCase):
         self.addCleanup(adapter.close)
         adapter.bind_sandbox(session)
         self.assertIn('read_file', adapter.snapshot().schemas())
-        self.assertNotIn('write_file', adapter.snapshot().schemas())
-        self.assertNotIn('powershell', adapter.snapshot().schemas())
+        self.assertIn('write_file', adapter.snapshot().schemas())
+        self.assertIn('powershell', adapter.snapshot().schemas())
 
     def test_restart_at_rebind_and_one_time_call(self) -> None:
         '''让独立宿主在记录重绑意图后退出，核实授权、代次、暂停状态及原文件回执。'''

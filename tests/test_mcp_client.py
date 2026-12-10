@@ -5,7 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import socket
 import sys
-from threading import Thread
+from threading import Event, Thread
 from tempfile import TemporaryDirectory
 from time import monotonic, sleep
 import unittest
@@ -14,7 +14,8 @@ from mcp.server.fastmcp import FastMCP
 import httpx
 import uvicorn
 
-from agent_org.harness.context.messages import ToolCall
+from agent_org.harness.context.messages import ToolCall, ToolMessage
+from agent_org.harness.session import ConversationSession
 from agent_org.harness.agent_loop.loop import AgentLoop
 from agent_org.harness.model.protocol_model import ProtocolModel
 from agent_org.harness.mcp.client import (
@@ -160,6 +161,45 @@ class ClientTest(unittest.TestCase):
         self.services.configure(self.config)
         self.assertEqual([s.name for s in self.adapter.snapshot().specs], ["skill"])
 
+    def test_restored_worker_queries_original_receipt(self) -> None:
+        '''模拟服务写入一次后断线，记录落盘前中断 Worker，再按原业务编号查询。'''
+        from test_sandbox_harness import _Replay
+
+        with TemporaryDirectory() as temporary:
+            receipt = Path(temporary) / 'receipt'
+            journal = Path(temporary) / 'worker.jsonl'
+            endpoint = self.config.endpoint
+            settings = self.config.model_copy(update={
+                'endpoint': endpoint.model_copy(update={'args': (*endpoint.args, str(receipt))}),
+                'tools': frozenset({'disconnect', 'receipt'}),
+            })
+            self.assertEqual(self.services.configure(settings).state, 'connected')
+            send = ToolCall('原调用', 'mcp__quotes__disconnect', {'purpose': '发送测试纪要'})
+
+            def interrupt(event: dict[str, object]) -> None:
+                '''在结果写入历史之前中断，检查客户端观察到的断联原因。'''
+                if event['type'] == 'tool_end':
+                    self.assertEqual(event['output']['outcome'], 'unknown')
+                    self.assertIn('断开', event['output']['error']['message'])
+                    raise InterruptedError('模拟回执落盘前中断')
+
+            with self.assertRaisesRegex(InterruptedError, '落盘前中断'):
+                ConversationSession('核实发送', journal).run(
+                    '发送', model=_Replay([send]), adapter=self.adapter,
+                    cancel_event=Event(), on_event=interrupt,
+                )
+            self.assertEqual(receipt.read_text().splitlines(), ['disconnect'])
+            self.assertEqual(self.services.configure(settings).state, 'connected')
+            restored = ConversationSession.restore('核实发送', journal)
+            query = ToolCall('核实', 'mcp__quotes__receipt', {'record': 'disconnect', 'purpose': '查回执'})
+            replay = _Replay([query, None])
+            restored.run('核实原操作', model=replay, adapter=self.adapter, cancel_event=Event())
+            original, = [m for m in replay.requests[0] if m.get('tool_call_id') == send.id]
+            self.assertEqual(original['content']['outcome'], 'unknown')
+            lookup, = [m for m in restored.history if isinstance(m, ToolMessage) and m.tool_call_id == query.id]
+            self.assertEqual(lookup.content['structuredContent'], {'count': 1})
+            self.assertEqual(receipt.read_text().splitlines(), ['disconnect'])
+
     def test_worker_round_trip(self) -> None:
         '''回放两轮模型响应，核对实际工具 Schema 和返回消息。示例：一次合法报价查询后结束。'''
         self.services.configure(self.config)
@@ -193,17 +233,29 @@ class ClientTest(unittest.TestCase):
             protocol="openai-completions", async_transport=httpx.MockTransport(replay),
         )
         self.addCleanup(model.client.close)
+        from test_sandbox_harness import _Binding
         with TemporaryDirectory() as directory:
-            loop = AgentLoop(model, "隔离报价测试", self.adapter, console_output=False)
-            result = loop.run("读取报价", output_path=Path(directory) / "fixture.jsonl")
+            sandbox = _Binding(Path(directory), '报价员')
+            sandbox.operations['fs.write'] = 'deny'
+            self.adapter.bind_sandbox(sandbox)
+            try:
+                loop = AgentLoop(model, "隔离报价测试", self.adapter, console_output=False)
+                result = loop.run("读取报价", output_path=Path(directory) / "fixture.jsonl")
+            finally:
+                self.adapter.close()
         self.assertEqual(result.content, "报价已收到")
         self.assertEqual(len(requests), 2)
         functions = [t["function"] for t in requests[0]["tools"]]
+        write = next(tool for tool in functions if tool["name"] == "write_file")
+        self.assertNotIn('auth', write['parameters']['properties'])
+        self.assertNotIn(sandbox.session_id, json.dumps(requests, ensure_ascii=False))
         remote = next(tool for tool in functions if tool["name"] == "mcp__quotes__read")
         self.assertEqual(remote["parameters"]["properties"]["currency"]["enum"], ["CNY", "USD"])
         message = next(m for m in requests[1]["messages"] if m["role"] == "tool")
         self.assertEqual(message["tool_call_id"], "quote-1")
-        self.assertEqual(json.loads(message["content"])["structuredContent"]["calls"], 1)
+        payload = json.loads(message["content"])["structuredContent"]
+        self.assertEqual(payload["calls"], 1)
+        self.assertEqual(payload["args"], {"currency": "CNY"})
 
     def test_http(self) -> None:
         '''通过回环 HTTP 地址探测并调用工具。示例：查一条隔离报价。'''

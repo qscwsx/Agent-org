@@ -35,7 +35,7 @@ def view_image(
     try:
         bound = _adapter.sandbox_tools
         read_image(local_path, allowed_directory=directory,
-                   reader=bound.session.read_screenshot if bound is not None else None)
+                   reader=bound.read_screenshot if bound is not None else None)
     except FileNotFoundError:
         return {"success": False, "error": {"code": "IMAGE_NOT_FOUND"}}
     except PermissionError:
@@ -48,3 +48,7 @@ def view_image(
         "data": {"path": path},
         "evidence": [{"type": "screenshot", "path": path}],
     }
+
+
+# 装卸沙箱时截图读取端口随之改变，先前签发的调用只能使用原绑定。
+view_image.uses_binding_reader = True

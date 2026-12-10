@@ -28,7 +28,7 @@ session = manager.open_session(binding, request_id="报价复核的派工编号"
 description = manager.describe_session(session.session_id)
 ```
 
-宿主为事项保存 `session.session_id`，并为同一次派工复用 `request_id`。`list_backends()` 返回后端可用状态和原因；`list_profiles("windows-native")` 返回各模式的适用范围和探测状态。实际工作区、目录安全属性、文件事务及所选命令执行器在建立绑定时核实。`describe_session` 返回绑定代次、实际操作权限、状态和原因。[绑定与权限契约](../src/agent_org/sandbox/contracts.py)
+宿主为事项私有保存 `session.session_id`，用 `adapter.attach_sandbox(manager, auth=session.session_id)` 挂载本代工具，并为同一次派工复用 `request_id`。`list_backends()` 返回后端可用状态和原因；`list_profiles("windows-native")` 返回各模式的适用范围和探测状态。实际工作区、目录安全属性、文件事务及所选命令执行器在建立绑定时核实。`describe_session` 返回绑定代次、实际操作权限、状态和原因。[绑定与权限契约](../src/agent_org/sandbox/contracts.py)
 
 ## 权限与审批
 
@@ -44,13 +44,13 @@ description = manager.describe_session(session.session_id)
 `fs.read`、`fs.write`、`command.run` 默认拒绝，`read-only` 始终拒绝文件写入。关闭命令启动时，命令输入和管理也一并关闭。允许或需要审批才能启动时，`command.control` 默认允许，`command.input` 默认跟随启动策略，两者都可由宿主显式指定。绑定的有效范围仍受 Windows 账户权限约束；受限令牌保留账户原有的读权限，网络和工作区外读取隔离属于其他部署要求。[生效规则](../src/agent_org/sandbox/contracts.py)
 
 - **工作区保护。** 受限主令牌与工作区能力 SID 控制可写范围，强制完整性控制（MIC）和目录删除权限保护已有文件及其名称。同一工作区的绑定共享授权引用。宿主登记并读回权限增量，释放最后一个引用时才撤销该工作区的授权。发现外部 ACL 变更、授权归属或清理结果无法核实时，后端阻止依赖该边界的绑定继续操作。[授权准备与回收](../src/agent_org/sandbox/windows_security.py) · [目录安全属性](../src/agent_org/sandbox/win_grants.py)
-- **一次性审批。** `ask` 由宿主注入的审批通道处理。请求附带项目、事项、Agent、会话代次、调用号和实际目标；命令审批同时展示原始脚本与工作目录。任意脚本的读写集合可能未知。审批返回后再次核对当前绑定，登记准入意图，再执行操作。同一次调用重试时按账本核实原结果。[会话准入](../src/agent_org/sandbox/session.py) · [调用账本](../src/agent_org/sandbox/journal.py)
+- **一次性审批。** `ask` 由宿主注入的审批通道处理。请求附带项目、事项、Agent、会话代次、调用号、具体动作 `action`、权限类别 `operation` 和实际目标；命令审批同时展示原始脚本与工作目录。任意脚本的读写集合可能未知。审批返回后再次核对当前绑定，登记准入意图，再执行操作。同一次调用重试时按账本核实原结果。[会话准入](../src/agent_org/sandbox/session.py) · [调用账本](../src/agent_org/sandbox/journal.py)
 
 早期受限令牌原型在 Windows build 26100 的两个指定 DACL 的临时目录中测试过 PowerShell 7.6.9 和 Windows PowerShell 5.1。两种受限令牌都可读取两个目录；加入工作区 SID 后可写工作区，相邻目录仍拒绝写入。当前实现新增的 MIC、删除保护和降权行为另有[Windows 实机权限用例](../tests/test_sandbox_process_boundary.py)。
 
 ## 沙箱工具与权限操作
 
-下表列出该后端提供的八个工具及其业务字段。宿主按当前会话的权限发布工具；公共调用字段由[工具适配器](工具使用说明.md#worker-的本地工具)提供。作业和交互在 Worker 界面中显示为所属 Agent 的短整数编号，转换与送达见[Harness 调度说明](Harness后台作业调度与交互管理设计.md#工具快照与短编号)。
+下表列出该后端提供的八个工具及其业务字段。宿主按插件选择发布工具，沙箱逐次验证凭证与操作权限。只读 Worker 发起写入会收到 `PERMISSION_DENIED`。公共调用字段由[工具适配器](工具使用说明.md#worker-的本地工具)提供。作业和交互在 Worker 界面中显示为所属 Agent 的短整数编号，转换与送达见[Harness 调度说明](Harness后台作业调度与交互管理设计.md#工具快照与短编号)。
 
 | 工具 | 权限操作 | 业务字段与结果 |
 | --- | --- | --- |
