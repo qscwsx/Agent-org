@@ -47,10 +47,11 @@ class ToolInfo:
 class ToolSpec:
     '''将实现、说明和工具依赖归属到稳定身份，保留原函数的 Schema 与调度元数据。
 
-    示例：ToolSpec('example.echo', echo, instructions=prompt)；通过注册与撤销替换定义。
+    示例：ToolSpec('example.echo', echo) 使用 echo 自身的工具和参数描述。
     '''
     id: str
     function: Callable
+    # 调用说明优先写在工具和参数的 description 中，仅在系统提示词需要额外说明时填写此字段。
     instructions: str = ''
     requires_tools: tuple[str, ...] = ()
 
