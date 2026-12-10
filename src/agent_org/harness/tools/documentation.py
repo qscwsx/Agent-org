@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+from contextvars import ContextVar
 from copy import deepcopy
 from functools import wraps
 import json
@@ -18,6 +19,8 @@ from .strict_codec import _compile, decode_arguments, encode_arguments
 
 
 PROMPT_MARKER = '\n\n<!-- enabled-tool-context -->\n'
+# 同一批工具调用和它的并行线程沿用发起请求时的示例格式，宿主直接调用默认使用普通格式。
+strict_tool_examples: ContextVar[bool] = ContextVar('strict_tool_examples', default=False)
 EXAMPLE_PATTERN = re.compile(r'```tool-example\s*\n(.*?)\n```', re.DOTALL)
 F = TypeVar('F', bound=Callable)
 

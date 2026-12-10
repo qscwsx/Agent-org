@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from ..tools.presentation import describe_tools, PurposeExtension
 from ..tools.schema import validation_schema
-from ..tools.documentation import PROMPT_MARKER
+from ..tools.documentation import PROMPT_MARKER, strict_tool_examples
 from ..tools.validation import validate_call, FormatRecovery, ToolFormatRecoveryExhausted
 
 import json
@@ -93,8 +93,6 @@ class AgentLoop:
         self.model = model.bind_tools(describe_tools(tool_adapter.get_tools()))
         self.system_prompt = system_prompt
         self.tool_adapter = tool_adapter
-        if hasattr(tool_adapter, 'skill_context_delivery'):
-            tool_adapter.skill_context_delivery = True
         self.lifecycle = getattr(tool_adapter, "lifecycle", None) or AgentLifecycle(getattr(tool_adapter, "review_locks", None))
         self.output_directory = Path(output_directory)
         self.on_event = on_event
@@ -241,8 +239,9 @@ class AgentLoop:
             self.model.bind_tools(presented_tools)
             call_schemas = {tool.__name__: validation_schema(tool) for tool in presented_tools}
             self.lifecycle.before_request(history, self.output_path, self.model)
+            strict = bool(getattr(self.model, 'strict_tools', False))
             if tool_snapshot is not None:
-                instructions = tool_snapshot.instructions(strict=bool(getattr(self.model, 'strict_tools', False)))
+                instructions = tool_snapshot.instructions(strict=strict)
                 # 只更新本轮请求视图；每次从基础提示重新组装，不累积旧插件说明。
                 for message in history:
                     if isinstance(message, SystemMessage):
@@ -565,10 +564,15 @@ class AgentLoop:
                        limit=format_recovery.limit, exhausted=exhausted,
                        tool_call_ids=list(rejected))
             execution_options = {'snapshot': tool_snapshot} if tool_snapshot is not None else {}
-            executed = (
-                self.tool_adapter.execute_tool_calls(executable_calls, **execution_options)
-                if executable_calls else []
-            )
+            # Skill 正文随工具结果交付，示例使用发起这批调用的模型格式。
+            token = strict_tool_examples.set(strict)
+            try:
+                executed = (
+                    self.tool_adapter.execute_tool_calls(executable_calls, **execution_options)
+                    if executable_calls else []
+                )
+            finally:
+                strict_tool_examples.reset(token)
             results_by_id = {message.tool_call_id: message for message in executed}
             results_by_id.update(rejected)
             tool_messages = [results_by_id[call.id] for call in assistant_message.tool_calls]

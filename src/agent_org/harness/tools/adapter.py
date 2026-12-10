@@ -26,7 +26,7 @@ from .extensions import ToolExtensions
 from .contracts import SkillSpec, ToolSpec, tool_spec
 from .registry import ToolRegistry
 from .validation import validate_call
-from .documentation import render_documentation
+from .documentation import render_documentation, strict_tool_examples
 from .catalog import plugin_documents, manifest_from_document, plugin_enabled
 from .plugins import ToolPluginManifest
 
@@ -92,7 +92,7 @@ class ToolSnapshot:
         return {spec.name: spec.validation_schema() for spec in self.specs}
 
     def instructions(self, *, strict: bool = False) -> str:
-        '''组装本轮工具说明和已加载 Skill；示例：snapshot.instructions(strict=True)。'''
+        '''组装本轮工具说明与可读取的 Skill 目录。示例：snapshot.instructions(strict=True)。'''
         schemas = {spec.name: spec.model_schema()['function']['parameters'] for spec in self.specs}
         for spec in self.specs:
             missing = set(spec.requires_tools) - schemas.keys()
@@ -108,8 +108,6 @@ class ToolSnapshot:
                 sections.append(f'### {spec.name}\n' + render_documentation(spec.instructions, schemas, strict=strict))
         if self.catalog:
             sections.append('## 当前可加载 Skill 目录\n' + '\n'.join(f'- {name}：{description}' for name, description in self.catalog))
-        for skill in self.skills:
-            sections.append(f'## 已加载 Skill：{skill.id}\n' + render_documentation(skill.content, schemas, strict=strict))
         return '\n\n'.join(sections)
 
 
@@ -176,7 +174,6 @@ class ToolAdapter:
         self._skill_disposers = {}
         self._active_skills: set[str] = set()
         self._loaded_skills: dict[str, SkillSpec] = {}
-        self.skill_context_delivery = False
         self.extensions = ToolExtensions()
 
         common = sorted((self.skills_directory / "common").glob("*/plugin.json"))
@@ -255,16 +252,15 @@ class ToolAdapter:
         adapter._skill_disposers = {}
         adapter._active_skills = set()
         adapter._loaded_skills = {}
-        adapter.skill_context_delivery = False
         adapter.extensions = ToolExtensions()
         adapter._register_many(functions)
         return adapter
 
     @property
-    def active_skill_ids(self):
-        """Stable host snapshot for recreating an adapter in the same conversation."""
+    def active_skill_ids(self) -> frozenset[str]:
+        '''返回当前仍启用的已加载 Skill，供检查点恢复。例如 adapter.active_skill_ids。'''
         with self._lock:
-            return frozenset(self._active_skills)
+            return frozenset(skill for skill in self._active_skills if self._skill_enabled(skill))
 
     def request_cancel(self):
         """Immediately prevent new tool dispatch without waiting for process cleanup."""
@@ -771,11 +767,29 @@ class ToolAdapter:
         return self._validate_plugin_file(plugin, plugin.skill)
 
     def read_skill(self, skill_id: str) -> str:
-        """Read through the trusted index without exposing storage paths."""
+        '''激活获准的配套工具并返回完整正文。例如 read_skill('报价') 返回本次调用的文本结果。'''
         try:
-            plugin = self._get_skill(skill_id)
-            self.on_skill_read(skill_id)
-            loaded = self._loaded_skills[skill_id]
+            with self._lock:
+                previous = self._loaded_skills.get(skill_id)
+                self.on_skill_read(skill_id)
+                try:
+                    # 激活后再取实际可见的工具，正文可以引用刚注册的配套工具。
+                    schemas = {
+                        spec.name: spec.model_schema()['function']['parameters']
+                        for spec in self.snapshot().specs
+                    }
+                    return render_documentation(
+                        self._loaded_skills[skill_id].content, schemas, strict=strict_tool_examples.get(),
+                    )
+                except BaseException:
+                    # 示例无法按当前权限或协议交付时，撤销此次读取产生的状态变化。
+                    if previous is None:
+                        self._skill_disposers.pop(skill_id)()
+                        self._active_skills.remove(skill_id)
+                        del self._loaded_skills[skill_id]
+                    else:
+                        self._loaded_skills[skill_id] = previous
+                    raise
         except LogWriteError:
             raise
         except Exception as exc:
@@ -783,10 +797,6 @@ class ToolAdapter:
             if (self.sandbox_broker is not None or self.runtime_services is not None):
                 raise ValueError('SKILL_UNAVAILABLE: cannot read or activate this Skill') from None
             raise
-        if self.skill_context_delivery:
-            return f'Skill {skill_id} 已加载；完整说明和示例将在下一次请求的已加载 Skill 上下文中提供，所属工具同时可用。'
-        schemas = {spec.name: spec.model_schema()['function']['parameters'] for spec in self.snapshot().specs}
-        return render_documentation(loaded.content, schemas)
 
     def _validate_skill_content(self, content: str, specs: tuple[ToolSpec, ...]) -> None:
         '''发布前校验整个 Skill 的示例；示例：adapter._validate_skill_content(content, tools)。'''

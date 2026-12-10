@@ -17,7 +17,7 @@ def bind_tool_adapter(adapter: ToolAdapter) -> None:
 def skill(
     query: Annotated[str, {"description": "填 list all 列目录，或填目录中的完整 Skill ID。"}],
 ) -> list[dict[str, str]] | str:
-    '''列出当前会话可用的 Skill，或读取指定 Skill 并启用其已授权工具。'''
+    '''列出当前会话可用的 Skill，或返回指定 Skill 的完整正文并启用其已授权工具。'''
     if _adapter is None:
         raise RuntimeError("Skill 工具尚未绑定会话")
     if " ".join(query.split()).casefold() == "list all":

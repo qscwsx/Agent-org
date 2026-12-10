@@ -69,13 +69,16 @@ class ConversationSession:
             messages, saved = load_records(session.output_path)
             session.history.messages = messages
             session.active_skills = set(saved.get('active_skills', []))
-            reads = {}
-            for message in messages:
+            # 检查点已有激活集合，只用尚未写入检查点的工具结果补全崩溃前的读取。
+            checkpoint_count = len(saved.get('messages', [])) if 'active_skills' in saved else 0
+            reads: dict[str, object] = {}
+            for index, message in enumerate(messages):
                 if isinstance(message, AssistantMessage):
                     for call in message.tool_calls:
                         if call.name == 'skill' and isinstance(call.arguments, dict):
                             reads[call.id] = call.arguments.get('query')
-                elif isinstance(message, ToolMessage) and message.tool_call_id in reads:
+                elif (index >= checkpoint_count and isinstance(message, ToolMessage)
+                      and message.tool_call_id in reads):
                     query = reads[message.tool_call_id]
                     if isinstance(query, str) and isinstance(message.content, str) and not message.content.startswith('[Sandbox Skill: documentation only.'):
                         session.active_skills.add(query.strip())
@@ -280,7 +283,7 @@ class ConversationSession:
                     )))
                 except InterruptedError:
                     raise _TurnInterrupted() from None
-            # 目录、工具说明和已加载 Skill 由每个模型步骤的同一快照组装。
+            # 重建请求视图时丢弃旧系统消息中的动态段；Skill 正文由原工具消息承接。
             system_prompt = self.system_prompt
             # Keep the audit history verbatim. An interrupted reasoning block is
             # incomplete, so do not claim it is a complete preserved-thinking turn.
@@ -297,8 +300,11 @@ class ConversationSession:
                         continue
                 request_history.append(message)
             prior_count = len(request_history)
-            for skill in self.active_skills:
-                adapter.on_skill_read(skill)
+            if self.active_skills:
+                # 恢复前重新核对当前宿主的目录，忽略已移除或停用的 Skill。
+                available = {entry['id'] for entry in adapter.get_skill_descriptions()}
+                for skill in (self.active_skills & available) - adapter.active_skill_ids:
+                    adapter.on_skill_read(skill)
             prefix = uuid4().hex
 
             def emit(event: dict[str, object]) -> None:

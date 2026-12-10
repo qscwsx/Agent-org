@@ -25,7 +25,7 @@ finally:
     adapter.close()
 ```
 
-- **续聊与重启。** 同一进程中继续调用同一实例的 `run`。重启后用 `ConversationSession.restore(prompt, journal, adapter=adapter)` 读取同名的 `.checkpoint.json` 和其后追加的完整 JSONL 记录。检查点保存消息、已加载 Skill、用量及已绑定的事项身份。宿主重新应用工具选择，有沙箱历史时须提供对应 Agent 和事项的有效绑定。缺失的沙箱工具回执按原调用核对。第三方 MCP 调用有回执时沿用原结果，缺少回执时按原调用号报告结果未知。恢复连接后可用已授权的查询工具核实。[记录恢复](../src/agent_org/harness/context/recovery.py) · [沙箱绑定恢复](Windows沙箱接入与验收.md#暂停重绑与恢复)
+- **续聊与重启。** 同一进程中继续调用同一实例的 `run`。重启后用 `ConversationSession.restore(prompt, journal, adapter=adapter)` 读取同名的 `.checkpoint.json` 和其后追加的完整 JSONL 记录。检查点保存消息、已加载 Skill 的 ID、用量及已绑定的事项身份。宿主重新应用工具选择，只恢复仍获准的 Skill。正文从原工具消息续接，旧会话若只有加载确认，可再次调用 `skill` 读取。若有沙箱历史，须提供对应 Agent 和事项的有效绑定。缺失的沙箱工具回执按原调用核对。第三方 MCP 调用有回执时沿用原结果，缺少回执时按原调用号报告结果未知。恢复连接后可用已授权的查询工具核实。[记录恢复](../src/agent_org/harness/context/recovery.py) · [沙箱绑定恢复](Windows沙箱接入与验收.md#暂停重绑与恢复)
 - **回合控制。** `run(..., on_event=callback)` 可观察用量和工具起止。`request_cancel()` 中断当前执行。同一会话的回合和 `run_maintenance` 共用执行锁。已绑定沙箱时，宿主另可用 `interject(text)` 投递用户补充，用 `pause()` 和 `resume()` 控制暂停与恢复。[会话实现](../src/agent_org/harness/session.py)
 
 ## 模型、上下文与诊断
