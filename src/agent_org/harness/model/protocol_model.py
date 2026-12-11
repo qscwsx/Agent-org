@@ -107,6 +107,10 @@ class ProtocolModel(ScreenshotInputs, ModelAdapter):
         self.tools = [tool if isinstance(tool, dict) else function_to_tool(tool) for tool in tools]
         return self
 
+    def bind_snapshot(self, definitions: list[JsonObject]) -> None:
+        """使用本步骤已冻结的工具定义副本，例如 model.bind_snapshot(snapshot.model_tools())。"""
+        self.tools = definitions
+
     def serialize_message(self, message: Message) -> JsonObject:
         """统一为中间消息，最终字段由各协议模块转换。"""
         if isinstance(message, UserMessage):

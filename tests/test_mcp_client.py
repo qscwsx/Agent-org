@@ -119,6 +119,32 @@ class ClientTest(unittest.TestCase):
         self.assertTrue(result.content["success"])
         self.assertFalse(self.call("read", {"currency": "CNY"})["success"])
 
+    def test_shared_worker_service_scopes(self) -> None:
+        """两个同名服务使用各自的测试账户和回执。关闭其中一个 Worker 后另一个仍可续读。"""
+        host = ToolAdapter(shared=True)
+        self.addCleanup(host.close)
+        first, second = (host.open_worker(key) for key in ('报价-1', '报价-2'))
+        with TemporaryDirectory() as temporary:
+            for index, state in enumerate((first, second), 1):
+                receipt = Path(temporary) / str(index)
+                receipt.write_text('报价\n' * index, encoding='utf-8')
+                services = MCPServices(host, state=state)
+                config = self.config.model_copy(update={
+                    'endpoint': self.config.endpoint.model_copy(update={
+                        'args': (*self.config.endpoint.args, str(receipt)),
+                    }),
+                    'tools': frozenset({'receipt'}),
+                })
+                self.assertEqual(services.configure(config).state, 'connected')
+            query = ToolCall('同一编号', 'mcp__quotes__receipt', {'record': '报价'})
+            original = host.snapshot(state=second)
+            for expected, state in enumerate((first, second), 1):
+                result, = host.execute_tool_calls([query], state=state)
+                self.assertEqual(result.content['structuredContent']['count'], expected)
+            host.close_worker(first)
+            result, = host.execute_tool_calls([query], state=second, snapshot=original)
+            self.assertEqual(result.content['structuredContent']['count'], 2)
+
     def test_unreachable(self) -> None:
         '''失败探测与启用只影响指定服务。示例：临时无效命令返回 connect 阶段。'''
         missing = StdioEndpoint(command="missing-mcp-fixture-xyz")

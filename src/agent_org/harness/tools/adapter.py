@@ -6,16 +6,16 @@ import importlib.util
 import inspect
 import json
 import sys
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
-from contextlib import ExitStack
+from contextlib import AbstractContextManager, ExitStack, contextmanager
 from agent_org.harness.log import record, observed, LogWriteError
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from threading import Event, RLock
-from typing import Any, TYPE_CHECKING
+from threading import Condition, Event, Lock, RLock
+from typing import Any, TYPE_CHECKING, TypeVar
 from uuid import uuid4
 
 from .. import configuration
@@ -24,16 +24,21 @@ from ..plugin_metadata import validate_plugin_metadata
 from .operation_contracts import operation_schemas, internal_arguments
 from .extensions import ToolExtensions
 from .contracts import SkillSpec, ToolSpec, tool_spec
+from .schema import cache_public_input, function_to_tool, validation_schema
 from .registry import ToolRegistry
-from .validation import validate_call
+from .validation import RUNTIME_FIELDS, validate_call
 from .documentation import render_documentation, strict_tool_examples
+from .batch import BatchHandler, BatchHook, BatchInput, CallScope
 from .catalog import plugin_documents, manifest_from_document, plugin_enabled
 from .plugins import ToolPluginManifest
 
 if TYPE_CHECKING:
     from agent_org.sandbox import SandboxManager, SandboxSession
     from ..sandbox_tools import SandboxTools
+    from ..mcp.client import MCPServices
 
+
+T = TypeVar('T')
 
 DEFAULT_SKILLS_DIRECTORY: Path = Path(__file__).resolve().parents[4] / "tools"
 
@@ -41,6 +46,8 @@ DEFAULT_SKILLS_DIRECTORY: Path = Path(__file__).resolve().parents[4] / "tools"
 def diagnostic_arguments(call: ToolCall) -> dict[str, object] | str:
     '''为诊断日志遮蔽标准输入，原生调用仍按原值执行。例如 diagnostic_arguments(stdin_call)。'''
     if call.name != 'write_stdin':
+        if isinstance(call.arguments, dict) and 'auth' in call.arguments:
+            return {**call.arguments, 'auth': '[已省略凭证]'}
         return call.arguments
     if isinstance(call.arguments, str):
         return '[已省略未解析的输入]'
@@ -49,7 +56,7 @@ def diagnostic_arguments(call: ToolCall) -> dict[str, object] | str:
 
 @dataclass(frozen=True)
 class _Plugin:
-    '''已校验的目录插件；示例：ToolAdapter._read_plugin(path) 返回该索引记录。'''
+    '''已校验的目录插件；示例：WorkerToolState._read_plugin(path) 返回该索引记录。'''
 
     id: str
     name: str
@@ -76,7 +83,7 @@ class _BoundPlugin:
 
 @dataclass(frozen=True)
 class ToolSnapshot:
-    """The definitions admitted for one model request and its call batch."""
+    """固定一次模型请求及其批次的身份和字段。例如 snapshot = host.snapshot(state=quote)。"""
     owner: object
     specs: tuple[ToolSpec, ...]
     skills: tuple[SkillSpec, ...] = ()
@@ -84,16 +91,40 @@ class ToolSnapshot:
     environment: str = ''
     binding: SandboxTools | None = field(default=None, repr=False, compare=False)
 
+    step_id: str = field(default_factory=lambda: uuid4().hex)
+    revision: int = 0
+    run_id: str | None = None
+    hooks: tuple[BatchHook, ...] = field(default=(), repr=False)
+
+    _wire: tuple[dict, ...] = field(init=False, repr=False, compare=False)
+    _validation: dict[str, dict] = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        """在签发步骤冻结发布与校验字段；调用者和模型协议只使用副本。"""
+        wire = tuple(spec.model_schema() for spec in self.specs)
+        schemas = {
+            spec.name: validation_schema(spec.function, item['function']['parameters'])
+            for spec, item in zip(self.specs, wire)
+        }
+        object.__setattr__(self, '_wire', wire)
+        object.__setattr__(self, '_validation', schemas)
+
     @property
-    def functions(self):
+    def functions(self) -> list[Callable]:
+        """返回该步可调用函数。示例：模拟模型可通过 snapshot.functions 获取调用名。"""
         return [spec.function for spec in self.specs]
 
-    def schemas(self):
-        return {spec.name: spec.validation_schema() for spec in self.specs}
+    def schemas(self) -> dict[str, dict]:
+        """取本地校验副本。例如 snapshot.schemas()['skill']。"""
+        return deepcopy(self._validation)
+
+    def model_tools(self) -> list[dict]:
+        """取实际发布的 API 工具定义。例如 model.bind_tools(snapshot.model_tools())。"""
+        return deepcopy(list(self._wire))
 
     def instructions(self, *, strict: bool = False) -> str:
-        '''组装本轮工具说明与可读取的 Skill 目录。示例：snapshot.instructions(strict=True)。'''
-        schemas = {spec.name: spec.model_schema()['function']['parameters'] for spec in self.specs}
+        """按已固定的发布字段渲染说明。例如 snapshot.instructions(strict=True)。"""
+        schemas = {item['function']['name']: item['function']['parameters'] for item in self._wire}
         for spec in self.specs:
             missing = set(spec.requires_tools) - schemas.keys()
             if missing:
@@ -111,14 +142,8 @@ class ToolSnapshot:
         return '\n\n'.join(sections)
 
 
-class ToolAdapter:
-    """One Agent session's function registry, plugin index and call router.
-
-    common/plugin.json and common/*/plugin.json entries load immediately.
-    Common tools may omit skill. Other plugin manifests are
-    indexed without importing their Python modules or reading Skill contents.
-    Pass get_tools() to the model adapter's bind_tools() for schema generation.
-    """
+class WorkerToolState:
+    """保存一个 Worker 的选择、连接和运行状态。例如 state = host.open_worker('报价-1')。"""
 
     # 没有显式宿主绑定的旧 Worker 沿用原有工具目录。
     sandbox_tools: SandboxTools | None = None
@@ -126,16 +151,39 @@ class ToolAdapter:
     # 校验并发度和插件目录，加载 common 工具并索引可选插件。
     def __init__(
         self,
+        engine: ToolAdapter,
         skills_directory: str | Path | None = None,
         *,
         max_workers: int = configuration.PLUGIN_TOOL_WORKERS,
+        worker_id: str = "",
+        template: WorkerToolState | None = None,
+        discover: bool = True,
         search_session: object | None = None,
         browser_navigation_scope: dict[str, Any] | None = None,
-        sandbox_broker=None,
-        runtime_services=None,
+        sandbox_broker: object | None = None,
+        runtime_services: object | None = None,
         execution_max_active: int = configuration.EXECUTION_MAX_ACTIVE,
         sandbox_skill_tools: Mapping[str, Sequence[Callable[..., Any]]] | None = None,
     ) -> None:
+        """创建宿主目录或引用公共定义的会话状态；生产 Worker 由 host.open_worker 创建。"""
+        self.engine: ToolAdapter = engine
+        self.worker_id: str = worker_id
+        self.revision: int = 0
+        self.hooks: tuple[BatchHook, ...] = ()
+        self.journal: Path | None = None
+        self.mcp_services: MCPServices | None = None
+        self._session_plugins: list[_Plugin] = []
+        self._owned_modules: set[str] = set()
+        self._close_lock = Lock()
+        self._cleanup_error: Exception | None = None
+        self._task_key: tuple[str, str] | None = None
+        self._batches: int = 0
+        self._prepared_step: str | None = None
+        self._turn_cancel: Callable[[], None] | None = None
+        self.run_id: str | None = None
+        self.step_id: str | None = None
+        self._lock = RLock()
+        self._drained = Condition(self._lock)
         if type(max_workers) is not int or max_workers < 1:
             raise ValueError("max_workers must be a positive integer")
         self.skills_directory = DEFAULT_SKILLS_DIRECTORY if skills_directory is None else Path(skills_directory).resolve()
@@ -160,8 +208,7 @@ class ToolAdapter:
         self.image_inputs_enabled = False
         self.search_session = search_session
         self.browser_navigation_scope = deepcopy(browser_navigation_scope)
-        self._lock = RLock()
-        self.registry = ToolRegistry()
+        self.registry = template.registry.fork() if template is not None else ToolRegistry()
         self._remote_allowed: frozenset[str] | None = None
         self._remote_transforms: tuple[Callable, ...] = ()
         self._disabled_tools: frozenset[str] = frozenset()
@@ -170,11 +217,32 @@ class ToolAdapter:
         self._legacy_enabled: dict[str, bool] = {}
         self._inflight_tools: dict[str, int] = {}
         self._skills: dict[str, _Plugin] = {}
-        self._contributed_skills = {}
-        self._skill_disposers = {}
+        self._contributed_skills: dict[str, SkillSpec] = {}
+        self._skill_disposers: dict[str, Callable[[], None]] = {}
         self._active_skills: set[str] = set()
         self._loaded_skills: dict[str, SkillSpec] = {}
         self.extensions = ToolExtensions()
+
+        if template is not None:
+            # 仅复制名称索引，公共函数及不可变插件定义由宿主提供。
+            self._plugins = template._plugins.copy()
+            self._skills = template._skills.copy()
+            self._contributed_skills = template._contributed_skills.copy()
+            if sandbox_skill_tools:
+                self._sandbox_skill_tools.clear()
+                self.bind_skill_tools({
+                    key: tuple(tool_spec(f, plugin_id=key) for f in values)
+                    for key, values in sandbox_skill_tools.items()
+                })
+            try:
+                for plugin in template._session_plugins:
+                    self._load_and_register(plugin)
+            except BaseException:
+                self._close_resources()
+                raise
+            return
+        if not discover:
+            return
 
         common = sorted((self.skills_directory / "common").glob("*/plugin.json"))
         common_manifest = self.skills_directory / "common" / "plugin.json"
@@ -213,48 +281,40 @@ class ToolAdapter:
         for plugin in common_plugins:
             self._load_and_register(plugin)
 
-    @classmethod
-    def from_functions(cls, functions: Sequence[Callable[..., Any]], *, max_workers: int = configuration.EXPLICIT_TOOL_WORKERS) -> "ToolAdapter":
-        """只注册可信调用方明确提供的函数，不发现或导入任何宿主插件。"""
-        if type(max_workers) is not int or max_workers < 1:
-            raise ValueError("max_workers must be a positive integer")
-        functions = list(functions)
-        if any(not inspect.isfunction(f) or inspect.iscoroutinefunction(f) for f in functions):
-            raise TypeError("工具入口必须是同步函数")
-        adapter = cls.__new__(cls)
-        adapter.skills_directory = None
-        adapter.max_workers = max_workers
-        adapter.sandbox_broker = None
-        adapter.runtime_services = None
-        adapter._sandbox_skill_tools = {}
-        adapter.execution_max_active = configuration.EXECUTION_MAX_ACTIVE
-        adapter.execution_client = None
-        adapter.closed = False
-        adapter._cancel_event = Event()
-        adapter._cleanup = ExitStack()
-        adapter._interruptors = set()
-        adapter.context_directory = None
-        adapter.context_facts = None
-        adapter.image_inputs_enabled = False
-        adapter.search_session = None
-        adapter.browser_navigation_scope = None
-        adapter._lock = RLock()
-        adapter.registry = ToolRegistry()
-        adapter._remote_allowed = None
-        adapter._remote_transforms = ()
-        adapter._disabled_tools = frozenset()
-        adapter._plugins = {}
-        adapter._plugin_enabled = {}
-        adapter._legacy_enabled = {}
-        adapter._inflight_tools = {}
-        adapter._skills = {}
-        adapter._contributed_skills = {}
-        adapter._skill_disposers = {}
-        adapter._active_skills = set()
-        adapter._loaded_skills = {}
-        adapter.extensions = ToolExtensions()
-        adapter._register_many(functions)
-        return adapter
+    @contextmanager
+    def turn(self, cancel: Callable[[], None]) -> Iterator[None]:
+        """独占同一 Worker 的回合，关闭时通知该回合。例如 with state.turn(session.request_cancel)。"""
+        with self._lock:
+            if self.closed or self.engine.closed or self._turn_cancel is not None:
+                raise RuntimeError('WORKER_TURN_UNAVAILABLE')
+            self._turn_cancel = cancel
+            self.run_id = uuid4().hex
+        try:
+            yield
+        finally:
+            with self._drained:
+                self._turn_cancel = None
+                self.run_id = None
+                self.step_id = None
+                self._drained.notify_all()
+
+    def add_batch_hook(
+        self, tool_ids: Collection[str], prepare: BatchHandler,
+    ) -> Callable[[], None]:
+        """按可信定义 ID 注册处理器。例如 add_batch_hook({'host.echo'}, prepare)。"""
+        hook = BatchHook(frozenset(tool_ids), prepare)
+        with self._lock:
+            if self.closed:
+                raise ValueError('TOOL_ADAPTER_CLOSED')
+            self.hooks += (hook,)
+            self.revision += 1
+
+        def remove() -> None:
+            """仅卸载本次注册；已准入批次仍持有原处理器。"""
+            with self._lock:
+                self.hooks = tuple(item for item in self.hooks if item is not hook)
+                self.revision += 1
+        return remove
 
     @property
     def active_skill_ids(self) -> frozenset[str]:
@@ -262,11 +322,14 @@ class ToolAdapter:
         with self._lock:
             return frozenset(skill for skill in self._active_skills if self._skill_enabled(skill))
 
-    def request_cancel(self):
-        """Immediately prevent new tool dispatch without waiting for process cleanup."""
+    def request_cancel(self) -> None:
+        """停止本 Worker 的新派发并唤醒在途调用。例如 state.request_cancel()。"""
         with self._lock:
             self.closed = True
             self._cancel_event.set()
+            cancel = self._turn_cancel
+        if cancel is not None:
+            cancel()
         self.interrupt_calls()
 
     def interrupt_calls(self) -> None:
@@ -276,14 +339,44 @@ class ToolAdapter:
         for callback in callbacks:
             callback()
 
-    def close(self):
+    def _close_resources(self) -> None:
         """Host task-cancellation hook. Do not call at each model turn."""
         self.request_cancel()
-        with self._lock:
-            client = self.execution_client
-            cleanup = self._cleanup.pop_all()
-        with cleanup:
-            return client.close() if client is not None else None
+        with self._close_lock:
+            with self._lock:
+                client, self.execution_client = self.execution_client, None
+                cleanup = self._cleanup.pop_all()
+            try:
+                with cleanup:
+                    if client is not None:
+                        client.close()
+            except Exception as error:
+                self._cleanup_error = error
+                raise
+            for name in tuple(sys.modules):
+                if name.partition('.')[0] in self._owned_modules:
+                    sys.modules.pop(name, None)
+            self._owned_modules.clear()
+            if self._cleanup_error is not None:
+                raise RuntimeError('WORKER_CLEANUP_UNCONFIRMED') from self._cleanup_error
+
+    @contextmanager
+    def batch_resource(self, resource: AbstractContextManager[T]) -> Iterator[T]:
+        """区分准备失败和执行后的清理失败。例如已完成的写入继续按原调用号送达。"""
+        value = resource.__enter__()
+        try:
+            yield value
+        finally:
+            try:
+                resource.__exit__(*sys.exc_info())
+            except Exception as error:
+                # 保留原结果，隔离清理状态未知的作用域，其他 Worker 继续派发。
+                with self._lock:
+                    self.closed = True
+                    self._cleanup_error = error
+                record('tool.cleanup_failed', component='tool', level='ERROR',
+                       reason='批次资源清理待核实', worker_id=self.worker_id,
+                       error_type=type(error).__name__)
 
     def add_cleanup(
         self, callback: Callable[[], None], *, interrupt: Callable[[], None] | None = None,
@@ -304,6 +397,8 @@ class ToolAdapter:
 
         重新绑定须先确认旧会话关闭。
         '''
+        if self.engine.shared:
+            raise ValueError('SHARED_SANDBOX_REQUIRES_HOST_BINDING')
         return self._install_sandbox(session, close_session=True)
 
     def attach_sandbox(self, manager: SandboxManager, *, auth: str) -> SandboxTools:
@@ -311,7 +406,10 @@ class ToolAdapter:
 
         宿主自行暂停、重绑和关闭会话。关闭适配器会解除工具挂载。
         '''
-        return self._install_sandbox(manager.session(auth), close_session=False)
+        session = manager.session(auth)
+        if self.engine.shared and session.binding.agent_id != self.worker_id:
+            raise ValueError('SANDBOX_WORKER_MISMATCH')
+        return self._install_sandbox(session, close_session=False)
 
     def _install_sandbox(self, session: SandboxSession, *, close_session: bool) -> SandboxTools:
         '''原子发布绑定，例如新接入口和兼容入口共用此过程，保留各自的清理责任。'''
@@ -326,6 +424,9 @@ class ToolAdapter:
                 for spec in self.registry.specs()
             ):
                 raise ValueError('PLUGIN_BUSY: 请在截图读取完成后更换沙箱绑定。')
+            task = (session.binding.project_id, session.binding.task_id)
+            if self.engine.shared and self._task_key is not None and self._task_key != task:
+                raise ValueError('SANDBOX_TASK_MISMATCH')
             if self.sandbox_tools is not None:
                 if not self.sandbox_tools.session.closed:
                     raise ValueError('SANDBOX_ALREADY_BOUND')
@@ -336,6 +437,7 @@ class ToolAdapter:
                 allowed=self._remote_allowed, transforms=self._remote_transforms,
             )
             self.sandbox_tools = bound
+            self._task_key = task
             # 同一适配器可在用户暂停后换代。只注册一份当前绑定的回调，避免持有所有旧会话。
             if self._interrupt_sandbox not in self._interruptors:
                 self.add_cleanup(self._close_sandbox, interrupt=self._interrupt_sandbox)
@@ -366,7 +468,7 @@ class ToolAdapter:
     # 校验清单字段、导出函数名和插件内部文件路径。
     @staticmethod
     def _read_plugin(path: Path, *, is_common: bool = False, document: dict | None = None) -> _Plugin:
-        '''读取且校验目录元数据；示例：ToolAdapter._read_plugin(path, is_common=True)。'''
+        '''读取且校验目录元数据；示例：WorkerToolState._read_plugin(path, is_common=True)。'''
         data = document if document is not None else json.loads(path.read_text(encoding="utf-8"))
         fields = ("id",)
         if not is_common:
@@ -451,10 +553,16 @@ class ToolAdapter:
         try:
             spec.loader.exec_module(module)
             bind = getattr(module, "bind_tool_adapter", None)
+            if self.engine.shared and not self.worker_id and (bind or plugin.before_disable):
+                # 兼容插件可能在模块变量中保存会话；只在所属 Worker 中绑定。
+                self._session_plugins.append(plugin)
+                sys.modules.pop(module_name, None)
+                return lambda: None
             if bind is not None:
                 if not inspect.isfunction(bind) or inspect.iscoroutinefunction(bind):
                     raise TypeError("bind_tool_adapter must be a synchronous Python function")
                 bind(self)
+            self._owned_modules.add(module_name)
             functions = []
             for name in plugin.function_names:
                 function = getattr(module, name)
@@ -484,17 +592,30 @@ class ToolAdapter:
         self._register_many([function])
 
     # 持锁检查整批函数名，全部通过后再更新注册表。
-    def _register_many(self, functions):
+    def _register_many(self, functions: Sequence[ToolSpec | Callable]) -> Callable[[], None]:
         with self._lock:
             if self.closed:
                 raise ValueError('TOOL_ADAPTER_CLOSED')
             specs = tuple(tool_spec(function) for function in functions)
-            # Extension conflicts also reject the entire registration transaction.
-            self.extensions.tools([spec.function for spec in (*self.registry.specs(), *specs)])
-            return self.registry.register(specs)
+            # 注册与已有扩展冲突时整组回滚。
+            self.extensions.tools([spec.function for spec in self.registry.specs()])
+            functions = self.extensions.tools([spec.function for spec in specs])
+            if self.engine.shared:
+                for function in functions:
+                    fields = function_to_tool(function)['function']['parameters']['properties']
+                    if RUNTIME_FIELDS.intersection(fields):
+                        raise ValueError('TOOL_RUNTIME_FIELD_COLLISION: ' + function.__name__)
+            dispose = self.registry.register(specs)
 
-    def register_tools(self, functions):
-        """Atomically register functions/ToolSpecs; return their exact disposer."""
+        def remove() -> None:
+            """撤销后使该代快照失效，即使随后以同一 Python 函数重新注册。"""
+            with self._lock:
+                dispose()
+                self.revision += 1
+        return remove
+
+    def register_tools(self, functions: Sequence[ToolSpec | Callable]) -> Callable[[], None]:
+        """发布本会话的私有函数。例如 remove = state.register_tools([echo])。"""
         return self._register_many(functions)
 
     def replace_tool_set(self, old: Sequence[ToolSpec], new: Sequence[ToolSpec]) -> None:
@@ -507,6 +628,8 @@ class ToolAdapter:
             for function in self.extensions.tools([spec.function for spec in new]):
                 tool_spec(function).model_schema()
             self.registry.replace_owned(old, new, self._remote_transforms)
+            if old and tuple(old) != tuple(new):
+                self.revision += 1
 
     def register_plugin(
         self, manifest: ToolPluginManifest, tools: Sequence[ToolSpec | Callable],
@@ -568,9 +691,11 @@ class ToolAdapter:
                 disabled.update(row.names)
         return frozenset(disabled)
 
-    def _check_removal(self, removed: set[str], *, plugin_ids: set[str] | None = None) -> None:
+    def _check_removal(
+        self, removed: set[str], *, plugin_ids: set[str] | None = None, retiring: bool = True,
+    ) -> None:
         '''撤销前检查在途调用和插件资源；示例：配置事务在同一锁内检查并发布。'''
-        if any(self._inflight_tools.get(name, 0) for name in removed):
+        if retiring and any(self._inflight_tools.get(name, 0) for name in removed):
             raise ValueError('PLUGIN_BUSY: 工具仍在执行，请等待完成后再关闭插件。')
         for row in self._plugins.values():
             selected = bool(removed.intersection(row.names)) or row.manifest.id in (plugin_ids or set())
@@ -587,7 +712,7 @@ class ToolAdapter:
         legacy = dict(legacy_tools or {})
         with self._lock:
             disabled = self._selection(enabled, legacy)
-            self._check_removal(set(disabled - self._disabled_tools), plugin_ids={
+            self._check_removal(set(disabled - self._disabled_tools), retiring=not self.engine.shared, plugin_ids={
                 identifier for identifier in self._plugins
                 if enabled.get(identifier) is False and self._plugin_enabled.get(identifier) is not False
             })
@@ -602,7 +727,7 @@ class ToolAdapter:
                 if loaders and all(spec.name in disabled for spec in loaders):
                     for entry in self.get_skill_descriptions():
                         self.on_skill_read(entry['id'])
-                self.snapshot()
+                self.engine._build_snapshot(self)
             except BaseException:
                 self._disabled_tools = previous
                 self._plugin_enabled = previous_plugins
@@ -611,6 +736,8 @@ class ToolAdapter:
                     self._loaded_skills.pop(identifier, None)
                     self._active_skills.discard(identifier)
                 raise
+            if previous != disabled or previous_plugins != self._plugin_enabled:
+                self.revision += 1
             self._legacy_enabled = legacy
 
     def bind_skill_tools(self, bindings: Mapping[str, Sequence[ToolSpec]]) -> None:
@@ -669,6 +796,7 @@ class ToolAdapter:
                     raise ValueError('PLUGIN_SELECTION_INCOMPLETE: ' + row.manifest.id)
             self._check_removal(current - allowed)
             self.registry.restrict(allowed, transform)
+            self.revision += 1
             # 会话已收紧时，后续刷新仍遵循同一允许集合及宿主包装顺序。
             permitted = frozenset(allowed)
             self._remote_allowed = (
@@ -677,46 +805,33 @@ class ToolAdapter:
             if transform is not None:
                 self._remote_transforms += (transform,)
 
+    @contextmanager
+    def catalog_view(self) -> Iterator[dict[str, object] | None]:
+        """从原绑定取得环境事实，再持短锁检查是否换代。例如构造或复核快照。"""
+        while True:
+            binding = self.sandbox_tools
+            facts = binding.description() if binding is not None else None
+            with self._lock:
+                if self.sandbox_tools is binding:
+                    yield facts
+                    return
+
     def get_tools(self) -> list[Callable[..., Any]]:
-        '''返回本次真实可用的函数。例如实际派发前再次核对旧请求是否已被撤权。'''
-        with self._lock:
-            facts = self.sandbox_tools.description() if self.sandbox_tools is not None else None
+        """返回本次可用函数，例如 Worker 初始化时按会话选择绑定模型。"""
+        with self.catalog_view() as facts:
             return self._tools_for(facts)
 
     def _tools_for(self, facts: dict[str, object] | None) -> list[Callable[..., Any]]:
         '''使用同一份能力事实筛选目录。例如 snapshot 同步构建模型说明和函数清单。'''
         functions = [
             spec.function for spec in self.registry.specs() if spec.name not in self._disabled_tools
+            and (facts is not None or not getattr(spec.function, 'requires_sandbox', False))
             and (facts is None or self.sandbox_tools.allowed(spec.name, facts))
         ]
         policy = getattr(self, 'execution_policy', None)
         if policy is not None and getattr(policy, 'id', None) not in self.extensions:
             functions = policy.tools(functions)
         return self.extensions.tools(functions)
-
-    def snapshot(self) -> ToolSnapshot:
-        '''生成一次模型请求与原调用批次共同使用的快照。例如 adapter.snapshot().instructions()。'''
-        with self._lock:
-            facts = self.sandbox_tools.description() if self.sandbox_tools is not None else None
-            functions = self._tools_for(facts) if facts is not None else self.get_tools()
-            specs = {spec.name: spec for spec in self.registry.specs()}
-            for row in self._plugins.values():
-                members = set(row.eager_names)
-                if members & specs.keys() and members - specs.keys():
-                    raise ValueError('PLUGIN_REGISTRATION_INCOMPLETE: ' + row.manifest.id)
-            snapshot = ToolSnapshot(self, tuple(
-                specs[function.__name__].with_function(function) if function.__name__ in specs
-                else tool_spec(function) for function in functions),
-                tuple(skill for skill in self._loaded_skills.values() if self._skill_enabled(skill.id)),
-                tuple((item['id'], item['description']) for item in self.get_skill_descriptions()))
-            if facts is not None:
-                visible = {spec.name for spec in snapshot.specs}
-                snapshot = replace(
-                    snapshot, binding=self.sandbox_tools,
-                    environment=self.sandbox_tools.model_description(facts, visible),
-                )
-            snapshot.instructions()
-            return snapshot
 
     def get_skill_descriptions(self) -> list[dict[str, str]]:
         """Provide manifest descriptions to load_prompt without loading Skills."""
@@ -776,7 +891,7 @@ class ToolAdapter:
                     # 激活后再取实际可见的工具，正文可以引用刚注册的配套工具。
                     schemas = {
                         spec.name: spec.model_schema()['function']['parameters']
-                        for spec in self.snapshot().specs
+                        for spec in self.engine._build_snapshot(self).specs
                     }
                     return render_documentation(
                         self._loaded_skills[skill_id].content, schemas, strict=strict_tool_examples.get(),
@@ -846,62 +961,340 @@ class ToolAdapter:
             self._loaded_skills[skill_id] = SkillSpec(skill_id, plugin.description, content, specs)
             self._active_skills.add(skill_id)
 
-    def execute_tool_calls(
-        self,
-        tool_calls: Sequence[ToolCall],
-        *,
-        parallel: bool | None = None,
-        snapshot: ToolSnapshot | None = None,
-    ) -> list[ToolMessage]:
-        """Route a batch and return messages in original call order.
 
-        None automatically overlaps consecutive explicitly parallel-safe tools;
-        all other tools are barriers. Explicit True is for caller-verified
-        independent calls; False serializes everything. Each tool controls its
-        timeout, and no calls are automatically retried.
-        """
-        calls = list(tool_calls)
+class ToolAdapter:
+    """宿主级公共工具目录与派发引擎。示例：host = ToolAdapter(shared=True)；
+    state = host.open_worker('报价-1')；host.snapshot(state=state)。
+    未指定 shared 时保留历史独占调用接口。
+    """
+
+    def __init__(
+        self, skills_directory: str | Path | None = None, *, shared: bool = False,
+        max_workers: int = configuration.PLUGIN_TOOL_WORKERS,
+        functions: Sequence[Callable] | None = None, **services: object,
+    ) -> None:
+        """加载公共目录一次。例如 ToolAdapter(shared=True, functions=[echo])。"""
+        self.shared = shared
+        self.closed = False
+        self._lock = RLock()
+        self._workers: dict[str, WorkerToolState] = {}
+        self._opening: set[str] = set()
+        self._opened = Condition(self._lock)
+        self._catalog = WorkerToolState(
+            self, skills_directory, max_workers=max_workers, discover=functions is None, **services,
+        )
+        if functions is not None:
+            if any(not inspect.isfunction(f) or inspect.iscoroutinefunction(f) for f in functions):
+                raise TypeError('工具入口必须是同步函数')
+            self._catalog.register_tools(functions)
+        if shared:
+            from ..sandbox_tools import register_definitions
+            register_definitions(self._catalog, DEFAULT_SKILLS_DIRECTORY / 'sandbox', self._catalog._cleanup)
+            for spec in self._catalog.registry.specs():
+                function = spec.function
+                if not operation_schemas(function) and not hasattr(function, 'mcp_input_schema'):
+                    cache_public_input(function)
+
+    @classmethod
+    def from_functions(
+        cls, functions: Sequence[Callable], *, max_workers: int = configuration.EXPLICIT_TOOL_WORKERS,
+    ) -> ToolAdapter:
+        """构造只含指定函数的独占适配器。例如 ToolAdapter.from_functions([echo])。"""
+        return cls(functions=functions, max_workers=max_workers)
+
+    def __getattr__(self, name: str) -> object:
+        """兼容旧宿主的独占接口，例如 adapter.configure_plugins(selection)。"""
+        if self.shared or name.startswith('__'):
+            raise AttributeError(name)
+        return getattr(self._catalog, name)
+
+    def __setattr__(self, name: str, value: object) -> None:
+        """让独占兼容调用方设置原有会话属性，例如 adapter.context_directory = directory。"""
+        catalog = self.__dict__.get('_catalog')
+        if catalog is not None and name in {
+            'context_directory', 'context_facts', 'image_inputs_enabled', 'search_session',
+            'runtime_services', 'browser_navigation_scope', 'execution_client', 'execution_policy',
+            'max_workers', 'lifecycle', 'review_locks', 'sandbox_broker',
+        }:
+            setattr(self.worker_state(None), name, value)
+        else:
+            object.__setattr__(self, name, value)
+
+    def open_worker(
+        self, worker_id: str, *, runtime_services: object | None = None,
+        sandbox_skill_tools: Mapping[str, Sequence[Callable]] | None = None,
+    ) -> WorkerToolState:
+        """创建稳定身份的会话作用域。例如 state = host.open_worker('quote-1')。"""
+        with self._lock:
+            if (not self.shared or self.closed or not isinstance(worker_id, str)
+                    or not worker_id.strip() or worker_id in self._workers or worker_id in self._opening):
+                raise ValueError('WORKER_SCOPE_UNAVAILABLE')
+            self._opening.add(worker_id)
+        try:
+            # 兼容插件的加载和回调可能较慢，名称保留后在宿主锁外完成装配。
+            catalog = self._catalog
+            state = WorkerToolState(
+                self, catalog.skills_directory, worker_id=worker_id, template=catalog,
+                max_workers=catalog.max_workers, runtime_services=runtime_services,
+                sandbox_skill_tools=sandbox_skill_tools,
+            )
+            with self._lock:
+                if not self.closed:
+                    self._workers[worker_id] = state
+                    return state
+            state._close_resources()
+            raise ValueError('TOOL_ADAPTER_CLOSED')
+        finally:
+            with self._opened:
+                self._opening.remove(worker_id)
+                self._opened.notify_all()
+
+    def worker_state(self, state: WorkerToolState | None) -> WorkerToolState:
+        """核对状态所属宿主。例如 host.worker_state(state) 返回同一个有效状态。"""
+        if state is None and not self.shared:
+            return self._catalog
+        if state is None or state.engine is not self or (
+            self.shared and self._workers.get(state.worker_id) is not state
+        ):
+            raise ValueError('WORKER_SCOPE_MISMATCH')
+        return state
+
+    def bind_history(self, state: WorkerToolState, path: Path) -> None:
+        """一个活跃 Worker 使用一个记录路径。例如 host.bind_history(state, journal)。"""
+        resolved = path.resolve()
+        with self._lock:
+            self.worker_state(state)
+            if state.journal != resolved and (
+                state.journal is not None or any(row.journal == resolved for row in self._workers.values())
+            ):
+                raise ValueError('WORKER_HISTORY_MISMATCH')
+            state.journal = resolved
+
+    def close_worker(self, state: WorkerToolState) -> None:
+        """只关闭指定 Worker，等在途批次收尾。例如 host.close_worker(quote)。"""
+        if not self.shared:
+            raise ValueError('WORKER_SCOPE_UNAVAILABLE')
+        with self._lock:
+            if (state.engine is self and state.closed
+                    and self._workers.get(state.worker_id) is not state):
+                return
+            self.worker_state(state)
+        state.request_cancel()
+        with state._drained:
+            if not state._drained.wait_for(
+                lambda: state._batches == 0 and state._turn_cancel is None,
+                configuration.SESSION_DRAIN_TIMEOUT_SECONDS,
+            ):
+                raise TimeoutError('WORKER_CLEANUP_PENDING')
+        state._close_resources()
+        with state._lock:
+            state.registry.release()
+            state._active_skills.clear()
+            state._loaded_skills.clear()
+            state._skill_disposers.clear()
+            state._contributed_skills.clear()
+            state._sandbox_skill_tools.clear()
+            state._plugins.clear()
+            state.hooks = ()
+            state.sandbox_tools = None
+        with self._lock:
+            if self._workers.get(state.worker_id) is state:
+                del self._workers[state.worker_id]
+
+    def request_cancel(self) -> None:
+        """宿主停止本运行域的新调用；Worker 单独退出使用 close_worker(state)。"""
+        with self._lock:
+            self.closed = True
+            workers = tuple(self._workers.values())
+        for state in workers:
+            state.request_cancel()
+        self._catalog.request_cancel()
+
+    def close(self) -> None:
+        """宿主停接派发，回收全部作用域。例如所有 Worker 收尾后调用 host.close()。"""
+        self.request_cancel()
+        with self._opened:
+            if not self._opened.wait_for(
+                lambda: not self._opening, configuration.SESSION_DRAIN_TIMEOUT_SECONDS,
+            ):
+                raise TimeoutError('WORKER_STARTUP_PENDING')
+            workers = tuple(self._workers.values())
+        # 逐个回收私有作用域；任何收尾仍待核实，都保留公共注册与依赖供稍后核实。
+        with ExitStack() as remaining:
+            for state in workers:
+                remaining.callback(self.close_worker, state)
+        self._catalog._close_resources()
+
+    def snapshot(
+        self, *, state: WorkerToolState | None = None, selection: Collection[str] | None = None,
+    ) -> ToolSnapshot:
+        """固定所属 Worker 和该步发布集合。例如 host.snapshot(state=quote, selection=['skill'])。"""
+        return self._build_snapshot(self.worker_state(state), selection, publish=True)
+
+    def _build_snapshot(
+        self, state: WorkerToolState, selection: Collection[str] | None = None, *, publish: bool = False,
+    ) -> ToolSnapshot:
+        """冻结发布与校验视图。内部校验 Skill 或插件依赖时保留原步骤的身份。"""
+        with state.catalog_view() as facts:
+            functions = state._tools_for(facts)
+            if selection is not None:
+                functions = [f for f in functions if f.__name__ in selection]
+            specs = {spec.name: spec for spec in state.registry.specs()}
+            for row in state._plugins.values():
+                members = set(row.eager_names)
+                if members & specs.keys() and members - specs.keys():
+                    raise ValueError('PLUGIN_REGISTRATION_INCOMPLETE: ' + row.manifest.id)
+            published = tuple(
+                specs[f.__name__].with_function(f) if f.__name__ in specs else tool_spec(f)
+                for f in functions
+            )
+            visible = {spec.name for spec in published}
+            snapshot = ToolSnapshot(
+                owner=state,
+                specs=published,
+                skills=tuple(s for s in state._loaded_skills.values() if state._skill_enabled(s.id)),
+                catalog=tuple((i['id'], i['description']) for i in state.get_skill_descriptions()),
+                binding=state.sandbox_tools,
+                environment=state.sandbox_tools.model_description(facts, visible) if facts is not None else '',
+                hooks=state.hooks,
+                revision=state.revision,
+                run_id=state.run_id,
+            )
+            if self.shared:
+                for name, schema in snapshot._validation.items():
+                    if RUNTIME_FIELDS.intersection(schema.get('properties', {})):
+                        raise ValueError('TOOL_RUNTIME_FIELD_COLLISION: ' + name)
+            snapshot.instructions()
+            if publish and state.run_id is not None:
+                state.step_id = snapshot.step_id
+            return snapshot
+
+    @contextmanager
+    def before_tool_batch(
+        self, tool_calls: Sequence[ToolCall], *, snapshot: ToolSnapshot,
+        state: WorkerToolState | None = None, parallel: bool | None = None,
+        cancelled: Callable[[], bool] | None = None,
+    ) -> Iterator[Callable[[], list[ToolMessage]]]:
+        """预校验并按注册顺序准备批次，返回一次性执行函数。例如 with ... as run: run()。"""
+        state = self.worker_state(state)
+        if snapshot.owner is not state:
+            raise ValueError('TOOL_SNAPSHOT_OWNER_MISMATCH')
+        calls = tuple(deepcopy(call) for call in tool_calls)
         ids: set[str] = set()
         for call in calls:
             if not isinstance(call, ToolCall) or not isinstance(call.id, str) or not call.id.strip():
-                raise ValueError("Each tool call must have a non-empty ID")
+                raise ValueError('Each tool call must have a non-empty ID')
             if call.id in ids:
-                raise ValueError(f"Duplicate tool call ID: {call.id}")
+                raise ValueError('Duplicate tool call ID: ' + call.id)
             ids.add(call.id)
-        # Copy each call separately so reused argument objects cannot be shared
-        # between executions through deepcopy's batch-wide memo.
-        calls = [deepcopy(call) for call in calls]
-        # 批次开始时固定工具快照；本批读取 Skill 激活的工具从下一批才能调用。
-        snapshot = snapshot if snapshot is not None else self.snapshot()
-        if snapshot.owner is not self:
-            raise ValueError('TOOL_SNAPSHOT_OWNER_MISMATCH')
-        functions = {function.__name__: function for function in snapshot.functions}
+        functions = {spec.name: spec.function for spec in snapshot.specs}
         schemas = snapshot.schemas()
-        require_purpose = 'presentation.purpose' in self.extensions
-        # 批次准备也可能读取文件版本，仅把通过业务校验的调用交给后端。
+        require_purpose = 'presentation.purpose' in state.extensions
         failures = {
-            call.id: validate_call(call, schemas.get(call.name), require_purpose=require_purpose)
+            call.id: validate_call(
+                call, schemas.get(call.name), require_purpose=require_purpose,
+                reserved=RUNTIME_FIELDS if self.shared else (),
+            )
             for call in calls if isinstance(call.name, str)
         }
-        batch_scope = None
-        available: set[str] = set()
-        with self._lock:
-            if not self.closed and snapshot.binding is not None and snapshot.binding is self.sandbox_tools:
-                available = {
-                    f.__name__ for f in self.get_tools() if functions.get(f.__name__) is f
-                }
-        if snapshot.binding is not None and available:
-            # 持有原代快照，文件版本读取在目录锁外执行；撤权仍由沙箱准入核对。
-            admitted = [call for call in calls if call.id in failures and failures[call.id] is None]
-            batch_scope = snapshot.binding.prepare_batch(admitted, available)
+
+        def stopped() -> bool:
+            """准备和逐次准入均观察所属回合的取消状态。"""
+            return self.closed or state.closed or (cancelled is not None and cancelled())
+
+        def current_step() -> bool:
+            """直接宿主批次和模型步骤各自固定所属代次，旧回合结束后停止准入。"""
+            return state.revision == snapshot.revision and state.run_id == snapshot.run_id and (
+                state.run_id is None or state.step_id == snapshot.step_id
+            )
+
+        scopes: dict[str, list[CallScope]] = {}
+        definition_ids = {spec.name: spec.id for spec in snapshot.specs}
+        batch_id = uuid4().hex
+        with state._lock:
+            if calls and snapshot.run_id is not None and current_step():
+                if state._prepared_step == snapshot.step_id:
+                    raise RuntimeError('TOOL_BATCH_ALREADY_SETTLED')
+                state._prepared_step = snapshot.step_id
+            state._batches += 1
+        try:
+            with ExitStack() as resources:
+                for hook in snapshot.hooks:
+                    if stopped():
+                        break
+                    with state.catalog_view() as facts:
+                        if not current_step() or hook not in state.hooks:
+                            break
+                        current = {f.__name__: f for f in state._tools_for(facts)}
+                        selected = tuple(
+                            call for call in calls if isinstance(call.name, str)
+                            and failures.get(call.id) is None and definition_ids.get(call.name) in hook.tool_ids
+                            and current.get(call.name) is functions[call.name]
+                        )
+                    if not selected:
+                        continue
+                    batch = BatchInput(
+                        state.worker_id, snapshot.step_id, batch_id, deepcopy(selected), stopped,
+                        snapshot.run_id, {call.name: deepcopy(schemas[call.name]) for call in selected},
+                    )
+                    try:
+                        scope = resources.enter_context(state.batch_resource(hook.prepare(batch)))
+                    except Exception:
+                        for call in selected:
+                            failures[call.id] = {'success': False, 'status': 'not_started', 'error': {
+                                'code': 'BATCH_PREPARATION_FAILED', 'message': '批次准备失败，调用未执行。',
+                                'issues': [],
+                            }}
+                    else:
+                        if scope is not None:
+                            for call in selected:
+                                scopes.setdefault(call.id, []).append(scope)
+                available = True
+
+                def run() -> list[ToolMessage]:
+                    """在本次准备资源有效时仅派发一次。"""
+                    nonlocal available
+                    if not available:
+                        raise RuntimeError('TOOL_BATCH_ALREADY_SETTLED')
+                    available = False
+                    return self._dispatch_batch(
+                        state, calls, snapshot, parallel, functions, failures, scopes, stopped, current_step,
+                    )
+
+                try:
+                    yield run
+                finally:
+                    available = False
+        finally:
+            with state._drained:
+                state._batches -= 1
+                state._drained.notify_all()
+
+    def execute_tool_calls(
+        self, tool_calls: Sequence[ToolCall], *, parallel: bool | None = None,
+        snapshot: ToolSnapshot | None = None, state: WorkerToolState | None = None,
+    ) -> list[ToolMessage]:
+        """宿主直接调用时经过同一前置阶段。例如 host.execute_tool_calls(calls, state=worker)。"""
+        snapshot = snapshot or self.snapshot(state=state)
+        with self.before_tool_batch(
+            tool_calls, snapshot=snapshot, state=state, parallel=parallel,
+        ) as run:
+            return run()
+
+    def _dispatch_batch(
+        self, state: WorkerToolState, calls: Sequence[ToolCall], snapshot: ToolSnapshot,
+        parallel: bool | None, functions: dict[str, Callable], failures: dict[str, dict | None],
+        scopes: dict[str, list[CallScope]], stopped: Callable[[], bool], current_step: Callable[[], bool],
+    ) -> list[ToolMessage]:
+        """复核本代注册并执行，结果按原调用顺序配对。例如由 before_tool_batch 的 run 进入。"""
+        require_purpose = 'presentation.purpose' in state.extensions
         has_barrier = any(
             getattr(functions.get(call.name), "scheduling_barrier", False)
             for call in calls if isinstance(call.name, str)
         )
-        def dispatch(call, registry):
-            # Every batch, including ordinary sequential and queued parallel calls,
-            # must observe cancellation before invoking another tool.
-            if self.closed:
+        def dispatch(call: ToolCall, registry: dict[str, Callable]) -> ToolMessage:
+            """逐次核对撤权与取消，登记后在锁外进入工具作用域。"""
+            if stopped():
                 return ToolMessage(tool_call_id=call.id, content={
                     "success": False, "status": "cancelled", "error": {"code": "TASK_CANCELLED"},
                 })
@@ -909,55 +1302,60 @@ class ToolAdapter:
                 return ToolMessage(call.id, {'success': False, 'error': {
                     'code': 'INVALID_ARGUMENT', 'message': 'Tool name must be a string'}})
             # 宿主直接调用与模型调用共用校验逻辑，启用用途扩展时要求填写 purpose。
-            if not isinstance(call.arguments, dict) and 'presentation.purpose' not in self.extensions:
+            if not isinstance(call.arguments, dict) and 'presentation.purpose' not in state.extensions:
                 return ToolMessage(call.id, '工具格式错误')
-            # Unregistration/restriction may revoke an admitted tool, but newly
-            # registered tools never expand an already-issued request snapshot.
-            current = {function.__name__: function for function in self.get_tools()}
             failure = failures[call.id]
-            if current.get(call.name) is not registry.get(call.name):
-                failure = validate_call(call, None, require_purpose=require_purpose)
+            with state.catalog_view() as facts:
+                current = {f.__name__: f for f in state._tools_for(facts)}
+                if current.get(call.name) is not registry.get(call.name):
+                    failure = validate_call(call, None, require_purpose=require_purpose)
+                if failure is None:
+                    if stopped() or not current_step() or snapshot.binding is not state.sandbox_tools:
+                        return ToolMessage(call.id, {'success': False, 'error': {
+                            'code': 'TOOL_REVOKED', 'message': '该步骤的工具已撤销，调用未执行。',
+                        }})
+                    # 准入登记与撤权互斥。准备作用域及业务工具均在锁外执行。
+                    state._inflight_tools[call.name] = state._inflight_tools.get(call.name, 0) + 1
             if failure is not None:
-                record('tool.rejected', component='tool', level='ERROR', reason=failure['error']['message'],
+                error = failure['error']
+                record('tool.rejected', component='tool', level='ERROR', reason=error['message'],
                        stage='schema_validation', tool_call_id=call.id, name=call.name,
-                       code=failure['error']['code'], issues=failure['error']['issues'])
-                return self.extensions.rejected(call, registry, ToolMessage(call.id, failure))
-            # 准入与停用共用锁；检查资源空闲后不能再插入一个尚未记账的新调用。
-            with self._lock:
-                current = {function.__name__: function for function in self.get_tools()}
-                changed_reader = (
-                    snapshot.binding is not self.sandbox_tools
-                    and getattr(registry.get(call.name), 'uses_binding_reader', False)
-                )
-                if self.closed or changed_reader or current.get(call.name) is not registry.get(call.name):
-                    return ToolMessage(call.id, {'success': False, 'error': {
-                        'code': 'TOOL_REVOKED', 'message': '此工具已撤销，调用未执行。'}})
-                # 先持有批次作用域再放开准入锁，关闭时可等到最后一个调用释放挂载。
-                scope = ExitStack()
-                if batch_scope is not None:
-                    scope.enter_context(batch_scope(call))
-                self._inflight_tools[call.name] = self._inflight_tools.get(call.name, 0) + 1
+                       code=error['code'], issues=error['issues'])
+                return state.extensions.rejected(call, registry, ToolMessage(call.id, failure))
             try:
-                execute = self._execute_call
-                policy = getattr(self, 'execution_policy', None)
-                if policy is not None and getattr(policy, 'id', None) not in self.extensions:
-                    execute = lambda current, selected: policy.dispatch(current, selected, self._execute_call, cancelled=self.closed)
-                with scope:
-                    return self.extensions.dispatch(call, registry, execute, cancelled=self.closed)
+                def invoke(current: ToolCall, selected: dict[str, Callable]) -> ToolMessage:
+                    return self._execute_call(current, selected, state, snapshot.binding)
+                execute = invoke
+                policy = getattr(state, 'execution_policy', None)
+                if policy is not None and getattr(policy, 'id', None) not in state.extensions:
+                    execute = lambda current, selected: policy.dispatch(current, selected, invoke, cancelled=stopped())
+                with ExitStack() as scope:
+                    for enter in scopes.get(call.id, ()):
+                        scope.enter_context(state.batch_resource(enter(deepcopy(call))))
+                    return state.extensions.dispatch(call, registry, execute, cancelled=stopped())
+            except LogWriteError:
+                raise
+            except Exception:
+                return ToolMessage(call.id, {'success': False, 'error': {
+                    'code': 'TOOL_EXECUTION_ERROR', 'message': '调用作用域已失效或执行未正常完成。'},
+                    'outcome': 'unknown'})
             finally:
-                with self._lock:
-                    self._inflight_tools[call.name] -= 1
+                with state._lock:
+                    state._inflight_tools[call.name] -= 1
 
         if parallel is None or (parallel is True and has_barrier):
-            # Opt-in function metadata: consecutive safe calls overlap; every
-            # other tool is a barrier. The function snapshot remains batch-local.
-            results = []
-            block = []
+            # 只有连续且显式允许并发的工具可以重叠，屏障两侧的调用顺序保持不变。
+            results: list[ToolMessage] = []
+            block: list[ToolCall] = []
 
-            def flush():
+            def flush() -> None:
+                """使用原始次序收集本段可并行的调用，遇屏障前结清。"""
                 if not block:
                     return
-                with ThreadPoolExecutor(max_workers=self.max_workers) as workers, ThreadPoolExecutor(max_workers=configuration.CONTROL_TOOL_WORKERS) as controls:
+                with (
+                    ThreadPoolExecutor(max_workers=state.max_workers) as workers,
+                    ThreadPoolExecutor(max_workers=configuration.CONTROL_TOOL_WORKERS) as controls,
+                ):
                     futures = []
                     for call in block:
                         function = functions.get(call.name)
@@ -971,7 +1369,8 @@ class ToolAdapter:
 
             for call in calls:
                 function = functions.get(call.name) if isinstance(call.name, str) else None
-                if (parallel is True or getattr(function, "parallel_safe", False)) and not getattr(function, "scheduling_barrier", False):
+                overlap = parallel is True or getattr(function, "parallel_safe", False)
+                if overlap and not getattr(function, "scheduling_barrier", False):
                     block.append(call)
                 else:
                     flush()
@@ -980,7 +1379,7 @@ class ToolAdapter:
             return results
         if not parallel or len(calls) < 2:
             return [dispatch(call, functions) for call in calls]
-        with ThreadPoolExecutor(max_workers=self.max_workers) as executor:
+        with ThreadPoolExecutor(max_workers=state.max_workers) as executor:
             # Each future receives its own ToolCall. The completion position
             # never determines the ID attached to a result.
             futures = [executor.submit(copy_context().run, dispatch, call, functions) for call in calls]
@@ -992,15 +1391,18 @@ class ToolAdapter:
     def _execute_call(
         call: ToolCall,
         functions: dict[str, Callable[..., Any]],
+        state: WorkerToolState,
+        binding: SandboxTools | None,
     ) -> ToolMessage:
         record("tool.input", component="tool", reason="记录工具调用与诊断参数",
                tool_call_id=call.id, name=call.name, arguments=diagnostic_arguments(call))
         # 为当前工具调用构造带原始 ID 的结构化失败结果。
-        def failure(code: str, message: str) -> ToolMessage:
+        def failure(code: str, message: str, *, uncertain: bool = False) -> ToolMessage:
             record("tool.rejected", component="tool", level="ERROR", reason=message,
                    code=code, tool_call_id=call.id, name=call.name)
             return ToolMessage(tool_call_id=call.id, content={
                 "success": False, "error": {"code": code, "message": message},
+                **({"outcome": "unknown"} if uncertain else {}),
             })
 
         if not isinstance(call.arguments, dict):
@@ -1021,15 +1423,17 @@ class ToolAdapter:
                 for name in inspect.signature(function).parameters:
                     if name not in {'operation', 'arguments'} and name in arguments['arguments']:
                         arguments[name] = arguments['arguments'].pop(name)
-            content = deepcopy(function(**arguments))
+            runtime = getattr(function, 'runtime_invoke', None)
+            value = runtime(state, binding, arguments) if runtime else function(**arguments)
+            content = deepcopy(value)
         except LogWriteError:
             raise
         except TimeoutError as error:
             record("tool.exception", component="tool", level="ERROR", reason="工具调用超时", exception=error, tool_call_id=call.id)
-            return failure("TOOL_TIMEOUT", str(error))
+            return failure("TOOL_TIMEOUT", str(error), uncertain=state.engine.shared)
         except Exception as error:
             record("tool.exception", component="tool", level="ERROR", reason="工具调用抛出异常", exception=error, tool_call_id=call.id)
-            return failure("TOOL_EXECUTION_ERROR", str(error))
+            return failure("TOOL_EXECUTION_ERROR", str(error), uncertain=state.engine.shared)
         # 能力来源是可信注册定义；工具输出中的同名字段不参与判断。
         capabilities = ('execution',) if getattr(function, 'execution_job', False) else ()
         return ToolMessage(tool_call_id=call.id, content=content, tool_capabilities=capabilities)

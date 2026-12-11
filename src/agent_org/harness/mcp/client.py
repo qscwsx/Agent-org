@@ -9,6 +9,7 @@ from contextlib import AsyncExitStack, ExitStack, asynccontextmanager
 from datetime import timedelta
 import os
 from typing import Annotated, Literal
+from threading import Lock
 
 from anyio.from_thread import BlockingPortal, start_blocking_portal
 import httpx
@@ -19,7 +20,7 @@ from mcp.shared.exceptions import McpError
 from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field
 
 from .. import configuration
-from ..tools.adapter import ToolAdapter
+from ..tools.adapter import ToolAdapter, WorkerToolState
 from ..tools.contracts import ToolSpec
 from . import unknown_result
 from .remote_tools import RemoteTool, describe_remote, remote_spec
@@ -119,7 +120,7 @@ async def _session(
         yield session
 
 
-async def _catalog(session: ClientSession, server: str) -> tuple[RemoteTool, ...]:
+async def _catalog(session: ClientSession, server: str, *, shared: bool = True) -> tuple[RemoteTool, ...]:
     '''读取所有目录页并检测名称冲突。示例：await _catalog(session, "quotes")。'''
     cursor: str | None = None
     seen: set[str] = set()
@@ -127,7 +128,7 @@ async def _catalog(session: ClientSession, server: str) -> tuple[RemoteTool, ...
     async with asyncio.timeout(configuration.MCP_DISCOVERY_TIMEOUT_SECONDS):
         while True:
             page = await session.list_tools(params=types.PaginatedRequestParams(cursor=cursor))
-            tools.extend(describe_remote(server, tool) for tool in page.tools)
+            tools.extend(describe_remote(server, tool, shared=shared) for tool in page.tools)
             cursor = page.nextCursor
             if cursor is None:
                 break
@@ -169,7 +170,7 @@ class _Binding:
     '''一个会话内某个服务的连接及已发布定义。示例：binding.apply(catalog) 更新选择。'''
 
     def __init__(
-        self, adapter: ToolAdapter, portal: BlockingPortal, config: ServiceSelection,
+        self, adapter: WorkerToolState, portal: BlockingPortal, config: ServiceSelection,
     ) -> None:
         '''在宿主后台事件循环中构造。示例：_Binding(adapter, portal, config)。'''
         self.adapter = adapter
@@ -259,7 +260,7 @@ class _Binding:
                 while True:
                     self.changed.clear()
                     stage = "list_tools"
-                    catalog = await _catalog(session, self.config.id)
+                    catalog = await _catalog(session, self.config.id, shared=self.adapter.engine.shared)
                     if self.changed.is_set():
                         continue
                     self.apply(catalog)
@@ -290,17 +291,22 @@ class _Binding:
 class MCPServices:
     '''宿主会话的出站服务管理入口。示例：services = MCPServices(adapter); services.configure(saved)。'''
 
-    def __init__(self, adapter: ToolAdapter) -> None:
+    def __init__(self, adapter: ToolAdapter, *, state: WorkerToolState | None = None) -> None:
         '''创建专用事件循环并登记会话清理。示例：MCPServices(worker_adapter)。'''
-        self._adapter = adapter
+        self._adapter = adapter.worker_state(state)
         self._resources = ExitStack()
-        self._portal = self._resources.enter_context(start_blocking_portal())
-        self._bindings: dict[str, _Binding] = {}
-        self._loop = self._portal.call(asyncio.get_running_loop)
-        self._lock = self._portal.call(asyncio.Lock)
-        self._resources.callback(self._portal.call, self._stop_all)
+        self._close_lock = Lock()
+        with self._adapter._lock:
+            if self._adapter.closed or self._adapter.mcp_services is not None:
+                raise ValueError('MCP_SERVICE_SCOPE_UNAVAILABLE')
+            self._adapter.mcp_services = self
         try:
-            adapter.add_cleanup(self.close, interrupt=self.interrupt)
+            self._portal = self._resources.enter_context(start_blocking_portal())
+            self._bindings: dict[str, _Binding] = {}
+            self._loop = self._portal.call(asyncio.get_running_loop)
+            self._lock = self._portal.call(asyncio.Lock)
+            self._resources.callback(self._portal.call, self._stop_all)
+            self._adapter.add_cleanup(self.close, interrupt=self.interrupt)
         except BaseException:
             self.close()
             raise
@@ -362,4 +368,8 @@ class MCPServices:
 
     def close(self) -> None:
         '''收回远端工具并释放后台线程。示例：由 adapter.close() 自动调用。'''
-        self._resources.close()
+        with self._close_lock:
+            self._resources.close()
+            with self._adapter._lock:
+                if self._adapter.mcp_services is self:
+                    self._adapter.mcp_services = None

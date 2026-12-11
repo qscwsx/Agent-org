@@ -12,6 +12,10 @@ import json
 import re
 from threading import Event, RLock
 from types import MappingProxyType
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .adapter import ToolAdapter, WorkerToolState
 
 from jsonschema import Draft7Validator
 
@@ -285,9 +289,12 @@ class ToolPluginSession:
         return {key: specs for mounted in self._mounted.values()
                 for key, specs in mounted.contribution.skill_tools.items()}
 
-    def attach(self, adapter):
+    def attach(
+        self, adapter: "ToolAdapter", *, state: "WorkerToolState | None" = None,
+    ) -> Callable[[], None]:
         '''按适配器增量装配，失败只撤销新内容；示例：新插件启用后再次 attach(adapter)。'''
-        key = adapter
+        worker = adapter.worker_state(state)
+        key = worker
         existing = self._attachments.get(key, {})
         handles = {}
         with ExitStack() as stack:
@@ -296,10 +303,10 @@ class ToolPluginSession:
                     continue
                 contribution = mounted.contribution
                 with ExitStack() as owned:
-                    adapter.bind_skill_tools(contribution.skill_tools)
-                    owned.callback(adapter.release_skill_tools, contribution.skill_tools)
-                    owned.callback(adapter.register_skills(contribution.skills))
-                    owned.callback(adapter.register_plugin(
+                    worker.bind_skill_tools(contribution.skill_tools)
+                    owned.callback(worker.release_skill_tools, contribution.skill_tools)
+                    owned.callback(worker.register_skills(contribution.skills))
+                    owned.callback(worker.register_plugin(
                         mounted.manifest, contribution.tools,
                         before_disable=contribution.before_disable,
                         lazy_tools=tuple(spec for values in contribution.skill_tools.values() for spec in values)
@@ -309,7 +316,7 @@ class ToolPluginSession:
                     handles[identifier] = owned.pop_all().close
                     stack.callback(handles[identifier])
             # 全部插件到位后核对说明与依赖，失败时撤销整次装配。
-            adapter.snapshot()
+            adapter._build_snapshot(worker)
             with self._lock:
                 self._attachments[key] = {**existing, **handles}
             def detach():
@@ -320,7 +327,7 @@ class ToolPluginSession:
                         cleanup.callback(remove)
             if not existing:
                 stack.callback(lambda: self._attachments.pop(key, None))
-                adapter.add_cleanup(detach)
+                worker.add_cleanup(detach)
             stack.pop_all()
             return detach
 

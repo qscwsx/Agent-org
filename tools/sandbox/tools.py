@@ -25,10 +25,8 @@ class Invoke(Protocol):
         ...
 
 
-def build_tools(
-    invoke: Invoke,
-) -> tuple[Callable[..., Reply], ...]:
-    '''把工具绑定到受信派发函数。示例：build_tools(bound.invoke) 返回八个同步入口。'''
+def build_tools() -> tuple[Callable[..., Reply], ...]:
+    '''把工具绑定到受信派发函数。示例：build_tools() 返回八个同步入口。'''
 
     def read_file(
         path: PathArgument,
@@ -38,6 +36,7 @@ def build_tools(
             'description': f'本页字节上限，省略时为 {cfg.FILE_READ_PAGE_BYTES} 字节。',
         }] = None,
         *,
+        invoke: Invoke,
         auth: str,
     ) -> Reply:
         '''按页读取 UTF-8 文件。返回内容、完整标记及下一字节偏移。覆盖前须完整读取。'''
@@ -47,6 +46,7 @@ def build_tools(
         path: PathArgument,
         content: Annotated[str, {'description': '完整的新文件内容，使用 UTF-8 编码。'}],
         *,
+        invoke: Invoke,
         auth: str,
     ) -> Reply:
         '''按已观测版本原子保存文件。未读取过的目标仅可新建。版本冲突后请完整重读。'''
@@ -70,6 +70,7 @@ def build_tools(
             'description': '可选。连续无新增进程输出时提前返回的秒数，省略时使用宿主策略。',
         }] = None,
         *,
+        invoke: Invoke,
         auth: str,
     ) -> Reply:
         '''启动一次独立的 PowerShell 作业，返回短编号、状态、有界输出与返回原因。可通过编号续读或输入。'''
@@ -87,6 +88,7 @@ def build_tools(
             'minimum': 0, 'description': '输出页起始游标，省略时从本 Agent 上次已收到的位置读取。',
         }] = None,
         *,
+        invoke: Invoke,
         auth: str,
     ) -> Reply:
         '''读取原作业的增量输出、状态和交互。返回下一游标；缓存已淘汰的部分会标出缺失范围。'''
@@ -97,6 +99,7 @@ def build_tools(
         input: Annotated[str, {'description': '要写入原进程的原始文本，需要换行时在文本中带上换行。'}],
         interaction_id: InteractionNumber = None,
         *,
+        invoke: Invoke,
         auth: str,
     ) -> Reply:
         '''向仍在运行的作业写入一次输入。可限定明确交互编号。提交结果待确认时请先核对作业状态。'''
@@ -116,6 +119,7 @@ def build_tools(
             'description': f'单次等待期限（毫秒），默认 {cfg.JOB_DEFAULT_WAIT_MS}。到期后作业继续运行。',
         }] = None,
         *,
+        invoke: Invoke,
         auth: str,
     ) -> Reply:
         '''有限等待已有作业并释放 Agent 执行名额。返回解除原因及各作业的当前结果。'''
@@ -123,11 +127,11 @@ def build_tools(
             'job_ids': job_ids, 'wait_mode': wait_mode, 'wait_timeout_ms': wait_timeout_ms,
         }, auth=auth)
 
-    def cancel_job(job_id: JobNumber, *, auth: str) -> Reply:
+    def cancel_job(job_id: JobNumber, *, invoke: Invoke, auth: str) -> Reply:
         '''请求终止本 Agent 的作业，返回已确认的状态。停止中或退出待确认时仍可查询。'''
         return invoke('cancel_job', {'job_id': job_id}, auth=auth)
 
-    def list_jobs(*, auth: str) -> Reply:
+    def list_jobs(*, invoke: Invoke, auth: str) -> Reply:
         '''列出当前绑定下本 Agent 可访问的作业，返回短编号、命令摘要、运行状态与交互状态。'''
         return invoke('list_jobs', {}, auth=auth)
 

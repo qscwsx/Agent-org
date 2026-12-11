@@ -1,9 +1,11 @@
-"""Reject malformed calls with actionable paths; never repair and execute them."""
+'''在执行前验证模型参数，并返回字段路径和修正提示。'''
 from collections import defaultdict
+from collections.abc import Collection
 import json
 
 from jsonschema import Draft7Validator, validators
 
+from ..context.messages import ToolCall
 from ..configuration import TOOL_FORMAT_RETRY_LIMIT
 
 # Execution services require actual integers, not integral JSON floats or booleans.
@@ -44,10 +46,21 @@ def _invalid_arguments(args):
                   [{'path': '$', 'rule': 'type', 'expected': 'object'}])
 
 
-def validate_call(call, schema=None, *, require_purpose=True):
+RUNTIME_FIELDS = frozenset({'auth', 'worker_id', 'conversation_id', 'run_id', 'batch_id', 'snapshot'})
+
+
+def validate_call(
+    call: ToolCall, schema: dict | None = None, *, require_purpose: bool = True,
+    reserved: Collection[str] = (),
+) -> dict | None:
+    """按步骤快照验证业务字段。例如验证成功返回 None，拒绝时返回结构化错误。"""
     args = call.arguments
     if not isinstance(args, dict):
         return _invalid_arguments(args)
+    internal = sorted(set(reserved).intersection(args))
+    if internal:
+        return _error('INVALID_TOOL_ARGUMENTS', '工具未执行：这些字段由宿主提供。',
+                      [{'path': '$.' + key, 'rule': 'reserved'} for key in internal])
     if (schema is not None and 'arguments' in args
             and 'arguments' not in schema.get('properties', {})):
         return _error('TOOL_ARGUMENT_NESTING',

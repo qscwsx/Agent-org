@@ -10,7 +10,7 @@ from .history import MessageHistory
 
 if TYPE_CHECKING:
     from ..model.base import ModelAdapter
-    from ..tools.adapter import ToolAdapter
+    from ..tools.adapter import ToolAdapter, WorkerToolState
 
 
 @dataclass(frozen=True)
@@ -28,6 +28,7 @@ class ContextTurn:
     segment_id: str | None = None
     authorization: Mapping[str, object] | None = None
     on_event: Callable[[dict[str, object]], None] | None = None
+    tool_state: WorkerToolState | None = None
 
 
 class ContextPolicy(Protocol):

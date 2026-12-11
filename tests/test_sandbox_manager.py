@@ -288,30 +288,53 @@ os._exit(0)
             self.binding, task_id='会议纪要', agent_id='纪要员', operations={'fs.write': 'allow'},
         ))
         tax = {'path': '选定口径.txt', 'content': '统一含税'}
+        host = ToolAdapter(shared=True)
+        self.addCleanup(host.close)
+        quote_state = host.open_worker(quotes.binding.agent_id)
+        note_state = host.open_worker(notes.binding.agent_id)
+        quote_state.attach_sandbox(self.manager, auth=quotes.session_id)
+        note_state.attach_sandbox(self.manager, auth=notes.session_id)
         with ThreadPoolExecutor() as pool:
-            decision = pool.submit(quotes.invoke, 'write_file', tax, '接受采购口径')
+            decision = pool.submit(
+                host.execute_tool_calls, [ToolCall('接受采购口径', 'write_file', tax)], state=quote_state,
+            )
             self.assertTrue(self.gate.entered.wait(5))
-            self.assertTrue(notes.invoke('write_file', {'path': '纪要草稿.txt', 'content': '待审核'},
-                                         '完成草稿')['success'])
+            result, = host.execute_tool_calls([ToolCall(
+                '完成草稿', 'write_file', {'path': '纪要草稿.txt', 'content': '待审核'},
+            )], state=note_state)
+            self.assertTrue(result.content['success'])
             self.gate.release.set()
-            self.assertTrue(decision.result(timeout=5)['success'])
+            self.assertTrue(decision.result(timeout=5)[0].content['success'])
         notes.pause()
         delivery = self.manager.rebind_session(
             notes.session_id, replace(notes.binding, operations={'fs.write': 'ask'}), request_id='发送审批',
         )
+        host.close()
         self.manager.shutdown()
         with SandboxManager(self.private, approval=self.gate) as restarted:
+            engine = ToolAdapter(shared=True)
+            self.addCleanup(engine.close)
+            restored_quote = engine.open_worker(quotes.binding.agent_id)
+            restored_note = engine.open_worker(notes.binding.agent_id)
+            restored_quote.attach_sandbox(restarted, auth=quotes.session_id)
+            restored_note.attach_sandbox(restarted, auth=delivery.session_id)
             quote = restarted.session(quotes.session_id)
             self.assertTrue(quote.paused)
             quote.resume()
-            self.assertTrue(quote.invoke('write_file', tax, '接受采购口径')['success'])
+            confirmed, = engine.execute_tool_calls(
+                [ToolCall('接受采购口径', 'write_file', tax)], state=restored_quote,
+            )
+            self.assertTrue(confirmed.content['success'])
             self.assertEqual(1, len(self.gate.requests))
             self.assertEqual('统一含税', (self.root / '选定口径.txt').read_text(encoding='utf-8'))
             note = restarted.session(delivery.session_id)
             self.assertTrue(note.paused)
             note.resume()
-            result = note.invoke('write_file', {'path': '模拟已发送.txt', 'content': '发送'}, '模拟发送')
-            self.assertEqual('APPROVAL_REJECTED', result['error']['code'])
+            denied, = engine.execute_tool_calls([ToolCall(
+                '模拟发送', 'write_file', {'path': '模拟已发送.txt', 'content': '发送'},
+            )], state=restored_note)
+            self.assertEqual('APPROVAL_REJECTED', denied.content['error']['code'])
+            engine.close()
             self.assertFalse((self.root / '模拟已发送.txt').exists())
 
     def test_unknown_cleanup_blocks_new_binding(self) -> None:

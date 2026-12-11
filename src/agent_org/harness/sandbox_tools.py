@@ -18,14 +18,15 @@ from . import configuration as cfg
 from .context.messages import ToolCall, ToolMessage
 from .sandbox_delivery import DeliveryLedger, quiet_generation, result_digest, result_pages
 from .sandbox_scheduler import scheduler_for
+from .tools.batch import BatchInput
 from .tools.catalog import manifest_from_document, plugin_documents
-from .tools.contracts import ToolSpec, bind_tool_auth
+from .tools.contracts import ToolSpec, runtime_tool
 from .tools.schema import function_to_tool
 
 if TYPE_CHECKING:
     from agent_org.sandbox import SandboxSession
     from .agent_loop.loop import AgentLoop
-    from .tools.adapter import ToolAdapter
+    from .tools.adapter import WorkerToolState
 
 
 # 公开端按字段投影。后端增加进程句柄、私有目录等诊断字段时不会自动泄露。
@@ -46,6 +47,41 @@ PUBLIC_FIELDS = frozenset({
 # 同一进程的宿主通过状态目录独占所有权。一个绑定也只允许一个适配器接管回合中断与审批等待。
 _owners: WeakValueDictionary[tuple[Path, str], SandboxTools] = WeakValueDictionary()
 _owner_lock = Lock()
+
+
+def sandbox_arguments(state: WorkerToolState, binding: SandboxTools) -> dict[str, object]:
+    """从已准入调用的原绑定取得工具入口与凭证。例如重绑不会替换旧调用的凭证。"""
+    return {'invoke': binding.invoke, 'auth': binding.session.session_id}
+
+
+def register_definitions(
+    state: WorkerToolState, directory: Path, resources: ExitStack, *,
+    allowed: Collection[str] | None = None, transforms: Sequence[Callable] = (),
+) -> None:
+    """注册不持有会话凭证的沙箱定义。例如宿主在公共目录初始化时调用一次。"""
+    entry = importlib.util.spec_from_file_location('agent_org_bound_tools', directory / 'tools.py')
+    if entry is None or entry.loader is None:
+        raise ImportError('沙箱工具入口无法加载')
+    module = importlib.util.module_from_spec(entry)
+    entry.loader.exec_module(module)
+    functions = {function.__name__: function for function in module.build_tools()}
+    for item in plugin_documents(directory / 'manifest.json'):
+        manifest = manifest_from_document(item)
+        name = manifest.tools[0].id
+        if allowed is not None and name not in allowed:
+            continue
+        function = runtime_tool(functions[name], ('invoke', 'auth'), sandbox_arguments)
+        function.requires_sandbox = True
+        if name == 'powershell' and not cfg.JOB_NO_CHANGE_ENABLED:
+            schema = function_to_tool(function)['function']['parameters']
+            schema['properties'].pop('no_change_timeout_seconds')
+            function.mcp_input_schema = schema
+        # 等待或审批期间可以归还整个 Agent 的名额。其余同批调用在安全边界排队。
+        function.scheduling_barrier = True
+        spec = ToolSpec.from_function(function, plugin_id=manifest.id)
+        for transform in transforms:
+            spec = spec.with_function(transform(spec.function))
+        resources.callback(state.register_plugin(manifest, (spec,)))
 
 
 class SandboxTools:
@@ -70,6 +106,7 @@ class SandboxTools:
         self._candidates: set[str] = self.ledger.active_jobs()
         self._loop: AgentLoop | None = None
         self._users: int = 0
+        self._remove_hook: Callable[[], None] | None = None
         self._closing: bool = False
         self.detached = False
         self._owner_key = (session.manager.state_directory.resolve(), session.session_id)
@@ -84,18 +121,12 @@ class SandboxTools:
                 self.session.approval_wait = nullcontext
 
     def install(
-        self, adapter: ToolAdapter, directory: Path, *,
+        self, adapter: WorkerToolState, directory: Path, *,
         allowed: Collection[str] | None, transforms: Sequence[Callable],
     ) -> None:
         '''按宿主的工具选择注册业务签名。例如绑定只读会话也可发布 write_file。'''
         if self.session.closed:
             raise ValueError('SANDBOX_SESSION_CLOSED')
-        entry = importlib.util.spec_from_file_location('agent_org_bound_tools', directory / 'tools.py')
-        if entry is None or entry.loader is None:
-            raise ImportError('沙箱工具入口无法加载')
-        module = importlib.util.module_from_spec(entry)
-        entry.loader.exec_module(module)
-        functions = {function.__name__: function for function in module.build_tools(self.invoke)}
         operations = self.session.describe()['operations']
         with ExitStack() as preparing:
             with _owner_lock:
@@ -104,22 +135,15 @@ class SandboxTools:
                     raise ValueError('SANDBOX_ADAPTER_ALREADY_BOUND')
                 _owners[self._owner_key] = self
             preparing.callback(self._release_owner)
-            for item in plugin_documents(directory / 'manifest.json'):
-                manifest = manifest_from_document(item)
-                name = manifest.tools[0].id
-                if allowed is not None and name not in allowed:
-                    continue
-                function = bind_tool_auth(functions[name], self._auth)
-                if name == 'powershell' and not cfg.JOB_NO_CHANGE_ENABLED:
-                    schema = function_to_tool(function)['function']['parameters']
-                    schema['properties'].pop('no_change_timeout_seconds')
-                    function.mcp_input_schema = schema
-                # 等待或审批期间可以归还整个 Agent 的名额。其余同批调用在安全边界排队。
-                function.scheduling_barrier = True
-                spec = ToolSpec.from_function(function, plugin_id=manifest.id)
-                for transform in transforms:
-                    spec = spec.with_function(transform(spec.function))
-                preparing.callback(adapter.register_plugin(manifest, (spec,)))
+            if not adapter.engine.shared:
+                register_definitions(adapter, directory, preparing, allowed=allowed, transforms=transforms)
+            tool_ids = frozenset(
+                spec.id for spec in adapter.registry.specs()
+                if getattr(spec.function, 'requires_sandbox', False)
+                or getattr(spec.function, 'uses_binding_reader', False)
+            )
+            self._remove_hook = adapter.add_batch_hook(tool_ids, self.before_tool_batch)
+            preparing.callback(self._detach_hook)
             if operations['command.control'] == 'allow':
                 preparing.callback(self.session.subscribe_events(self.event))
             self.session.interrupt_agent = self.interrupt_agent
@@ -230,12 +254,20 @@ class SandboxTools:
             with self._lock:
                 self._loop = None
 
+    def _detach_hook(self) -> None:
+        """撤下旧代前置入口；原批次按已持有的上下文收尾。例如关闭或换代时调用。"""
+        with self._lock:
+            remove, self._remove_hook = self._remove_hook, None
+        if remove is not None:
+            remove()
+
     def close(self) -> None:
         '''关闭本绑定并撤销工具；待回收会话保留可信清理入口。示例：adapter.close()。'''
         if self.detached:
             return
         if self._close_session and not self.session.closed and self.session.close() != 'closed':
             raise RuntimeError('SANDBOX_CLEANUP_PENDING')
+        self._detach_hook()
         with self._lock:
             if self._closing:
                 return
@@ -284,6 +316,14 @@ class SandboxTools:
             return nullcontext()
 
         return scope
+
+    @contextmanager
+    def before_tool_batch(
+        self, batch: BatchInput,
+    ) -> Iterator[Callable[[ToolCall], AbstractContextManager[None]]]:
+        """固定本代本批的写入条件。示例：宿主按沙箱定义 ID 注册此处理器。"""
+        with self._using_binding():
+            yield self.prepare_batch(batch.calls, {call.name for call in batch.calls})
 
     def read_screenshot(self, path: Path, limit: int) -> bytes:
         '''以本代凭证读取实际图片。例如模型投影时传 reader=bound.read_screenshot。'''

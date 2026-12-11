@@ -6,24 +6,24 @@
 
 ## 接入 Worker
 
-宿主使用已经建立的 `SandboxSession` 创建专属适配器，再交给 `ConversationSession.run`。一个活跃绑定只能由一个适配器接管中断与审批等待。
+同一宿主的 Worker 共用工具适配器。每个 Worker 持有自己的工具状态，一个活跃沙箱绑定由一个 Worker 接管中断与审批等待。
 
 ```python
 from threading import Event
 
-from agent_org.harness.tools.adapter import ToolAdapter
-
-adapter = ToolAdapter()
-adapter.attach_sandbox(manager, auth=session.session_id)
+# adapter 由宿主启动时的 ToolAdapter(shared=True) 提供。
+state = adapter.open_worker(session.binding.agent_id)
+state.attach_sandbox(manager, auth=session.session_id)
 reply = conversation.run(
     "继续核对报价。",
     model=model,
     adapter=adapter,
+    state=state,
     cancel_event=Event(),
 )
 ```
 
-示例中的 `conversation`、`model` 来自[Worker 会话](Worker运行与恢复.md)，`session` 来自[建立绑定](Windows沙箱接入与验收.md#建立绑定)。宿主使用同一适配器继续该 Worker 的后续回合。结束时用 `adapter.close()` 卸载工具，宿主负责调用 `manager.close_session(session.session_id)` 销毁绑定。需跨重启保留绑定时按[后端的重启流程](Windows沙箱接入与验收.md#暂停重绑与恢复)处理。
+示例中的 `conversation`、`model` 来自[Worker 会话](Worker运行与恢复.md)，`session` 来自[建立绑定](Windows沙箱接入与验收.md#建立绑定)。宿主复用该 Worker 的状态继续后续回合。结束时用 `adapter.close_worker(state)` 卸载该作用域，宿主负责调用 `manager.close_session(session.session_id)` 销毁绑定。需跨重启保留绑定时按[后端的重启流程](Windows沙箱接入与验收.md#暂停重绑与恢复)处理。
 
 ## 执行名额与等待
 
@@ -38,7 +38,7 @@ reply = conversation.run(
 
 ## 工具快照与短编号
 
-- 适配器为每一步固定已启用的工具和环境说明。沙箱在实际执行时鉴权，隔离边界无法核实时撤下本机工具。批次派发前，`SandboxTools.prepare_batch()` 固定同批写入的预期版本和等待元数据。[模型工具绑定](../src/agent_org/harness/sandbox_tools.py) · [快照和派发](../src/agent_org/harness/tools/adapter.py)
+- 适配器为每一步固定已启用的工具和环境说明。沙箱在实际执行时鉴权，隔离边界无法核实时撤下本机工具。批次通过预校验后，AgentLoop 进入 `before_tool_batch`。沙箱注册的处理器调用 `SandboxTools.prepare_batch()`，一次固定同批写入条件和等待元数据。必要准备失败时，依赖它的调用按原调用号返回未执行结果。[模型工具绑定](../src/agent_org/harness/sandbox_tools.py) · [快照和派发](../src/agent_org/harness/tools/adapter.py)
 - 作业和明确交互分别分配从 1 开始的短整数。两个 Agent 可以各自有作业 1。映射保留内部标识、会话与代次；使用短编号前核对归属，失效编号返回 `UNKNOWN_REFERENCE`。同一历史的编号单调递增，旧代次的历史回执仍可展示。[编号与送达台账](../src/agent_org/harness/sandbox_delivery.py)
 - 省略 `read_job_output` 的 `cursor` 时，从该 Agent 上次确认收到的连续位置读取。工具函数返回只表示本地执行结束，带有输出的回执还须得到传输确认。工具名、业务字段和结果见[沙箱工具与权限操作表](Windows沙箱接入与验收.md#沙箱工具与权限操作)。
 
@@ -53,7 +53,7 @@ reply = conversation.run(
 
 用户暂停时，Harness 解除前台等待，保存原调用号、作业回执和待交付状态。续聊时先交付用户本次输入，再附上原工具结果。若作业在暂停期间结束，附加段可以同时说明原调用返回时和本次核实的状态；跨代次恢复时，旧作业只作为历史展示。协议历史中每个原调用只配对一次。重启后按原调用账本补齐回执，避免重启命令或再次提交输入。[对话恢复](../src/agent_org/harness/session.py) · [回执与编号持久化](../src/agent_org/harness/sandbox_delivery.py)
 
-权限变更由宿主在后端确认主动暂停后发起。获得新绑定后，用 `adapter.attach_sandbox(manager, auth=review.session_id)` 替换已关闭的旧绑定；用户明确恢复后调用 `conversation.resume(adapter=adapter)`。普通等待可被作业事件解除，主动暂停须由宿主处理用户的恢复决定。[绑定状态与重绑](Windows沙箱接入与验收.md#暂停重绑与恢复)
+权限变更由宿主在后端确认主动暂停后发起。获得新绑定后，用 `state.attach_sandbox(manager, auth=review.session_id)` 替换已关闭的旧绑定；用户明确恢复后调用 `conversation.resume(adapter=adapter)`。普通等待可被作业事件解除，主动暂停须由宿主处理用户的恢复决定。[绑定状态与重绑](Windows沙箱接入与验收.md#暂停重绑与恢复)
 
 ## 验收场景
 

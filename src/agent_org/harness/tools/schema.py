@@ -3,8 +3,21 @@ from copy import deepcopy
 from .operation_contracts import operation_schemas
 import inspect
 import types
+from threading import RLock
+from weakref import WeakKeyDictionary
 from collections.abc import Callable, Mapping, Sequence
 from typing import Annotated, Any, Literal, Union, get_args, get_origin, get_type_hints
+
+
+_public_inputs: WeakKeyDictionary[Callable, dict[str, object]] = WeakKeyDictionary()
+_public_lock = RLock()
+
+
+def cache_public_input(function: Callable) -> None:
+    """固定本代公共业务字段，按函数身份释放。例如 cache_public_input(read_file)。"""
+    with _public_lock:
+        if function not in _public_inputs:
+            _public_inputs[function] = function_to_tool(function)['function']['parameters']
 
 
 def annotation_schema(annotation):
@@ -46,6 +59,20 @@ def function_to_tool(function: Callable[..., object]) -> dict[str, object]:
             parameters.setdefault('properties', {})[field] = deepcopy(item['schema'])
             if item['required']:
                 parameters.setdefault('required', []).append(field)
+        return {'type': 'function', 'function': {
+            'name': function.__name__, 'description': inspect.getdoc(function) or '',
+            'parameters': parameters,
+        }}
+    with _public_lock:
+        base = _public_inputs.get(getattr(function, 'tool_business_function', function))
+    if base is not None:
+        # 公共输入按定义建立一次；会话扩展只更新本次深拷贝，严格编码仍由协议处理。
+        parameters = deepcopy(base)
+        for extension in getattr(function, 'tool_input_extensions', {}).values():
+            field = extension['field']
+            parameters['properties'][field] = deepcopy(extension['schema'])
+            if extension['required'] and field not in parameters['required']:
+                parameters['required'].append(field)
         return {'type': 'function', 'function': {
             'name': function.__name__, 'description': inspect.getdoc(function) or '',
             'parameters': parameters,
@@ -118,9 +145,12 @@ def function_to_tool(function: Callable[..., object]) -> dict[str, object]:
     return tool
 
 
-def validation_schema(function):
-    """Select operation constraints locally for precise, flat error paths."""
-    schema = function_to_tool(function)['function']['parameters']
+def validation_schema(
+    function: Callable, parameters: dict[str, object] | None = None,
+) -> dict[str, object]:
+    """从同一份发布字段生成本地校验视图。例如 validation_schema(echo, public_parameters)。"""
+    schema = (deepcopy(parameters) if parameters is not None
+              else function_to_tool(function)['function']['parameters'])
     branches = schema.pop('anyOf', None) if operation_schemas(function) else None
     if branches:
         schema['allOf'] = [

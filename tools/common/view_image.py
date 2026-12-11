@@ -4,36 +4,31 @@ from typing import Annotated
 
 from agent_org.harness.model.browser_paths import resolve_screenshot_reference
 from agent_org.harness.model.image_base64 import read_image
-from agent_org.harness.tools.adapter import ToolAdapter
+from agent_org.harness.tools.adapter import WorkerToolState
+from agent_org.harness.tools.contracts import worker_tool
 
 
-_adapter: ToolAdapter | None = None
-
-
-def bind_tool_adapter(adapter: ToolAdapter) -> None:
-    '''绑定本会话的截图上下文。示例：加载插件时调用 bind_tool_adapter(adapter)。'''
-    global _adapter
-    _adapter = adapter
-
-
+@worker_tool
 def view_image(
     path: Annotated[str, {
         "description": "已保存截图的逻辑路径，例如 /workspace/evidence/screenshots/page.png。",
         "minLength": 1,
     }],
+    *,
+    state: WorkerToolState,
 ) -> dict[str, object]:
     '''查看本次运行的 PNG/JPEG 截图，成功时将图片随下一次请求交给支持图像输入的模型。'''
-    if _adapter is None or _adapter.context_directory is None:
+    if state.context_directory is None:
         return {"success": False, "error": {"code": "IMAGE_CONTEXT_NOT_BOUND"}}
-    if not _adapter.image_inputs_enabled:
+    if not state.image_inputs_enabled:
         return {"success": False, "error": {"code": "IMAGE_INPUT_UNAVAILABLE"}}
-    directory = _adapter.context_directory / "screenshots"
+    directory = state.context_directory / "screenshots"
     try:
         local_path = resolve_screenshot_reference(path, directory)
     except (ValueError, RuntimeError, OSError):
         return {"success": False, "error": {"code": "INVALID_IMAGE_PATH"}}
     try:
-        bound = _adapter.sandbox_tools
+        bound = state.sandbox_tools
         read_image(local_path, allowed_directory=directory,
                    reader=bound.read_screenshot if bound is not None else None)
     except FileNotFoundError:

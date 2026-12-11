@@ -1,6 +1,6 @@
 # Worker 运行与恢复
 
-宿主为每个 Worker 提供系统指令、会话记录路径、模型和工具适配器。`ConversationSession` 持有这一段对话；每次调用 `run`，由 `AgentLoop` 驱动本轮模型请求和工具执行，直到返回助手消息、中断或失败。[会话入口](../src/agent_org/harness/session.py) · [回合循环](../src/agent_org/harness/agent_loop/loop.py)
+宿主在启动时创建一个共享工具适配器，为每个 Worker 提供稳定的执行身份、独立工具状态、系统指令、会话记录路径和模型。`ConversationSession` 持有这一段对话；每次调用 `run`，由 `AgentLoop` 驱动本轮模型请求和工具执行，直到返回助手消息、中断或失败。[会话入口](../src/agent_org/harness/session.py) · [回合循环](../src/agent_org/harness/agent_loop/loop.py)
 
 ## 开始和继续一段对话
 
@@ -12,25 +12,47 @@ from threading import Event
 from agent_org.harness.session import ConversationSession
 from agent_org.harness.tools.adapter import ToolAdapter
 
-adapter = ToolAdapter()
+# 宿主启动时创建一次。不同事项在同一对象上打开各自的作用域。
+adapter = ToolAdapter(shared=True)
+state = adapter.open_worker('quote-1')
 try:
     conversation = ConversationSession("核对报价并说明差异。", journal)
     reply = conversation.run(
         "先列出待核对的字段。",
         model=model,
         adapter=adapter,
+        state=state,
         cancel_event=Event(),
     )
 finally:
-    adapter.close()
+    adapter.close_worker(state)
+
+# 宿主整体退出时统一收尾其余 Worker。
+adapter.close()
 ```
 
-- **续聊与重启。** 同一进程中继续调用同一实例的 `run`。重启后用 `ConversationSession.restore(prompt, journal, adapter=adapter)` 读取同名的 `.checkpoint.json` 和其后追加的完整 JSONL 记录。检查点保存消息、已加载 Skill 的 ID、用量及已绑定的事项身份。[记录恢复](../src/agent_org/harness/context/recovery.py)
+- **续聊与重启。** 同一进程中继续调用同一实例的 `run`。重启后用 `ConversationSession.restore(prompt, journal, adapter=adapter, state=state)` 读取同名的 `.checkpoint.json` 和其后追加的完整 JSONL 记录。宿主用原 Worker ID 打开状态，重新应用工具、MCP 和沙箱授权。检查点保存 Worker ID、消息、已加载 Skill 的 ID、用量及事项身份。旧检查点依据原沙箱归属和宿主提供的记录路径恢复。[记录恢复](../src/agent_org/harness/context/recovery.py)
 - **恢复已读 Skill。** 宿主重新应用工具选择，只恢复仍获准的 Skill。新版会话从原工具消息续接正文。旧会话若只有加载确认，需要正文时可用同一 ID 再读一次。[Skill 读取](工具使用说明.md#skill) · [恢复回归](../tests/test_skill_delivery.py)
 - **恢复沙箱与 MCP 调用。** 若有沙箱历史，须提供对应 Agent 和事项的有效绑定。缺失的沙箱工具回执按原调用核对。第三方 MCP 调用有回执时沿用原结果，缺少回执时按原调用号报告结果未知。恢复连接后可用已授权的查询工具核实。[沙箱绑定恢复](Windows沙箱接入与验收.md#暂停重绑与恢复) · [MCP 故障处理](MCP客户端接入方案.md#首版范围与故障处理)
 - **回合控制。** `run(..., on_event=callback)` 可观察用量和工具起止。`request_cancel()` 中断当前执行。同一会话的回合和 `run_maintenance` 共用执行锁。已绑定沙箱时，宿主另可用 `interject(text)` 投递用户补充，用 `pause()` 和 `resume()` 控制暂停与恢复。[会话实现](../src/agent_org/harness/session.py)
 
 ## 模型、上下文与诊断
+
+### 共享适配器的隔离回放验收
+
+2026-12-11 在同一台 Windows 主机、同一 Python 环境中，对照提交 `689e7f5` 和共享适配器。固定报价回放使用相同的模型响应、权限、四个业务动作和一处有意缺参。两个版本都完成了任务，首次参数合法数均为 3/4，各纠正一次，重复启动数和权限拒绝数均为 0。两次均发出 6 个模型请求，请求体合计 47,027 字节，其中消息上下文 7,655 字节。单次回放耗时分别为 0.439 秒和 0.469 秒。[固定回放](../tests/test_sandbox_harness.py) · [共享路径回归](../tests/test_shared_tools.py)
+
+| 同时建立三个模拟沙箱 Worker | v1.5 独占适配器 | v1.6.1 共享适配器 |
+| --- | ---: | ---: |
+| 公共工具累计注册数 | 30 | 10 |
+| 建立第一个 Worker 后的 Python 跟踪内存增量 | 104,525 字节 | 135,005 字节 |
+| 建立三个 Worker 后的 Python 跟踪内存增量 | 288,724 字节 | 183,609 字节 |
+| 一个 Worker 的十个工具发布定义（含 `purpose`） | 7,579 字节 | 7,579 字节 |
+| 三个线程合计执行 90 次本地 Skill 目录查询 | 969 次/秒 | 1,459 次/秒 |
+
+内存取自 `tracemalloc` 在回收临时对象后的单次读数。耗时和吞吐量只描述本次隔离负载。权限拒绝在独立用例中核对；Windows 双事项用例验证报价等待审批期间纪要可继续、重启后原报价决定可核实、模拟发送仍由纪要自己的授权决定。[Windows 双事项验收](../tests/test_sandbox_manager.py)
+
+### 运行配置与模型接入
 
 | 宿主要配置什么 | 实现与边界 |
 | --- | --- |
@@ -42,4 +64,4 @@ finally:
 
 流式请求分别限制等待首个片段、后续片段空闲和关闭的时间。`usage_snapshot` 根据最近一次请求的供应商用量和已知模型窗口计算占用；窗口未知时返回 `unknown`。需要排查中断或上下文告警时，可查看对应模块。[流执行与取消](../src/agent_org/harness/model/cancellable_stream.py) · [流重试策略](../src/agent_org/harness/model/stream_policy.py) · [上下文用量](../src/agent_org/harness/model/context_usage.py)
 
-工具集按每一步生成快照。`adapter.snapshot().schemas()` 包含取快照时已安装的工具扩展。Worker 初始化时加入 `purpose`。如模型启用了严格传输，另需核对编码后的模型请求。[工具适配器](../src/agent_org/harness/tools/adapter.py) · [严格参数编解码](../src/agent_org/harness/tools/strict_codec.py) · [Worker 工具 Schema 回归](../tests/test_internal_tools.py)
+工具集按每一步生成快照。`adapter.snapshot(state=state).schemas()` 包含取快照时已安装的工具扩展。Worker 初始化时加入 `purpose`。如模型启用了严格传输，另需核对编码后的模型请求。[工具适配器](../src/agent_org/harness/tools/adapter.py) · [严格参数编解码](../src/agent_org/harness/tools/strict_codec.py) · [Worker 工具 Schema 回归](../tests/test_internal_tools.py)

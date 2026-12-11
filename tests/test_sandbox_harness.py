@@ -222,11 +222,15 @@ class _Replay:
             )
 
 
-def replay_metrics(root: Path) -> dict[str, int | float]:
+def replay_metrics(root: Path, *, shared: bool = False) -> dict[str, int | float]:
     '''回放四个确定动作和一次缺参修正，返回实际 HTTP 请求成本。例如 replay_metrics(private_dir)。'''
     session = _Binding(root, '固定报价模型')
-    adapter = ToolAdapter.from_functions([])
-    adapter.bind_sandbox(session)
+    adapter = ToolAdapter(shared=shared, functions=[])
+    state = adapter.open_worker(session.binding.agent_id) if shared else None
+    if state is None:
+        adapter.bind_sandbox(session)
+    else:
+        state.attach_sandbox(SimpleNamespace(session=lambda auth: session), auth=session.session_id)
     script = [
         ('读取', 'read_file', {'path': '报价.md'}),
         ('保存', 'write_file', {'path': '报价.md', 'content': '统一含税'}),
@@ -261,7 +265,7 @@ def replay_metrics(root: Path) -> dict[str, int | float]:
     try:
         conversation = ConversationSession('处理报价', root / '固定回放.jsonl')
         start = perf_counter()
-        final = conversation.run('读取并保存报价，运行检查后读取输出', adapter=adapter,
+        final = conversation.run('读取并保存报价，运行检查后读取输出', adapter=adapter, state=state,
                                  model=model, cancel_event=Event())
         elapsed = perf_counter() - start
         results = {item.tool_call_id: item.content for item in conversation.history if isinstance(item, ToolMessage)}

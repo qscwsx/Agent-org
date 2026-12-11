@@ -19,7 +19,7 @@ profiles = manager.list_profiles("windows-native")
 binding = SessionBinding(
     project_id="采购",
     task_id="报价复核",
-    agent_id="报价员",
+    agent_id="quote-1",
     workspace=Path("D:/AgentOrg/work/quotes"),
     profile_id=PermissionProfile.WORKSPACE_WRITE,
     operations={"fs.read": "allow", "fs.write": "allow", "command.run": "allow"},
@@ -28,7 +28,7 @@ session = manager.open_session(binding, request_id="报价复核的派工编号"
 description = manager.describe_session(session.session_id)
 ```
 
-宿主为事项私有保存 `session.session_id`，用 `adapter.attach_sandbox(manager, auth=session.session_id)` 挂载本代工具，并为同一次派工复用 `request_id`。`list_backends()` 返回后端可用状态和原因；`list_profiles("windows-native")` 返回各模式的适用范围和探测状态。实际工作区、目录安全属性、文件事务及所选命令执行器在建立绑定时核实。`describe_session` 返回绑定代次、实际操作权限、状态和原因。[绑定与权限契约](../src/agent_org/sandbox/contracts.py)
+宿主以稳定执行主体 ID 打开 `state = adapter.open_worker(binding.agent_id)`，用 `state.attach_sandbox(manager, auth=session.session_id)` 挂载本代绑定。各 Worker 共用工具定义，沙箱工具逐次取得所属 Worker 的可信凭证。宿主为同一次派工复用 `request_id`。`list_backends()` 返回后端可用状态和原因；`list_profiles("windows-native")` 返回各模式的适用范围和探测状态。实际工作区、目录安全属性、文件事务及所选命令执行器在建立绑定时核实。`describe_session` 返回绑定代次、实际操作权限、状态和原因。[绑定与权限契约](../src/agent_org/sandbox/contracts.py)
 
 ## 权限与审批
 

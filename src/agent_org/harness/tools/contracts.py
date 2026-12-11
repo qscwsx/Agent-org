@@ -10,21 +10,52 @@ from ..plugin_metadata import validate_plugin_metadata
 from .schema import function_to_tool, validation_schema
 
 
-def bind_tool_auth(
-    function: Callable[..., dict[str, object]], auth: str,
-) -> Callable[..., dict[str, object]]:
-    '''绑定本代内部凭证，仅向模型发布业务字段。例如 bind_tool_auth(read_file, sid)。'''
+def runtime_tool(
+    function: Callable, fields: tuple[str, ...], supply: Callable,
+) -> Callable:
+    """发布业务签名，在最终执行时由可信运行时补齐内部参数。
+
+    示例：runtime_tool(skill, ('state',), worker_arguments) 发布仅含 query 的函数。
+    """
     signature = inspect.signature(function)
-    public = [p for name, p in signature.parameters.items() if name != 'auth']
+    public = [p for name, p in signature.parameters.items() if name not in fields]
 
     @wraps(function)
-    def invoke(**arguments: object) -> dict[str, object]:
-        '''调用已绑定工具。例如 invoke(path='报价.md') 使用本代凭证。'''
-        # 每一代拥有独立的函数身份；旧快照与排队调用无法取得新一代的凭证。
-        return function(auth=auth, **arguments)
+    def published(**arguments: object) -> object:
+        """模型可见的入口只能经已准入派发调用。"""
+        raise RuntimeError('TOOL_RUNTIME_REQUIRED')
 
-    invoke.__signature__ = signature.replace(parameters=public)
-    return invoke
+    published.__signature__ = signature.replace(parameters=public)
+    published.runtime_invoke = lambda state, binding, args: function(
+        **args, **supply(state, binding),
+    )
+    return published
+
+
+def transform_tool(function: Callable, transform: Callable[[Callable], Callable]) -> Callable:
+    """保留宿主包装的调用顺序，包括需要逐调用注入的工具。例如 transform_tool(skill, audit)。"""
+    published = transform(function)
+    runtime = getattr(function, 'runtime_invoke', None)
+    if runtime is None or published is function:
+        return published
+
+    def invoke(state: object, binding: object, arguments: dict[str, object]) -> object:
+        """受保护工具仅向包装器交付无凭证的业务签名，包装器可以拒绝或继续执行。"""
+        @wraps(function)
+        def admitted(**fields: object) -> object:
+            return runtime(state, binding, fields)
+        return transform(admitted)(**arguments)
+
+    published.runtime_invoke = invoke
+    for name in ('requires_sandbox', 'uses_binding_reader', 'scheduling_barrier'):
+        if getattr(function, name, False):
+            setattr(published, name, True)
+    return published
+
+
+def worker_tool(function: Callable) -> Callable:
+    """仅向声明需要会话的内置工具注入状态。例如用 @worker_tool 修饰 skill。"""
+    return runtime_tool(function, ('state',), lambda state, binding: {'state': state})
 
 
 @dataclass(frozen=True)

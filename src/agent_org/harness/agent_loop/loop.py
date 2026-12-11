@@ -4,10 +4,10 @@ from __future__ import annotations
 from ..tools.presentation import describe_tools, PurposeExtension
 from ..tools.schema import validation_schema
 from ..tools.documentation import PROMPT_MARKER, strict_tool_examples
-from ..tools.validation import validate_call, FormatRecovery, ToolFormatRecoveryExhausted
+from ..tools.validation import RUNTIME_FIELDS, validate_call, FormatRecovery, ToolFormatRecoveryExhausted
 
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from contextlib import ExitStack
 from time import monotonic, time
 from threading import Event, Lock
@@ -35,7 +35,7 @@ from ..model.base import ModelAdapter
 from ..model import stream_policy
 from ..model.stream_policy import IncompleteModelResponse, StreamRetriesExhausted
 from ..model.context_usage import usage_snapshot, ContextWindowFull
-from ..tools.adapter import ToolAdapter, diagnostic_arguments
+from ..tools.adapter import ToolAdapter, WorkerToolState, diagnostic_arguments
 from .lifecycle import AgentLifecycle, lifecycle_scope
 
 
@@ -77,6 +77,8 @@ class AgentLoop:
         tool_adapter: ToolAdapter,
         output_directory: str | Path = OUTPUT_DIRECTORY,
         *,
+        state: WorkerToolState | None = None,
+        select_tools: Callable[[int], Collection[str] | None] | None = None,
         on_event: Callable[[dict], None] | None = None,
         console_output: bool = True,
         cancel_event: Event | None = None,
@@ -84,16 +86,22 @@ class AgentLoop:
         request_allowed: Callable[[], bool] | None = None,
         context_policy: ContextPolicy | None = None,
     ) -> None:
-        extensions = getattr(tool_adapter, 'extensions', None)
+        self.tool_state = (
+            tool_adapter.worker_state(state) if isinstance(tool_adapter, ToolAdapter) else tool_adapter
+        )
+        extensions = getattr(self.tool_state, 'extensions', None)
         if extensions is not None:
             if 'presentation.purpose' not in extensions:
                 extensions.add(PurposeExtension())
             extensions.freeze()
         self._extended_tools = extensions is not None
-        self.model = model.bind_tools(describe_tools(tool_adapter.get_tools()))
+        self.model = (model if getattr(tool_adapter, 'shared', False)
+                      else model.bind_tools(describe_tools(self.tool_state.get_tools())))
         self.system_prompt = system_prompt
         self.tool_adapter = tool_adapter
-        self.lifecycle = getattr(tool_adapter, "lifecycle", None) or AgentLifecycle(getattr(tool_adapter, "review_locks", None))
+        self.select_tools = select_tools
+        self.managed_run: str | None = None
+        self.lifecycle = getattr(self.tool_state, "lifecycle", None) or AgentLifecycle(getattr(self.tool_state, "review_locks", None))
         self.output_directory = Path(output_directory)
         self.on_event = on_event
         self.console_output = console_output
@@ -112,7 +120,7 @@ class AgentLoop:
     def request_cancel(self) -> None:
         '''中断模型流及可取消的工具调用。示例：宿主调用 loop.request_cancel()。'''
         self.cancel_event.set()
-        interrupt = getattr(self.tool_adapter, "interrupt_calls", None)
+        interrupt = getattr(self.tool_state, "interrupt_calls", None)
         if interrupt is not None:
             interrupt()
         with self._stream_lock:
@@ -122,7 +130,7 @@ class AgentLoop:
             cancel()
 
     def _is_cancelled(self):
-        return self.cancel_event.is_set() or getattr(self.tool_adapter, "closed", False)
+        return self.cancel_event.is_set() or getattr(self.tool_state, "closed", False)
 
     def _request_is_current(self):
         if self._is_cancelled() or not self.lifecycle.request_allowed():
@@ -191,19 +199,19 @@ class AgentLoop:
         )
 
         # Trusted host state; never a model-controlled browser argument.
-        self.tool_adapter.context_directory = self.output_path.resolve().parent
-        self.tool_adapter.image_inputs_enabled = bool(getattr(self.model, "include_screenshots", False))
+        self.tool_state.context_directory = self.output_path.resolve().parent
+        self.tool_state.image_inputs_enabled = bool(getattr(self.model, "include_screenshots", False))
         bind_screenshots = getattr(self.model, "bind_screenshot_directory", None)
         if bind_screenshots is not None:
-            bind_screenshots(self.tool_adapter.context_directory / "screenshots")
-        sandbox = getattr(self.tool_adapter, 'sandbox_tools', None)
+            bind_screenshots(self.tool_state.context_directory / "screenshots")
+        sandbox = getattr(self.tool_state, 'sandbox_tools', None)
         bind_reader = getattr(self.model, 'bind_screenshot_reader', None)
         if bind_reader is not None:
             bind_reader(sandbox.read_screenshot if sandbox is not None else None)
 
         bind_attachments = getattr(self.model, 'bind_attachment_directory', None)
         if bind_attachments is not None:
-            bind_attachments(self.tool_adapter.context_directory / 'attachments')
+            bind_attachments(self.tool_state.context_directory / 'attachments')
 
         # Session ownership belongs to the caller; this loop only consumes messages.
         history = history if history is not None else MessageHistory()
@@ -234,10 +242,19 @@ class AgentLoop:
             step += 1
             message_id = f"turn-{step}"
             # 上一轮读取 Skill 后可能激活新工具，因此每轮重新绑定工具列表。
-            tool_snapshot = self.tool_adapter.snapshot() if hasattr(self.tool_adapter, 'snapshot') else None
-            presented_tools = describe_tools(tool_snapshot.functions if tool_snapshot else self.tool_adapter.get_tools())
-            self.model.bind_tools(presented_tools)
-            call_schemas = {tool.__name__: validation_schema(tool) for tool in presented_tools}
+            if isinstance(self.tool_adapter, ToolAdapter):
+                selection = self.select_tools(step) if self.select_tools else None
+                tool_snapshot = self.tool_adapter.snapshot(state=self.tool_state, selection=selection)
+            else:
+                tool_snapshot = self.tool_adapter.snapshot() if hasattr(self.tool_adapter, 'snapshot') else None
+            presented_tools = describe_tools(tool_snapshot.functions if tool_snapshot else self.tool_state.get_tools())
+            bind_snapshot = getattr(self.model, 'bind_snapshot', None)
+            if isinstance(self.tool_adapter, ToolAdapter) and bind_snapshot is not None:
+                bind_snapshot(tool_snapshot.model_tools())
+            else:
+                self.model.bind_tools(presented_tools)
+            call_schemas = (tool_snapshot.schemas() if isinstance(self.tool_adapter, ToolAdapter)
+                            else {tool.__name__: validation_schema(tool) for tool in presented_tools})
             self.lifecycle.before_request(history, self.output_path, self.model)
             strict = bool(getattr(self.model, 'strict_tools', False))
             if tool_snapshot is not None:
@@ -274,7 +291,7 @@ class AgentLoop:
                     return self._interrupted(history)
             record("model.request", component="model", reason="发起本轮模型流式请求",
                    turn_id=message_id, model=getattr(self.model, "model", type(self.model).__name__),
-                   message_count=len(model_history), tool_count=len(self.tool_adapter.get_tools()))
+                   message_count=len(model_history), tool_count=len(self.tool_state.get_tools()))
             if context_policy is None and previous_usage and previous_usage.get('model') == getattr(self.model, 'model', None) and previous_usage.get('status') == 'full':
                 raise ContextWindowFull('上下文已达到模型上限，请新建会话，旧记录会保留。')
             stream_attempt = 0
@@ -536,7 +553,10 @@ class AgentLoop:
                 normalize = getattr(self.model, 'normalize_tool_arguments', None)
                 call = (ToolCall(raw_call.id, raw_call.name, normalize(raw_call.name, raw_call.arguments))
                         if normalize else raw_call)
-                failure = validate_call(call, call_schemas.get(call.name))
+                failure = validate_call(
+                    call, call_schemas.get(call.name),
+                    reserved=RUNTIME_FIELDS if getattr(self.tool_adapter, 'shared', False) else (),
+                )
                 purpose = None
                 if isinstance(call.arguments, dict):
                     value = call.arguments.get('purpose')
@@ -567,16 +587,26 @@ class AgentLoop:
             # Skill 正文随工具结果交付，示例使用发起这批调用的模型格式。
             token = strict_tool_examples.set(strict)
             try:
-                executed = (
-                    self.tool_adapter.execute_tool_calls(executable_calls, **execution_options)
-                    if executable_calls else []
-                )
+                if executable_calls and isinstance(self.tool_adapter, ToolAdapter):
+                    with self.tool_adapter.before_tool_batch(
+                        executable_calls, state=self.tool_state, snapshot=tool_snapshot,
+                        cancelled=self._is_cancelled,
+                    ) as dispatch:
+                        executed = dispatch()
+                else:
+                    executed = (
+                        self.tool_adapter.execute_tool_calls(executable_calls, **execution_options)
+                        if executable_calls else []
+                    )
             finally:
                 strict_tool_examples.reset(token)
             results_by_id = {message.tool_call_id: message for message in executed}
             results_by_id.update(rejected)
             tool_messages = [results_by_id[call.id] for call in assistant_message.tool_calls]
-            self.lifecycle.decorate_results(tool_messages)
+            after_batch = getattr(self.lifecycle, 'after_tool_batch', None)
+            if after_batch is None:
+                after_batch = self.lifecycle.decorate_results
+            after_batch(tool_messages)
             for tool_message in tool_messages:
                 changes = tool_message.content.pop('file_changes', None) if isinstance(tool_message.content, dict) else None
                 self._emit("tool_end", id=tool_message.tool_call_id,

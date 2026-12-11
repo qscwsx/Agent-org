@@ -2,27 +2,20 @@
 
 from typing import Annotated
 
-from agent_org.harness.tools.adapter import ToolAdapter
+from agent_org.harness.tools.adapter import WorkerToolState
+from agent_org.harness.tools.contracts import worker_tool
 
 
-_adapter: ToolAdapter | None = None
-
-
-def bind_tool_adapter(adapter: ToolAdapter) -> None:
-    '''绑定本模块所属会话。示例：加载插件时调用 bind_tool_adapter(adapter)。'''
-    global _adapter
-    _adapter = adapter
-
-
+@worker_tool
 def skill(
     query: Annotated[str, {"description": "填 list all 列目录，或填目录中的完整 Skill ID。"}],
+    *,
+    state: WorkerToolState,
 ) -> list[dict[str, str]] | str:
     '''列出当前会话可用的 Skill，或返回指定 Skill 的完整正文并启用其已授权工具。'''
-    if _adapter is None:
-        raise RuntimeError("Skill 工具尚未绑定会话")
     if " ".join(query.split()).casefold() == "list all":
-        return _adapter.get_skill_descriptions()
-    return _adapter.read_skill(query.strip())
+        return state.get_skill_descriptions()
+    return state.read_skill(query.strip())
 
 
 # 适配器用此标记识别加载入口，并在插件停用时同步更新目录。

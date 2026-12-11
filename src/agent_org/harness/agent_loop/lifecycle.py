@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from functools import wraps
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, cast
@@ -72,6 +72,10 @@ class AgentLifecycle:
         if self.delivery is not None:
             self.delivery.decorate_results(results)
 
+    def after_tool_batch(self, results: Sequence[ToolMessage]) -> None:
+        """整批结果配对后、写入历史前执行，例如接入方可复用 decorate_results(results)。"""
+        self.decorate_results(results)
+
 
 def lifecycle_scope(function: Callable[..., AssistantMessage]) -> Callable[..., AssistantMessage]:
     '''为循环方法接入可选沙箱名额与控制边界。例如 @lifecycle_scope 修饰 AgentLoop.run。'''
@@ -80,10 +84,20 @@ def lifecycle_scope(function: Callable[..., AssistantMessage]) -> Callable[..., 
         loop: AgentLoop, prompt: str | UserMessage, *args: object, **kwargs: object,
     ) -> AssistantMessage:
         '''进入宿主作用域，在退出时归还名额。例如 loop.run('继续', output_path=path)。'''
-        sandbox = getattr(loop.tool_adapter, 'sandbox_tools', None)
+        sandbox = getattr(loop.tool_state, 'sandbox_tools', None)
         turn = sandbox.turn(loop) if sandbox is not None else nullcontext()
         output_path = cast(str | Path | None, kwargs.get('output_path'))
-        with turn, loop.lifecycle.scope(loop, prompt, output_path) as path:
+        with ExitStack() as stack:
+            state = loop.tool_state
+            if getattr(loop.tool_adapter, 'shared', False):
+                if output_path is not None:
+                    loop.tool_adapter.bind_history(state, Path(output_path))
+                if loop.managed_run is None:
+                    stack.enter_context(state.turn(loop.request_cancel))
+                elif loop.managed_run != state.run_id:
+                    raise RuntimeError('WORKER_TURN_UNAVAILABLE')
+            stack.enter_context(turn)
+            path = stack.enter_context(loop.lifecycle.scope(loop, prompt, output_path))
             if path is not None:
                 kwargs['output_path'] = path
             return function(loop, prompt, *args, **kwargs)
