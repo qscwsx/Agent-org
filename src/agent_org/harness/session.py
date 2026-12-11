@@ -37,7 +37,7 @@ class ConversationSession:
     '''保存一段可恢复会话，负责回合互斥及策略的进入和退出。
 
     示例：session = ConversationSession('系统提示', Path('messages.jsonl'))；
-    session.run('用户消息', model=model, adapter=adapter, cancel_event=Event())。
+    session.run('用户消息', model=model, adapter=adapter, state=state, cancel_event=Event())。
     '''
 
     def __init__(self, system_prompt: str, output_path: Path) -> None:
@@ -65,7 +65,7 @@ class ConversationSession:
         cls, system_prompt: str, output_path: Path, *, adapter: ToolAdapter | None = None,
         state: WorkerToolState | None = None,
     ) -> ConversationSession:
-        '''从检查点恢复，可显式关联已核实的沙箱。示例：restore(prompt, path, adapter=adapter)。'''
+        '''从检查点恢复，可显式关联已核实的沙箱。示例：restore(prompt, path, adapter=adapter, state=state)。'''
         session = cls(system_prompt, output_path)
         try:
             messages, saved = load_records(session.output_path)
@@ -103,14 +103,13 @@ class ConversationSession:
         self, adapter: ToolAdapter, state: WorkerToolState | None,
     ) -> WorkerToolState:
         """将历史与宿主分配的 Worker 核对，例如恢复报价时拒绝纪要的状态。"""
-        selected = adapter.worker_state(state or (self._tool_state if adapter.shared else None))
+        selected = adapter.worker_state(state or self._tool_state)
         if self._worker_id is not None and self._worker_id != selected.worker_id:
             raise SessionStateError('会话记录属于另一个 Worker')
         if self._sandbox_agent is not None:
             self._require_binding(selected)
-        if adapter.shared:
-            adapter.bind_history(selected, self.output_path)
-            self._worker_id = selected.worker_id
+        adapter.bind_history(selected, self.output_path)
+        self._worker_id = selected.worker_id
         return selected
 
     def _sandbox_adapter(self, adapter: ToolAdapter | None) -> WorkerToolState:
@@ -258,7 +257,7 @@ class ConversationSession:
     ) -> AssistantMessage:
         '''运行一轮并保存检查点，失败或取消也撤销上下文绑定。
 
-        示例：session.run('继续', model=model, adapter=adapter, cancel_event=Event())。
+        示例：session.run('继续', model=model, adapter=adapter, state=state, cancel_event=Event())。
         node_id 由宿主提供给策略；本层不解释节点或审核规则。
         '''
         if not self._turn_lock.acquire(blocking=False):
@@ -266,9 +265,8 @@ class ConversationSession:
         context_scope = ExitStack()
         try:
             state = self._select_worker(adapter, state)
-            if adapter.shared:
-                # 只有取得回合所有权的一方可以保存检查点，包括异常退出时的检查点。
-                context_scope.enter_context(state.turn(self.request_cancel))
+            # 只有取得回合所有权的一方可以保存检查点，包括异常退出时的检查点。
+            context_scope.enter_context(state.turn(self.request_cancel))
             self._tool_state = state
         except BaseException:
             context_scope.close()

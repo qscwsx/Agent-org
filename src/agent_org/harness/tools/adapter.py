@@ -14,7 +14,7 @@ from agent_org.harness.log import record, observed, LogWriteError
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from threading import Condition, Event, Lock, RLock
+from threading import Condition, Lock, RLock
 from typing import Any, TYPE_CHECKING, TypeVar
 from uuid import uuid4
 
@@ -33,7 +33,7 @@ from .catalog import plugin_documents, manifest_from_document, plugin_enabled
 from .plugins import ToolPluginManifest
 
 if TYPE_CHECKING:
-    from agent_org.sandbox import SandboxManager, SandboxSession
+    from agent_org.sandbox import SandboxManager
     from ..sandbox_tools import SandboxTools
     from ..mcp.client import MCPServices
 
@@ -145,7 +145,7 @@ class ToolSnapshot:
 class WorkerToolState:
     """保存一个 Worker 的选择、连接和运行状态。例如 state = host.open_worker('报价-1')。"""
 
-    # 没有显式宿主绑定的旧 Worker 沿用原有工具目录。
+    # 宿主挂载前，该 Worker 只发布无需沙箱的定义。
     sandbox_tools: SandboxTools | None = None
 
     # 校验并发度和插件目录，加载 common 工具并索引可选插件。
@@ -158,11 +158,7 @@ class WorkerToolState:
         worker_id: str = "",
         template: WorkerToolState | None = None,
         discover: bool = True,
-        search_session: object | None = None,
-        browser_navigation_scope: dict[str, Any] | None = None,
-        sandbox_broker: object | None = None,
         runtime_services: object | None = None,
-        execution_max_active: int = configuration.EXECUTION_MAX_ACTIVE,
         sandbox_skill_tools: Mapping[str, Sequence[Callable[..., Any]]] | None = None,
     ) -> None:
         """创建宿主目录或引用公共定义的会话状态；生产 Worker 由 host.open_worker 创建。"""
@@ -190,24 +186,16 @@ class WorkerToolState:
         if skills_directory is not None and not self.skills_directory.is_dir():
             raise FileNotFoundError(self.skills_directory)
         self.max_workers = max_workers
-        self.sandbox_broker = sandbox_broker
         self.runtime_services = runtime_services
-        self._sandbox_skill_tools = {
-            key: tuple(value) for key, value in (sandbox_skill_tools or {}).items()
-        }
-        if self._sandbox_skill_tools and sandbox_broker is None and runtime_services is None:
-            raise ValueError('Sandbox Skill services require a sandbox broker')
-        self.execution_max_active = execution_max_active
-        self.execution_client = None
+        self._sandbox_skill_tools: dict[str, tuple[ToolSpec, ...]] = {}
+        if sandbox_skill_tools and runtime_services is None:
+            raise ValueError('Sandbox Skill tools require Worker runtime services')
         self.closed = False
-        self._cancel_event = Event()
         self._cleanup = ExitStack()
         self._interruptors: set[Callable[[], None]] = set()
         self.context_directory: Path | None = None
         self.context_facts: Callable[[], dict[str, object]] | None = None
         self.image_inputs_enabled = False
-        self.search_session = search_session
-        self.browser_navigation_scope = deepcopy(browser_navigation_scope)
         self.registry = template.registry.fork() if template is not None else ToolRegistry()
         self._remote_allowed: frozenset[str] | None = None
         self._remote_transforms: tuple[Callable, ...] = ()
@@ -229,7 +217,6 @@ class WorkerToolState:
             self._skills = template._skills.copy()
             self._contributed_skills = template._contributed_skills.copy()
             if sandbox_skill_tools:
-                self._sandbox_skill_tools.clear()
                 self.bind_skill_tools({
                     key: tuple(tool_spec(f, plugin_id=key) for f in values)
                     for key, values in sandbox_skill_tools.items()
@@ -252,10 +239,6 @@ class WorkerToolState:
             path for path in self.skills_directory.glob("*/plugin.json")
             if path.parent.name != "common"
         )
-        if sandbox_broker is not None or runtime_services is not None:
-            # Index optional documentation, but never import its host registry.
-            # Tool activation uses only services explicitly supplied by the host.
-            common = [common_manifest] if common_manifest.is_file() else []
         seen: set[str] = set()
         common_plugins: list[_Plugin] = []
         for paths, is_common in ((common, True), (optional, False)):
@@ -272,12 +255,6 @@ class WorkerToolState:
                         self._skills[plugin.id] = plugin
                         if plugin.manifest is not None:
                             self.register_plugin(plugin.manifest, (), skill_ids=(plugin.id,))
-        for skill_id, functions in self._sandbox_skill_tools.items():
-            plugin = self._get_skill(skill_id)
-            specs = tuple(tool_spec(f, plugin_id=skill_id) for f in functions)
-            if not specs or tuple(spec.name for spec in specs) != plugin.function_names:
-                raise ValueError('Sandbox Skill services must match the declared synchronous tool functions')
-            self._sandbox_skill_tools[skill_id] = specs
         for plugin in common_plugins:
             self._load_and_register(plugin)
 
@@ -318,7 +295,7 @@ class WorkerToolState:
 
     @property
     def active_skill_ids(self) -> frozenset[str]:
-        '''返回当前仍启用的已加载 Skill，供检查点恢复。例如 adapter.active_skill_ids。'''
+        '''返回当前仍启用的已加载 Skill，供检查点恢复。例如 state.active_skill_ids。'''
         with self._lock:
             return frozenset(skill for skill in self._active_skills if self._skill_enabled(skill))
 
@@ -326,7 +303,6 @@ class WorkerToolState:
         """停止本 Worker 的新派发并唤醒在途调用。例如 state.request_cancel()。"""
         with self._lock:
             self.closed = True
-            self._cancel_event.set()
             cancel = self._turn_cancel
         if cancel is not None:
             cancel()
@@ -340,16 +316,13 @@ class WorkerToolState:
             callback()
 
     def _close_resources(self) -> None:
-        """Host task-cancellation hook. Do not call at each model turn."""
+        """停止派发后卸载本作用域的资源。例如关闭 Worker 时由宿主调用。"""
         self.request_cancel()
         with self._close_lock:
             with self._lock:
-                client, self.execution_client = self.execution_client, None
                 cleanup = self._cleanup.pop_all()
             try:
-                with cleanup:
-                    if client is not None:
-                        client.close()
+                cleanup.close()
             except Exception as error:
                 self._cleanup_error = error
                 raise
@@ -381,7 +354,7 @@ class WorkerToolState:
     def add_cleanup(
         self, callback: Callable[[], None], *, interrupt: Callable[[], None] | None = None,
     ) -> None:
-        '''登记适配器资源与可选中断入口。示例：adapter.add_cleanup(close, interrupt=cancel)。'''
+        '''登记适配器资源与可选中断入口。示例：state.add_cleanup(close, interrupt=cancel)。'''
         with self._lock:
             if self.closed:
                 raise ValueError('TOOL_ADAPTER_CLOSED')
@@ -390,31 +363,16 @@ class WorkerToolState:
                 self._interruptors.add(interrupt)
                 self._cleanup.callback(self._interruptors.discard, interrupt)
 
-    def bind_sandbox(
-        self, session: SandboxSession,
-    ) -> SandboxTools:
-        '''为当前适配器发布获准的本机工具。示例：adapter.bind_sandbox(manager.open_session(binding))。
-
-        重新绑定须先确认旧会话关闭。
-        '''
-        if self.engine.shared:
-            raise ValueError('SHARED_SANDBOX_REQUIRES_HOST_BINDING')
-        return self._install_sandbox(session, close_session=True)
-
     def attach_sandbox(self, manager: SandboxManager, *, auth: str) -> SandboxTools:
-        '''挂载宿主管理的一代工具。例如 adapter.attach_sandbox(manager, auth=session.session_id)。
+        '''挂载宿主管理的一代工具。例如 state.attach_sandbox(manager, auth=session.session_id)。
 
         宿主自行暂停、重绑和关闭会话。关闭适配器会解除工具挂载。
         '''
         session = manager.session(auth)
-        if self.engine.shared and session.binding.agent_id != self.worker_id:
-            raise ValueError('SANDBOX_WORKER_MISMATCH')
-        return self._install_sandbox(session, close_session=False)
-
-    def _install_sandbox(self, session: SandboxSession, *, close_session: bool) -> SandboxTools:
-        '''原子发布绑定，例如新接入口和兼容入口共用此过程，保留各自的清理责任。'''
         from ..sandbox_tools import SandboxTools
 
+        if session.binding.agent_id != self.worker_id:
+            raise ValueError('SANDBOX_WORKER_MISMATCH')
         with self._lock:
             if self.closed:
                 raise ValueError('TOOL_ADAPTER_CLOSED')
@@ -425,17 +383,14 @@ class WorkerToolState:
             ):
                 raise ValueError('PLUGIN_BUSY: 请在截图读取完成后更换沙箱绑定。')
             task = (session.binding.project_id, session.binding.task_id)
-            if self.engine.shared and self._task_key is not None and self._task_key != task:
+            if self._task_key is not None and self._task_key != task:
                 raise ValueError('SANDBOX_TASK_MISMATCH')
             if self.sandbox_tools is not None:
                 if not self.sandbox_tools.session.closed:
                     raise ValueError('SANDBOX_ALREADY_BOUND')
                 self.sandbox_tools.close()
-            bound = SandboxTools(session, close_session=close_session)
-            bound.install(
-                self, DEFAULT_SKILLS_DIRECTORY / 'sandbox',
-                allowed=self._remote_allowed, transforms=self._remote_transforms,
-            )
+            bound = SandboxTools(session)
+            bound.install(self)
             self.sandbox_tools = bound
             self._task_key = task
             # 同一适配器可在用户暂停后换代。只注册一份当前绑定的回调，避免持有所有旧会话。
@@ -449,7 +404,7 @@ class WorkerToolState:
             self.sandbox_tools.interrupt()
 
     def _close_sandbox(self) -> None:
-        '''释放最后发布的沙箱工具与资源。例如 adapter.close() 会触发此回调。'''
+        '''释放最后发布的沙箱工具与资源。例如 host.close_worker(state) 会触发此回调。'''
         if self.sandbox_tools is not None:
             self.sandbox_tools.close()
 
@@ -553,7 +508,7 @@ class WorkerToolState:
         try:
             spec.loader.exec_module(module)
             bind = getattr(module, "bind_tool_adapter", None)
-            if self.engine.shared and not self.worker_id and (bind or plugin.before_disable):
+            if not self.worker_id and (bind or plugin.before_disable):
                 # 兼容插件可能在模块变量中保存会话；只在所属 Worker 中绑定。
                 self._session_plugins.append(plugin)
                 sys.modules.pop(module_name, None)
@@ -600,11 +555,10 @@ class WorkerToolState:
             # 注册与已有扩展冲突时整组回滚。
             self.extensions.tools([spec.function for spec in self.registry.specs()])
             functions = self.extensions.tools([spec.function for spec in specs])
-            if self.engine.shared:
-                for function in functions:
-                    fields = function_to_tool(function)['function']['parameters']['properties']
-                    if RUNTIME_FIELDS.intersection(fields):
-                        raise ValueError('TOOL_RUNTIME_FIELD_COLLISION: ' + function.__name__)
+            for function in functions:
+                fields = function_to_tool(function)['function']['parameters']['properties']
+                if RUNTIME_FIELDS.intersection(fields):
+                    raise ValueError('TOOL_RUNTIME_FIELD_COLLISION: ' + function.__name__)
             dispose = self.registry.register(specs)
 
         def remove() -> None:
@@ -619,7 +573,7 @@ class WorkerToolState:
         return self._register_many(functions)
 
     def replace_tool_set(self, old: Sequence[ToolSpec], new: Sequence[ToolSpec]) -> None:
-        '''在快照之间原子更新一组会话工具。示例：adapter.replace_tool_set(previous, selected)。'''
+        '''在快照之间原子更新一组会话工具。示例：state.replace_tool_set(previous, selected)。'''
         with self._lock:
             if self.closed and new:
                 raise ValueError('TOOL_ADAPTER_CLOSED')
@@ -712,7 +666,7 @@ class WorkerToolState:
         legacy = dict(legacy_tools or {})
         with self._lock:
             disabled = self._selection(enabled, legacy)
-            self._check_removal(set(disabled - self._disabled_tools), retiring=not self.engine.shared, plugin_ids={
+            self._check_removal(set(disabled - self._disabled_tools), retiring=False, plugin_ids={
                 identifier for identifier in self._plugins
                 if enabled.get(identifier) is False and self._plugin_enabled.get(identifier) is not False
             })
@@ -741,7 +695,7 @@ class WorkerToolState:
             self._legacy_enabled = legacy
 
     def bind_skill_tools(self, bindings: Mapping[str, Sequence[ToolSpec]]) -> None:
-        '''绑定新启用插件的授权入口；示例：adapter.bind_skill_tools({'search': specs})。'''
+        '''绑定新启用插件的授权入口；示例：state.bind_skill_tools({'search': specs})。'''
         with self._lock:
             pending = {}
             for identifier, values in bindings.items():
@@ -785,8 +739,10 @@ class WorkerToolState:
                             remove_tools()
         return dispose
 
-    def restrict_tools(self, allowed, *, transform=None) -> None:
-        """Restrict an unshared adapter before publishing it to a reviewer."""
+    def restrict_tools(
+        self, allowed: Collection[str], *, transform: Callable[[Callable], Callable] | None = None,
+    ) -> None:
+        """收紧本 Worker 的工具范围。例如 state.restrict_tools(['skill']) 仅保留 Skill 入口。"""
         with self._lock:
             allowed = set(allowed)
             current = {spec.name for spec in self.registry.specs()}
@@ -838,7 +794,7 @@ class WorkerToolState:
         entries = [
             {"id": plugin.id, "description": plugin.description}
             for plugin in self._skills.values()
-            if not plugin.function_names or not (self.sandbox_broker is not None or self.runtime_services is not None)
+            if not plugin.function_names or self.runtime_services is None
             or plugin.id in self._sandbox_skill_tools
         ] + [{'id': skill.id, 'description': skill.description} for skill in self._contributed_skills.values()]
         return [entry for entry in entries if self._skill_enabled(entry['id'])]
@@ -909,12 +865,12 @@ class WorkerToolState:
             raise
         except Exception as exc:
             record("skill.activation_failed", component="tool", level="ERROR", reason="读取或激活 Skill 失败", exception=exc, skill_id=skill_id)
-            if (self.sandbox_broker is not None or self.runtime_services is not None):
+            if self.runtime_services is not None:
                 raise ValueError('SKILL_UNAVAILABLE: cannot read or activate this Skill') from None
             raise
 
     def _validate_skill_content(self, content: str, specs: tuple[ToolSpec, ...]) -> None:
-        '''发布前校验整个 Skill 的示例；示例：adapter._validate_skill_content(content, tools)。'''
+        '''发布前校验整个 Skill 的示例；示例：state._validate_skill_content(content, tools)。'''
         functions = self.extensions.tools([spec.function for spec in (*self.registry.specs(), *specs)])
         from .schema import function_to_tool
         schemas = {function.__name__: function_to_tool(function)['function']['parameters'] for function in functions}
@@ -945,7 +901,7 @@ class WorkerToolState:
                 specs = ()
                 self._validate_skill_content(content, specs)
                 remove = self._register_many(specs)
-            elif (self.sandbox_broker is not None or self.runtime_services is not None):
+            elif self.runtime_services is not None:
                 functions = self._sandbox_skill_tools.get(skill_id)
                 if functions is None:
                     record("integration.not_bound", component="tool", level="WARNING",
@@ -963,62 +919,36 @@ class WorkerToolState:
 
 
 class ToolAdapter:
-    """宿主级公共工具目录与派发引擎。示例：host = ToolAdapter(shared=True)；
+    """宿主级公共工具目录与派发引擎。示例：host = ToolAdapter()；
     state = host.open_worker('报价-1')；host.snapshot(state=state)。
-    未指定 shared 时保留历史独占调用接口。
     """
 
+    __slots__ = ('closed', '_lock', '_workers', '_opening', '_opened', '_catalog')
+
     def __init__(
-        self, skills_directory: str | Path | None = None, *, shared: bool = False,
+        self, skills_directory: str | Path | None = None, *,
         max_workers: int = configuration.PLUGIN_TOOL_WORKERS,
-        functions: Sequence[Callable] | None = None, **services: object,
+        functions: Sequence[Callable] | None = None,
     ) -> None:
-        """加载公共目录一次。例如 ToolAdapter(shared=True, functions=[echo])。"""
-        self.shared = shared
+        """加载公共目录一次。例如 ToolAdapter(functions=[echo])。"""
         self.closed = False
         self._lock = RLock()
         self._workers: dict[str, WorkerToolState] = {}
         self._opening: set[str] = set()
         self._opened = Condition(self._lock)
         self._catalog = WorkerToolState(
-            self, skills_directory, max_workers=max_workers, discover=functions is None, **services,
+            self, skills_directory, max_workers=max_workers, discover=functions is None,
         )
         if functions is not None:
             if any(not inspect.isfunction(f) or inspect.iscoroutinefunction(f) for f in functions):
                 raise TypeError('工具入口必须是同步函数')
             self._catalog.register_tools(functions)
-        if shared:
-            from ..sandbox_tools import register_definitions
-            register_definitions(self._catalog, DEFAULT_SKILLS_DIRECTORY / 'sandbox', self._catalog._cleanup)
-            for spec in self._catalog.registry.specs():
-                function = spec.function
-                if not operation_schemas(function) and not hasattr(function, 'mcp_input_schema'):
-                    cache_public_input(function)
-
-    @classmethod
-    def from_functions(
-        cls, functions: Sequence[Callable], *, max_workers: int = configuration.EXPLICIT_TOOL_WORKERS,
-    ) -> ToolAdapter:
-        """构造只含指定函数的独占适配器。例如 ToolAdapter.from_functions([echo])。"""
-        return cls(functions=functions, max_workers=max_workers)
-
-    def __getattr__(self, name: str) -> object:
-        """兼容旧宿主的独占接口，例如 adapter.configure_plugins(selection)。"""
-        if self.shared or name.startswith('__'):
-            raise AttributeError(name)
-        return getattr(self._catalog, name)
-
-    def __setattr__(self, name: str, value: object) -> None:
-        """让独占兼容调用方设置原有会话属性，例如 adapter.context_directory = directory。"""
-        catalog = self.__dict__.get('_catalog')
-        if catalog is not None and name in {
-            'context_directory', 'context_facts', 'image_inputs_enabled', 'search_session',
-            'runtime_services', 'browser_navigation_scope', 'execution_client', 'execution_policy',
-            'max_workers', 'lifecycle', 'review_locks', 'sandbox_broker',
-        }:
-            setattr(self.worker_state(None), name, value)
-        else:
-            object.__setattr__(self, name, value)
+        from ..sandbox_tools import register_definitions
+        register_definitions(self._catalog, DEFAULT_SKILLS_DIRECTORY / 'sandbox', self._catalog._cleanup)
+        for spec in self._catalog.registry.specs():
+            function = spec.function
+            if not operation_schemas(function) and not hasattr(function, 'mcp_input_schema'):
+                cache_public_input(function)
 
     def open_worker(
         self, worker_id: str, *, runtime_services: object | None = None,
@@ -1026,7 +956,7 @@ class ToolAdapter:
     ) -> WorkerToolState:
         """创建稳定身份的会话作用域。例如 state = host.open_worker('quote-1')。"""
         with self._lock:
-            if (not self.shared or self.closed or not isinstance(worker_id, str)
+            if (self.closed or not isinstance(worker_id, str)
                     or not worker_id.strip() or worker_id in self._workers or worker_id in self._opening):
                 raise ValueError('WORKER_SCOPE_UNAVAILABLE')
             self._opening.add(worker_id)
@@ -1051,11 +981,7 @@ class ToolAdapter:
 
     def worker_state(self, state: WorkerToolState | None) -> WorkerToolState:
         """核对状态所属宿主。例如 host.worker_state(state) 返回同一个有效状态。"""
-        if state is None and not self.shared:
-            return self._catalog
-        if state is None or state.engine is not self or (
-            self.shared and self._workers.get(state.worker_id) is not state
-        ):
+        if state is None or self._workers.get(state.worker_id) is not state:
             raise ValueError('WORKER_SCOPE_MISMATCH')
         return state
 
@@ -1072,8 +998,6 @@ class ToolAdapter:
 
     def close_worker(self, state: WorkerToolState) -> None:
         """只关闭指定 Worker，等在途批次收尾。例如 host.close_worker(quote)。"""
-        if not self.shared:
-            raise ValueError('WORKER_SCOPE_UNAVAILABLE')
         with self._lock:
             if (state.engine is self and state.closed
                     and self._workers.get(state.worker_id) is not state):
@@ -1126,7 +1050,7 @@ class ToolAdapter:
         self._catalog._close_resources()
 
     def snapshot(
-        self, *, state: WorkerToolState | None = None, selection: Collection[str] | None = None,
+        self, *, state: WorkerToolState, selection: Collection[str] | None = None,
     ) -> ToolSnapshot:
         """固定所属 Worker 和该步发布集合。例如 host.snapshot(state=quote, selection=['skill'])。"""
         return self._build_snapshot(self.worker_state(state), selection, publish=True)
@@ -1160,10 +1084,9 @@ class ToolAdapter:
                 revision=state.revision,
                 run_id=state.run_id,
             )
-            if self.shared:
-                for name, schema in snapshot._validation.items():
-                    if RUNTIME_FIELDS.intersection(schema.get('properties', {})):
-                        raise ValueError('TOOL_RUNTIME_FIELD_COLLISION: ' + name)
+            for name, schema in snapshot._validation.items():
+                if RUNTIME_FIELDS.intersection(schema.get('properties', {})):
+                    raise ValueError('TOOL_RUNTIME_FIELD_COLLISION: ' + name)
             snapshot.instructions()
             if publish and state.run_id is not None:
                 state.step_id = snapshot.step_id
@@ -1172,7 +1095,7 @@ class ToolAdapter:
     @contextmanager
     def before_tool_batch(
         self, tool_calls: Sequence[ToolCall], *, snapshot: ToolSnapshot,
-        state: WorkerToolState | None = None, parallel: bool | None = None,
+        state: WorkerToolState, parallel: bool | None = None,
         cancelled: Callable[[], bool] | None = None,
     ) -> Iterator[Callable[[], list[ToolMessage]]]:
         """预校验并按注册顺序准备批次，返回一次性执行函数。例如 with ... as run: run()。"""
@@ -1193,7 +1116,7 @@ class ToolAdapter:
         failures = {
             call.id: validate_call(
                 call, schemas.get(call.name), require_purpose=require_purpose,
-                reserved=RUNTIME_FIELDS if self.shared else (),
+                reserved=RUNTIME_FIELDS,
             )
             for call in calls if isinstance(call.name, str)
         }
@@ -1272,7 +1195,7 @@ class ToolAdapter:
 
     def execute_tool_calls(
         self, tool_calls: Sequence[ToolCall], *, parallel: bool | None = None,
-        snapshot: ToolSnapshot | None = None, state: WorkerToolState | None = None,
+        snapshot: ToolSnapshot | None = None, state: WorkerToolState,
     ) -> list[ToolMessage]:
         """宿主直接调用时经过同一前置阶段。例如 host.execute_tool_calls(calls, state=worker)。"""
         snapshot = snapshot or self.snapshot(state=state)
@@ -1430,10 +1353,10 @@ class ToolAdapter:
             raise
         except TimeoutError as error:
             record("tool.exception", component="tool", level="ERROR", reason="工具调用超时", exception=error, tool_call_id=call.id)
-            return failure("TOOL_TIMEOUT", str(error), uncertain=state.engine.shared)
+            return failure("TOOL_TIMEOUT", str(error), uncertain=True)
         except Exception as error:
             record("tool.exception", component="tool", level="ERROR", reason="工具调用抛出异常", exception=error, tool_call_id=call.id)
-            return failure("TOOL_EXECUTION_ERROR", str(error), uncertain=state.engine.shared)
+            return failure("TOOL_EXECUTION_ERROR", str(error), uncertain=True)
         # 能力来源是可信注册定义；工具输出中的同名字段不参与判断。
         capabilities = ('execution',) if getattr(function, 'execution_job', False) else ()
         return ToolMessage(tool_call_id=call.id, content=content, tool_capabilities=capabilities)

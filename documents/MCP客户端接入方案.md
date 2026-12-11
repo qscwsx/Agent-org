@@ -14,7 +14,7 @@ Agent-org 仅作为 MCP 客户端。每个 Worker 会话使用一个 `MCPService
 from agent_org.harness.mcp.client import MCPServices, ServiceSelection, test_connection
 from agent_org.harness.tools.adapter import ToolAdapter
 
-adapter = ToolAdapter(shared=True)  # 宿主启动一次
+adapter = ToolAdapter()  # 宿主启动一次
 state = adapter.open_worker('quote-1')
 services = MCPServices(adapter, state=state)
 draft = {

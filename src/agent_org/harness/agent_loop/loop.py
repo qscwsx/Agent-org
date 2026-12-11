@@ -1,8 +1,7 @@
 '''驱动模型流、工具执行与会话记录，具体上下文处理由注入的策略负责。'''
 from __future__ import annotations
 
-from ..tools.presentation import describe_tools, PurposeExtension
-from ..tools.schema import validation_schema
+from ..tools.presentation import PurposeExtension
 from ..tools.documentation import PROMPT_MARKER, strict_tool_examples
 from ..tools.validation import RUNTIME_FIELDS, validate_call, FormatRecovery, ToolFormatRecoveryExhausted
 
@@ -66,7 +65,7 @@ def _is_retryable_stream_error(exc: BaseException) -> bool:
 class AgentLoop:
     '''执行模型与工具循环；上下文准备、任务生命周期分别遵守注入接口。
 
-    示例：AgentLoop(model, '系统提示', adapter, context_policy=policy).run('用户消息')。
+    示例：AgentLoop(model, '系统提示', adapter, state=state, context_policy=policy).run('用户消息')。
     直接嵌入时调用方负责进入策略的 turn()；ConversationSession 会自动管理。
     '''
     # 绑定当前工具集合，保存模型、系统提示词和日志输出目录。
@@ -77,7 +76,7 @@ class AgentLoop:
         tool_adapter: ToolAdapter,
         output_directory: str | Path = OUTPUT_DIRECTORY,
         *,
-        state: WorkerToolState | None = None,
+        state: WorkerToolState,
         select_tools: Callable[[int], Collection[str] | None] | None = None,
         on_event: Callable[[dict], None] | None = None,
         console_output: bool = True,
@@ -86,17 +85,12 @@ class AgentLoop:
         request_allowed: Callable[[], bool] | None = None,
         context_policy: ContextPolicy | None = None,
     ) -> None:
-        self.tool_state = (
-            tool_adapter.worker_state(state) if isinstance(tool_adapter, ToolAdapter) else tool_adapter
-        )
-        extensions = getattr(self.tool_state, 'extensions', None)
-        if extensions is not None:
-            if 'presentation.purpose' not in extensions:
-                extensions.add(PurposeExtension())
-            extensions.freeze()
-        self._extended_tools = extensions is not None
-        self.model = (model if getattr(tool_adapter, 'shared', False)
-                      else model.bind_tools(describe_tools(self.tool_state.get_tools())))
+        self.tool_state = tool_adapter.worker_state(state)
+        extensions = self.tool_state.extensions
+        if 'presentation.purpose' not in extensions:
+            extensions.add(PurposeExtension())
+        extensions.freeze()
+        self.model = model
         self.system_prompt = system_prompt
         self.tool_adapter = tool_adapter
         self.select_tools = select_tools
@@ -242,37 +236,31 @@ class AgentLoop:
             step += 1
             message_id = f"turn-{step}"
             # 上一轮读取 Skill 后可能激活新工具，因此每轮重新绑定工具列表。
-            if isinstance(self.tool_adapter, ToolAdapter):
-                selection = self.select_tools(step) if self.select_tools else None
-                tool_snapshot = self.tool_adapter.snapshot(state=self.tool_state, selection=selection)
-            else:
-                tool_snapshot = self.tool_adapter.snapshot() if hasattr(self.tool_adapter, 'snapshot') else None
-            presented_tools = describe_tools(tool_snapshot.functions if tool_snapshot else self.tool_state.get_tools())
+            selection = self.select_tools(step) if self.select_tools else None
+            tool_snapshot = self.tool_adapter.snapshot(state=self.tool_state, selection=selection)
             bind_snapshot = getattr(self.model, 'bind_snapshot', None)
-            if isinstance(self.tool_adapter, ToolAdapter) and bind_snapshot is not None:
+            if bind_snapshot is not None:
                 bind_snapshot(tool_snapshot.model_tools())
             else:
-                self.model.bind_tools(presented_tools)
-            call_schemas = (tool_snapshot.schemas() if isinstance(self.tool_adapter, ToolAdapter)
-                            else {tool.__name__: validation_schema(tool) for tool in presented_tools})
+                self.model.bind_tools(tool_snapshot.functions)
+            call_schemas = tool_snapshot.schemas()
             self.lifecycle.before_request(history, self.output_path, self.model)
             strict = bool(getattr(self.model, 'strict_tools', False))
-            if tool_snapshot is not None:
-                instructions = tool_snapshot.instructions(strict=strict)
-                # 只更新本轮请求视图；每次从基础提示重新组装，不累积旧插件说明。
-                for message in history:
-                    if isinstance(message, SystemMessage):
-                        message.content = message.content.split(PROMPT_MARKER, 1)[0] + PROMPT_MARKER + instructions
-                        break
-                schemas = (self.model.tool_schemas() if hasattr(self.model, 'tool_schemas')
-                           else [spec.model_schema() for spec in tool_snapshot.specs])
-                presentation = {'instructions': instructions, 'tools': schemas}
-                if presentation != last_tool_presentation:
-                    # 私有会话记录保留真正发布的说明与 Schema，便于定位模型调用差异。
-                    presentation_path = self.output_path.with_name('tool-presentations-' + self.output_path.name)
-                    with presentation_path.open('a', encoding='utf-8') as output:
-                        output.write(json.dumps({'at': time(), 'step': message_id, **presentation}, ensure_ascii=False) + '\n')
-                    last_tool_presentation = presentation
+            instructions = tool_snapshot.instructions(strict=strict)
+            # 只更新本轮请求视图；每次从基础提示重新组装，不累积旧插件说明。
+            for message in history:
+                if isinstance(message, SystemMessage):
+                    message.content = message.content.split(PROMPT_MARKER, 1)[0] + PROMPT_MARKER + instructions
+                    break
+            schemas = (self.model.tool_schemas() if hasattr(self.model, 'tool_schemas')
+                       else [spec.model_schema() for spec in tool_snapshot.specs])
+            presentation = {'instructions': instructions, 'tools': schemas}
+            if presentation != last_tool_presentation:
+                # 私有会话记录保留真正发布的说明与 Schema，便于定位模型调用差异。
+                presentation_path = self.output_path.with_name('tool-presentations-' + self.output_path.name)
+                with presentation_path.open('a', encoding='utf-8') as output:
+                    output.write(json.dumps({'at': time(), 'step': message_id, **presentation}, ensure_ascii=False) + '\n')
+                last_tool_presentation = presentation
             context_policy = self.context_policy
             self.model.on_request_accepted = (
                 (lambda request: context_policy.remember_request(self.model, request, history))
@@ -555,7 +543,7 @@ class AgentLoop:
                         if normalize else raw_call)
                 failure = validate_call(
                     call, call_schemas.get(call.name),
-                    reserved=RUNTIME_FIELDS if getattr(self.tool_adapter, 'shared', False) else (),
+                    reserved=RUNTIME_FIELDS,
                 )
                 purpose = None
                 if isinstance(call.arguments, dict):
@@ -569,11 +557,7 @@ class AgentLoop:
                            code=failure['error']['code'], issues=failure['error']['issues'],
                            tool_call_id=call.id, name=call.name, arguments=diagnostic_arguments(call))
                 else:
-                    executable_calls.append(ToolCall(
-                        id=call.id, name=call.name,
-                        arguments=call.arguments if self._extended_tools else
-                            {key: value for key, value in call.arguments.items() if key != 'purpose'},
-                    ))
+                    executable_calls.append(call)
                 self._emit("tool_start", id=call.id, name=call.name,
                            arguments=diagnostic_arguments(call), purpose=purpose)
             exhausted = format_recovery.observe(assistant_message.tool_calls, rejected)
@@ -583,21 +567,17 @@ class AgentLoop:
                        turn_id=message_id, counts=dict(format_recovery.counts),
                        limit=format_recovery.limit, exhausted=exhausted,
                        tool_call_ids=list(rejected))
-            execution_options = {'snapshot': tool_snapshot} if tool_snapshot is not None else {}
             # Skill 正文随工具结果交付，示例使用发起这批调用的模型格式。
             token = strict_tool_examples.set(strict)
             try:
-                if executable_calls and isinstance(self.tool_adapter, ToolAdapter):
+                if executable_calls:
                     with self.tool_adapter.before_tool_batch(
                         executable_calls, state=self.tool_state, snapshot=tool_snapshot,
                         cancelled=self._is_cancelled,
                     ) as dispatch:
                         executed = dispatch()
                 else:
-                    executed = (
-                        self.tool_adapter.execute_tool_calls(executable_calls, **execution_options)
-                        if executable_calls else []
-                    )
+                    executed = []
             finally:
                 strict_tool_examples.reset(token)
             results_by_id = {message.tool_call_id: message for message in executed}

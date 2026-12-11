@@ -6,7 +6,7 @@ class PurposeExtension(InputExtension):
     '''为已发布的工具添加 purpose 字段。示例：PurposeExtension().tools([read])。'''
 
     def __init__(self) -> None:
-        '''定义调用目的的字段说明和校验约束。示例：adapter.extensions.add(PurposeExtension())。'''
+        '''定义调用目的的字段说明和校验约束。示例：state.extensions.add(PurposeExtension())。'''
         super().__init__(
             id='presentation.purpose',
             field='purpose',
@@ -19,12 +19,6 @@ class PurposeExtension(InputExtension):
             },
             error_code='INVALID_TOOL_PURPOSE',
         )
-
-
-def describe_tools(functions):
-    # Compatibility for callers presenting standalone functions. Adapter-owned
-    # extensions are idempotent and already carry the same contract.
-    return PurposeExtension().tools(functions)
 
 
 def call_purpose(call):

@@ -290,9 +290,9 @@ class ToolPluginSession:
                 for key, specs in mounted.contribution.skill_tools.items()}
 
     def attach(
-        self, adapter: "ToolAdapter", *, state: "WorkerToolState | None" = None,
+        self, adapter: "ToolAdapter", *, state: "WorkerToolState",
     ) -> Callable[[], None]:
-        '''按适配器增量装配，失败只撤销新内容；示例：新插件启用后再次 attach(adapter)。'''
+        '''按适配器增量装配，失败只撤销新内容；示例：新插件启用后再次 attach(adapter, state=state)。'''
         worker = adapter.worker_state(state)
         key = worker
         existing = self._attachments.get(key, {})

@@ -80,10 +80,11 @@ class ManagerTests(TestCase):
         other = self.manager.open_session(replace(self.binding, agent_id='纪要员'))
         adapter = ToolAdapter()
         self.addCleanup(adapter.close)
-        adapter.attach_sandbox(self.manager, auth=reader.session_id)
-        snapshot = adapter.snapshot()
+        state = adapter.open_worker(reader.binding.agent_id)
+        state.attach_sandbox(self.manager, auth=reader.session_id)
+        snapshot = adapter.snapshot(state=state)
         args = {'path': '决定.txt', 'content': '统一含税'}
-        denied, = adapter.execute_tool_calls([ToolCall('原请求', 'write_file', args)], snapshot=snapshot)
+        denied, = adapter.execute_tool_calls([ToolCall('原请求', 'write_file', args)], state=state, snapshot=snapshot)
         self.assertEqual(denied.content['error']['code'], 'PERMISSION_DENIED')
         self.assertIn('只读', snapshot.environment)
         self.assertNotIn(reader.session_id, snapshot.instructions())
@@ -93,12 +94,12 @@ class ManagerTests(TestCase):
         self.assertEqual(reader.execute('list_jobs', {}, '缺凭证')['error']['code'], 'PERMISSION_DENIED')
         reader.pause()
         writer = self.manager.rebind_session(reader.session_id, self.binding, request_id='切换可写')
-        adapter.attach_sandbox(self.manager, auth=writer.session_id)
+        state.attach_sandbox(self.manager, auth=writer.session_id)
         writer.resume()
-        stale, = adapter.execute_tool_calls([ToolCall('旧快照', 'write_file', args)], snapshot=snapshot)
+        stale, = adapter.execute_tool_calls([ToolCall('旧快照', 'write_file', args)], state=state, snapshot=snapshot)
         self.assertFalse(stale.content['success'])
         image, = adapter.execute_tool_calls(
-            [ToolCall('旧图片', 'view_image', {'path': '报价.png'})], snapshot=snapshot,
+            [ToolCall('旧图片', 'view_image', {'path': '报价.png'})], state=state, snapshot=snapshot,
         )
         self.assertEqual(image.content['error']['code'], 'TOOL_REVOKED')
         self.assertEqual(
@@ -106,7 +107,7 @@ class ManagerTests(TestCase):
             'PERMISSION_DENIED',
         )
         self.assertFalse((self.root / '决定.txt').exists())
-        written, = adapter.execute_tool_calls([ToolCall('新请求', 'write_file', args)])
+        written, = adapter.execute_tool_calls([ToolCall('新请求', 'write_file', args)], state=state)
         self.assertEqual(written.content['status'], 'written')
         self.assertEqual((self.root / '决定.txt').read_text(encoding='utf-8'), '统一含税')
         adapter.close()
@@ -120,20 +121,30 @@ class ManagerTests(TestCase):
         second = ToolAdapter()
         self.addCleanup(first.close)
         self.addCleanup(second.close)
-        first.attach_sandbox(self.manager, auth=session.session_id)
+        first_state = first.open_worker(session.binding.agent_id)
+        second_state = second.open_worker(session.binding.agent_id)
+        first_state.attach_sandbox(self.manager, auth=session.session_id)
+        closing = Event()
+        first_state.add_cleanup(lambda: None, interrupt=closing.set)
         with ThreadPoolExecutor() as pool:
-            pending = pool.submit(first.execute_tool_calls, [ToolCall('读取', 'read_file', {'path': '草稿'})])
+            pending = pool.submit(
+                first.execute_tool_calls, [ToolCall('读取', 'read_file', {'path': '草稿'})],
+                state=first_state,
+            )
             self.assertTrue(self.gate.entered.wait(5))
             try:
-                first.close()
+                drained = pool.submit(first.close_worker, first_state)
+                self.assertTrue(closing.wait(5))
+                self.assertFalse(drained.done())
                 with self.assertRaisesRegex(ValueError, 'ALREADY_BOUND'):
-                    second.attach_sandbox(self.manager, auth=session.session_id)
+                    second_state.attach_sandbox(self.manager, auth=session.session_id)
             finally:
                 self.gate.release.set()
             result, = pending.result(timeout=5)
+            drained.result(timeout=5)
         self.assertTrue(result.content['success'])
-        second.attach_sandbox(self.manager, auth=session.session_id)
-        self.assertIn('read_file', second.snapshot().schemas())
+        second_state.attach_sandbox(self.manager, auth=session.session_id)
+        self.assertIn('read_file', second.snapshot(state=second_state).schemas())
 
     def test_approval_distinguishes_read_and_cancel(self) -> None:
         '''同目标同用途时按具体动作审批。例如允许读取输出、拒绝终止，后台作业继续。'''
@@ -143,12 +154,13 @@ class ManagerTests(TestCase):
         ))
         adapter = ToolAdapter()
         self.addCleanup(adapter.close)
-        adapter.attach_sandbox(self.manager, auth=session.session_id)
+        state = adapter.open_worker(session.binding.agent_id)
+        state.attach_sandbox(self.manager, auth=session.session_id)
         start, = adapter.execute_tool_calls([ToolCall('启动', 'powershell', {
             'command': 'Start-Sleep -Seconds 15', 'timeout_ms': 20000, 'yield_time_ms': 0,
-        })])
+        })], state=state)
         args = {'job_id': start.content['job_id'], 'purpose': '核对当前进度'}
-        adapter.extensions.add(PurposeExtension())
+        state.extensions.add(PurposeExtension())
 
         def decide(request: Operation, cancel: Event) -> ApprovalDecision:
             '''按动作选择，例如 read_job_output 只放行一次。'''
@@ -158,7 +170,7 @@ class ManagerTests(TestCase):
         with patch.object(self.gate, 'decide', side_effect=decide):
             page, denied = adapter.execute_tool_calls([
                 ToolCall('读输出', 'read_job_output', args), ToolCall('终止', 'cancel_job', args),
-            ])
+            ], state=state)
         self.assertEqual(page.content['status'], 'running')
         self.assertEqual(denied.content['error']['code'], 'APPROVAL_REJECTED')
         read, cancel = self.gate.requests
@@ -244,10 +256,11 @@ class ManagerTests(TestCase):
         session = self.manager.open_session(replace(self.binding, profile_id=PermissionProfile.READ_ONLY))
         adapter = ToolAdapter()
         self.addCleanup(adapter.close)
-        adapter.bind_sandbox(session)
-        self.assertIn('read_file', adapter.snapshot().schemas())
-        self.assertIn('write_file', adapter.snapshot().schemas())
-        self.assertIn('powershell', adapter.snapshot().schemas())
+        state = adapter.open_worker(session.binding.agent_id)
+        state.attach_sandbox(self.manager, auth=session.session_id)
+        self.assertIn('read_file', adapter.snapshot(state=state).schemas())
+        self.assertIn('write_file', adapter.snapshot(state=state).schemas())
+        self.assertIn('powershell', adapter.snapshot(state=state).schemas())
 
     def test_restart_at_rebind_and_one_time_call(self) -> None:
         '''让独立宿主在记录重绑意图后退出，核实授权、代次、暂停状态及原文件回执。'''
@@ -288,7 +301,7 @@ os._exit(0)
             self.binding, task_id='会议纪要', agent_id='纪要员', operations={'fs.write': 'allow'},
         ))
         tax = {'path': '选定口径.txt', 'content': '统一含税'}
-        host = ToolAdapter(shared=True)
+        host = ToolAdapter()
         self.addCleanup(host.close)
         quote_state = host.open_worker(quotes.binding.agent_id)
         note_state = host.open_worker(notes.binding.agent_id)
@@ -312,7 +325,7 @@ os._exit(0)
         host.close()
         self.manager.shutdown()
         with SandboxManager(self.private, approval=self.gate) as restarted:
-            engine = ToolAdapter(shared=True)
+            engine = ToolAdapter()
             self.addCleanup(engine.close)
             restored_quote = engine.open_worker(quotes.binding.agent_id)
             restored_note = engine.open_worker(notes.binding.agent_id)

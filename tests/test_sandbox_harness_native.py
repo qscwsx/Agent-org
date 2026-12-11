@@ -56,7 +56,8 @@ class NativeHarnessTest(TestCase):
                         notified.set()
 
                 with patch.object(SandboxTools, 'event', observe):
-                    adapter.bind_sandbox(session)
+                    state = adapter.open_worker(session.binding.agent_id)
+                    state.attach_sandbox(manager, auth=session.session_id)
                 conversation = ConversationSession('核实报价', root / 'chat.jsonl')
                 start = ToolCall('启动', 'powershell', {
                     'command': "while (-not (Test-Path 'ask')) { Start-Sleep -Milliseconds 25 }\n"
@@ -79,7 +80,7 @@ class NativeHarnessTest(TestCase):
                     return []
 
                 try:
-                    conversation.run('开始', model=script, adapter=adapter, cancel_event=Event(),
+                    conversation.run('开始', model=script, adapter=adapter, state=state, cancel_event=Event(),
                                      on_tool_results=await_question)
                     second = script.requests[1]
                     self.assertEqual(sum('待答交互' in str(m.get('content')) for m in second), 1)
@@ -106,7 +107,7 @@ class NativeHarnessTest(TestCase):
                             (workspace / 'finish').touch()
                         return []
 
-                    conversation.run('核对静默', model=another, adapter=adapter, cancel_event=Event(),
+                    conversation.run('核对静默', model=another, adapter=adapter, state=state, cancel_event=Event(),
                                      on_tool_results=finish_silent)
                     results = {item.tool_call_id: item.content for item in conversation.history
                                if isinstance(item, ToolMessage)}

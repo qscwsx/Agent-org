@@ -120,7 +120,7 @@ async def _session(
         yield session
 
 
-async def _catalog(session: ClientSession, server: str, *, shared: bool = True) -> tuple[RemoteTool, ...]:
+async def _catalog(session: ClientSession, server: str) -> tuple[RemoteTool, ...]:
     '''读取所有目录页并检测名称冲突。示例：await _catalog(session, "quotes")。'''
     cursor: str | None = None
     seen: set[str] = set()
@@ -128,7 +128,7 @@ async def _catalog(session: ClientSession, server: str, *, shared: bool = True) 
     async with asyncio.timeout(configuration.MCP_DISCOVERY_TIMEOUT_SECONDS):
         while True:
             page = await session.list_tools(params=types.PaginatedRequestParams(cursor=cursor))
-            tools.extend(describe_remote(server, tool, shared=shared) for tool in page.tools)
+            tools.extend(describe_remote(server, tool) for tool in page.tools)
             cursor = page.nextCursor
             if cursor is None:
                 break
@@ -260,7 +260,7 @@ class _Binding:
                 while True:
                     self.changed.clear()
                     stage = "list_tools"
-                    catalog = await _catalog(session, self.config.id, shared=self.adapter.engine.shared)
+                    catalog = await _catalog(session, self.config.id)
                     if self.changed.is_set():
                         continue
                     self.apply(catalog)
@@ -289,10 +289,10 @@ class _Binding:
 
 
 class MCPServices:
-    '''宿主会话的出站服务管理入口。示例：services = MCPServices(adapter); services.configure(saved)。'''
+    '''宿主会话的出站服务管理入口。示例：services = MCPServices(adapter, state=state)，再调用 services.configure(saved)。'''
 
-    def __init__(self, adapter: ToolAdapter, *, state: WorkerToolState | None = None) -> None:
-        '''创建专用事件循环并登记会话清理。示例：MCPServices(worker_adapter)。'''
+    def __init__(self, adapter: ToolAdapter, *, state: WorkerToolState) -> None:
+        '''创建专用事件循环并登记会话清理。示例：MCPServices(adapter, state=state)。'''
         self._adapter = adapter.worker_state(state)
         self._resources = ExitStack()
         self._close_lock = Lock()

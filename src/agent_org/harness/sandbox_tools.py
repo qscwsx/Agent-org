@@ -1,4 +1,4 @@
-'''在显式绑定的 ToolAdapter 中发布沙箱工具，转换短编号并保留真实调用归属。'''
+'''为宿主注册公共沙箱工具并挂载 Worker 绑定，转换短编号并保留真实调用归属。'''
 from __future__ import annotations
 
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
@@ -44,7 +44,7 @@ PUBLIC_FIELDS = frozenset({
     'submitted', 'detected_at', 'observed_at', 'io_mode', 'deadline', 'timeout_ms', 'has_more',
 })
 
-# 同一进程的宿主通过状态目录独占所有权。一个绑定也只允许一个适配器接管回合中断与审批等待。
+# 同一进程的宿主通过状态目录独占所有权。一个绑定只允许所属 Worker 接管回合中断与审批等待。
 _owners: WeakValueDictionary[tuple[Path, str], SandboxTools] = WeakValueDictionary()
 _owner_lock = Lock()
 
@@ -55,8 +55,7 @@ def sandbox_arguments(state: WorkerToolState, binding: SandboxTools) -> dict[str
 
 
 def register_definitions(
-    state: WorkerToolState, directory: Path, resources: ExitStack, *,
-    allowed: Collection[str] | None = None, transforms: Sequence[Callable] = (),
+    state: WorkerToolState, directory: Path, resources: ExitStack,
 ) -> None:
     """注册不持有会话凭证的沙箱定义。例如宿主在公共目录初始化时调用一次。"""
     entry = importlib.util.spec_from_file_location('agent_org_bound_tools', directory / 'tools.py')
@@ -68,8 +67,6 @@ def register_definitions(
     for item in plugin_documents(directory / 'manifest.json'):
         manifest = manifest_from_document(item)
         name = manifest.tools[0].id
-        if allowed is not None and name not in allowed:
-            continue
         function = runtime_tool(functions[name], ('invoke', 'auth'), sandbox_arguments)
         function.requires_sandbox = True
         if name == 'powershell' and not cfg.JOB_NO_CHANGE_ENABLED:
@@ -79,19 +76,16 @@ def register_definitions(
         # 等待或审批期间可以归还整个 Agent 的名额。其余同批调用在安全边界排队。
         function.scheduling_barrier = True
         spec = ToolSpec.from_function(function, plugin_id=manifest.id)
-        for transform in transforms:
-            spec = spec.with_function(transform(spec.function))
         resources.callback(state.register_plugin(manifest, (spec,)))
 
 
 class SandboxTools:
-    '''一个适配器与一个宿主绑定。示例：tools = adapter.bind_sandbox(session)。'''
+    '''管理单个 Worker 的沙箱绑定。示例：tools = state.attach_sandbox(manager, auth=sid)。'''
 
-    def __init__(self, session: SandboxSession, *, close_session: bool = True) -> None:
+    def __init__(self, session: SandboxSession) -> None:
         '''连接既有绑定的持久短编号表和调度队列。示例：SandboxTools(session)。'''
         self.session = session
         self._auth: str = session.session_id
-        self._close_session: bool = close_session
         self.agent_id = session.binding.agent_id
         self.ledger = DeliveryLedger(
             session.manager.state_directory, self.agent_id, session.session_id, session.generation,
@@ -120,11 +114,8 @@ class SandboxTools:
                 self.session.interrupt_agent = lambda: None
                 self.session.approval_wait = nullcontext
 
-    def install(
-        self, adapter: WorkerToolState, directory: Path, *,
-        allowed: Collection[str] | None, transforms: Sequence[Callable],
-    ) -> None:
-        '''按宿主的工具选择注册业务签名。例如绑定只读会话也可发布 write_file。'''
+    def install(self, state: WorkerToolState) -> None:
+        """为本会话挂载批次与中断回调。例如在 state.attach_sandbox 时接管该代等待。"""
         if self.session.closed:
             raise ValueError('SANDBOX_SESSION_CLOSED')
         operations = self.session.describe()['operations']
@@ -135,14 +126,12 @@ class SandboxTools:
                     raise ValueError('SANDBOX_ADAPTER_ALREADY_BOUND')
                 _owners[self._owner_key] = self
             preparing.callback(self._release_owner)
-            if not adapter.engine.shared:
-                register_definitions(adapter, directory, preparing, allowed=allowed, transforms=transforms)
             tool_ids = frozenset(
-                spec.id for spec in adapter.registry.specs()
+                spec.id for spec in state.registry.specs()
                 if getattr(spec.function, 'requires_sandbox', False)
                 or getattr(spec.function, 'uses_binding_reader', False)
             )
-            self._remove_hook = adapter.add_batch_hook(tool_ids, self.before_tool_batch)
+            self._remove_hook = state.add_batch_hook(tool_ids, self.before_tool_batch)
             preparing.callback(self._detach_hook)
             if operations['command.control'] == 'allow':
                 preparing.callback(self.session.subscribe_events(self.event))
@@ -262,11 +251,9 @@ class SandboxTools:
             remove()
 
     def close(self) -> None:
-        '''关闭本绑定并撤销工具；待回收会话保留可信清理入口。示例：adapter.close()。'''
+        '''卸载该 Worker 的回调与订阅；沙箱会话由宿主管理。例如 host.close_worker(state)。'''
         if self.detached:
             return
-        if self._close_session and not self.session.closed and self.session.close() != 'closed':
-            raise RuntimeError('SANDBOX_CLEANUP_PENDING')
         self._detach_hook()
         with self._lock:
             if self._closing:

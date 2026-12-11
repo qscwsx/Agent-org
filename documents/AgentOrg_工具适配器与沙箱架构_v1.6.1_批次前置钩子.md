@@ -205,7 +205,7 @@ v1.5 的 `attach_sandbox(manager, auth=session.session_id)` 固定单会话凭�
 
 ### 7.2 共享注册表与命名空间
 
-共享注册表保存公共定义以及按会话隔离的动态定义。全局工具标识稳定；会话专用的 `from_functions` 工具、MCP 代理可用 `(conversation_id, logical_tool_id)` 作为内部作用域键。相同的模型可见名称可在不同 Worker 中对应不同工具实例或连接，但同一快照内名称必须唯一。公共工具与私有工具冲突时默认拒绝注册/发布，不隐式覆盖公共工具。不得仅按工具显示名在全局表查找代理。
+共享注册表保存公共定义以及按会话隔离的动态定义。全局工具标识稳定；通过 `state.register_tools()` 注册的私有函数和 MCP 代理可用 `(conversation_id, logical_tool_id)` 作为内部作用域键。相同的模型可见名称可在不同 Worker 中对应不同工具实例或连接，但同一快照内名称必须唯一。公共工具与私有工具冲突时默认拒绝注册/发布，不隐式覆盖公共工具。不得仅按工具显示名在全局表查找代理。
 
 基础定义可按注册代次缓存；Worker 的公共输入字段、严格模式、扩展与最终发布 Schema 独立构造或使用包含这些变化维度的缓存键。ToolAdapter 禁止把 Worker A 追加的扩展原地写入公共 Schema。
 
@@ -454,16 +454,12 @@ IPC 可评估 Windows 本地命名管道或受保护的本地 RPC；当前不指
 | P5：切换生产入口并更新文档 | 宿主创建/恢复入口、所有生产 `ToolAdapter()` 和旧关闭路径、测试与接入文档 | 全部生产 Worker 注入同一适配器，旧调用语义通过适配层或迁移显式替代；完整 Windows 原生测试和隔离协议回放通过。禁止混用新旧绑定权限路径 |
 | P6：可选 IPC | 独立服务和客户端边界 | 仅当 Worker 进程拆分确有需求时实施，另加身份认证、回执和故障测试 |
 
-### 13.1 旧接口兼容原则
+### 13.1 宿主与 Worker 的接入接口
 
-- `from_functions()` 可以保留用于独立测试/单宿主初始化，生产 Worker 私有工具改为向共享适配器注册会话作用域定义，不能每个 Worker 新建生产适配器。
-- `register_plugin()` 保留注册语义；`configure_plugins`、Skill 激活及私有工具配置必须显式指定会话范围，默认不得修改全部 Worker。
-- `attach_sandbox(manager, auth=...)` 和 `bind_sandbox(session)` 在旧隔离兼容路径可保留；共享生产路径改成宿主注册定义与 Worker 绑定分离。不能继续在共享实例上调用旧接口将固定 auth 覆盖成最后一个 Worker 的凭证；若调用旧无作用域签名，应明确拒绝。旧 `bind_sandbox` 的随适配器关闭会话语义只能保留于独占兼容实例，生产路径由宿主显式关闭所属 Session。
-- `ConversationSession.run/restore` 可继续接收 `adapter` 参数，但必须同时获得本会话可信状态，`pause/resume` 等只控制本会话。共享生产路径的 Worker 结束不能调用全局 `close()`。
-- `snapshot()`、`execute_tool_calls()` 保留原业务契约，新增必要的作用域、快照及可信数据参数。旧测试不应靠隐式“默认当前 Worker”运行多会话生产逻辑。
-- `SandboxTools.prepare_batch()` 保留实际业务职责，改由可信前置处理器调用；如原专属适配器路径已有批次准备入口，应先迁移触发关系，保证同一批不会由旧路径与新钩子重复准备。
-
-迁移过程中每阶段可回滚到前一通过测试的代码版本，不能让新旧入口同时控制同一个活跃沙箱绑定、MCP 连接或会话历史。先保存/核实在途调用、停止旧运行时、按宿主流程恢复后切换。
+- 宿主启动时创建一次 `ToolAdapter()`。通过 `state = adapter.open_worker(worker_id)` 打开每个 Worker 的作用域。宿主预置公共业务函数可用 `ToolAdapter(functions=[echo])`，私有函数由 `state.register_tools([echo])` 发布。
+- 插件启停、Skill 激活和 MCP 服务均使用所属 Worker 的状态。宿主用 `state.attach_sandbox(manager, auth=session.session_id)` 挂载沙箱，退出 Worker 时调用 `adapter.close_worker(state)`。沙箱会话由宿主经管理器关闭。
+- `snapshot(state=state)` 和 `execute_tool_calls(calls, state=state)` 要求显式指定作用域。首次运行或带工具恢复会话时传入 `adapter` 和 `state`，后续回合可以复用该会话先前核实的状态。
+- 每批调用经通用预校验、批次前置处理器和派发时的复核。沙箱接入模块在本 Worker 的作用域内注册批次准备方法。
 
 ### 13.2 其他文档同步清单
 

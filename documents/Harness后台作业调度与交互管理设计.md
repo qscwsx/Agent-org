@@ -11,7 +11,7 @@
 ```python
 from threading import Event
 
-# adapter 由宿主启动时的 ToolAdapter(shared=True) 提供。
+# adapter 由宿主启动时的 ToolAdapter() 提供。
 state = adapter.open_worker(session.binding.agent_id)
 state.attach_sandbox(manager, auth=session.session_id)
 reply = conversation.run(

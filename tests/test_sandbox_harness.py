@@ -29,7 +29,7 @@ from agent_org.harness.model.protocols.receipts import delivery_receipt
 from agent_org.harness.sandbox_notifications import request_view
 from agent_org.harness.sandbox_delivery import DeliveryLedger
 from agent_org.harness.session import ConversationSession
-from agent_org.harness.tools.adapter import ToolAdapter
+from agent_org.harness.tools.adapter import ToolAdapter, WorkerToolState
 from agent_org.sandbox.contracts import SandboxError
 from agent_org.sandbox.session import TOOL_OPERATIONS
 
@@ -39,10 +39,12 @@ class _Binding:
 
     def __init__(self, private: Path, agent: str, generation: int = 1) -> None:
         '''创建独立作业和同步信号。示例：两个 Agent 分别持有自己的短编号 1。'''
-        self.manager = SimpleNamespace(state_directory=private)
         self.binding = SimpleNamespace(agent_id=agent, project_id='测试项目', task_id='测试事项')
         self.generation = generation
         self.session_id = f'内部绑定-{agent}-{generation}'
+        self.manager = SimpleNamespace(
+            state_directory=private, session={self.session_id: self}.__getitem__,
+        )
         self.job = f'内部作业-{agent}-{generation}'
         self.operations = dict.fromkeys(
             ('fs.read', 'fs.write', 'command.run', 'command.input', 'command.control'), 'allow',
@@ -202,7 +204,7 @@ class _Replay:
         self.on_request_sent: Callable | None = None
 
     def bind_tools(self, functions: list[Callable]) -> _Replay:
-        '''保存模型实际看到的工具。示例：bind_tools(adapter.get_tools())。'''
+        '''保存模型实际看到的工具。示例：bind_tools(snapshot.functions)。'''
         self.functions = functions
         return self
 
@@ -222,15 +224,12 @@ class _Replay:
             )
 
 
-def replay_metrics(root: Path, *, shared: bool = False) -> dict[str, int | float]:
+def replay_metrics(root: Path) -> dict[str, int | float]:
     '''回放四个确定动作和一次缺参修正，返回实际 HTTP 请求成本。例如 replay_metrics(private_dir)。'''
     session = _Binding(root, '固定报价模型')
-    adapter = ToolAdapter(shared=shared, functions=[])
-    state = adapter.open_worker(session.binding.agent_id) if shared else None
-    if state is None:
-        adapter.bind_sandbox(session)
-    else:
-        state.attach_sandbox(SimpleNamespace(session=lambda auth: session), auth=session.session_id)
+    adapter = ToolAdapter(functions=[])
+    state = adapter.open_worker(session.binding.agent_id)
+    state.attach_sandbox(session.manager, auth=session.session_id)
     script = [
         ('读取', 'read_file', {'path': '报价.md'}),
         ('保存', 'write_file', {'path': '报价.md', 'content': '统一含税'}),
@@ -299,19 +298,22 @@ class SandboxHarnessTest(TestCase):
         directory = TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
+        self.host = ToolAdapter()
+        self.addCleanup(self.host.close)
 
-    def new(self, agent: str, generation: int = 1) -> tuple[_Binding, ToolAdapter]:
-        '''建立绑定。示例：session, adapter = self.new('纪要')。'''
+    def new(
+        self, agent: str, generation: int = 1, *, host: ToolAdapter | None = None,
+    ) -> tuple[_Binding, WorkerToolState]:
+        """建立 Worker 与模拟沙箱。示例：session, state = self.new('纪要')。"""
         session = _Binding(self.root, agent, generation)
-        adapter = ToolAdapter()
-        adapter.bind_sandbox(session)
-        self.addCleanup(adapter.close)
-        return session, adapter
+        state = (host or self.host).open_worker(agent)
+        state.attach_sandbox(session.manager, auth=session.session_id)
+        return session, state
 
     @staticmethod
-    def call(adapter: ToolAdapter, call_id: str, name: str, **args: object) -> dict[str, object]:
-        '''经正常入口派发。示例：self.call(adapter, '查', 'list_jobs')。'''
-        message, = adapter.execute_tool_calls([ToolCall(call_id, name, args)])
+    def call(state: WorkerToolState, call_id: str, name: str, **args: object) -> dict[str, object]:
+        """经共享入口派发。示例：self.call(state, '查', 'list_jobs')。"""
+        message, = state.engine.execute_tool_calls([ToolCall(call_id, name, args)], state=state)
         return message.content
 
     def test_schema_permissions_and_limits(self) -> None:
@@ -320,45 +322,46 @@ class SandboxHarnessTest(TestCase):
         session.operations['fs.read'] = 'deny'
         session.operations['fs.write'] = 'deny'
         session.operations['command.input'] = 'deny'
-        adapter = ToolAdapter()
-        self.addCleanup(adapter.close)
         with patch.object(cfg, 'JOB_MAX_TIMEOUT_MS', 1234), patch.object(cfg, 'JOB_NO_CHANGE_ENABLED', False):
-            adapter.bind_sandbox(session)
-            schemas = adapter.snapshot().schemas()
+            host = ToolAdapter()
+            self.addCleanup(host.close)
+            state = host.open_worker(session.binding.agent_id)
+            state.attach_sandbox(session.manager, auth=session.session_id)
+            schemas = state.engine.snapshot(state=state).schemas()
             for name in ('read_file', 'view_image', 'write_file', 'write_stdin'):
                 self.assertIn(name, schemas)
                 self.assertNotIn('auth', schemas[name]['properties'])
             self.assertEqual(
-                self.call(adapter, '拒绝写', 'write_file', path='报价', content='草稿')['error']['code'],
+                self.call(state, '拒绝写', 'write_file', path='报价', content='草稿')['error']['code'],
                 'PERMISSION_DENIED',
             )
-            self.assertFalse(self.call(adapter, '伪造', 'read_file', path='报价', auth='x')['success'])
+            self.assertFalse(self.call(state, '伪造', 'read_file', path='报价', auth='x')['success'])
             power = schemas['powershell']
             self.assertEqual(set(power['required']), {'command', 'yield_time_ms', 'timeout_ms'})
             self.assertEqual(power['properties']['timeout_ms']['maximum'], 1234)
             self.assertNotIn('no_change_timeout_seconds', power['properties'])
             for fields in ({'yield_time_ms': 1}, {'timeout_ms': 2},
                            {'yield_time_ms': 0, 'timeout_ms': 1235}):
-                rejected = self.call(adapter, str(fields), 'powershell', command='echo', **fields)
+                rejected = self.call(state, str(fields), 'powershell', command='echo', **fields)
                 self.assertFalse(rejected['success'])
             self.assertEqual(session.calls, [])
 
     def test_live_quarantine_and_plugin_selection(self) -> None:
         '''同一份快照只查一次授权；从已发布到派发之间发生隔离时拒绝旧工具和截图。'''
-        session, adapter = self.new('范围')
+        session, state = self.new('范围')
         with patch.object(session, 'describe', wraps=session.describe) as observed:
-            before = adapter.snapshot()
+            before = state.engine.snapshot(state=state)
             self.assertEqual(observed.call_count, 1)
         self.assertIn('view_image', before.schemas())
-        adapter.configure_plugins({'sandbox.powershell': False})
-        environment = adapter.snapshot().environment
+        state.configure_plugins({'sandbox.powershell': False})
+        environment = state.engine.snapshot(state=state).environment
         self.assertIn('read_file', environment)
         self.assertNotIn('powershell', environment)
         session.operations = dict.fromkeys(session.operations, 'unavailable')
-        self.assertEqual(set(adapter.snapshot().schemas()), {'skill'})
+        self.assertEqual(set(state.engine.snapshot(state=state).schemas()), {'skill'})
         for name, args in [('read_file', {'path': '报价'}), ('write_file', {'path': '报价', 'content': 'x'}),
                            ('view_image', {'path': '图.png'})]:
-            rejected, = adapter.execute_tool_calls([ToolCall(name, name, args)], snapshot=before)
+            rejected, = state.engine.execute_tool_calls([ToolCall(name, name, args)], snapshot=before, state=state)
             self.assertFalse(rejected.content['success'])
         self.assertEqual(session.calls, [])
 
@@ -376,8 +379,8 @@ class SandboxHarnessTest(TestCase):
         '''两个 Agent 均有作业 1；跳页、部分历史及退出后的旧引用都不会错误推进游标。'''
         a, first = self.new('报价')
         b, second = self.new('纪要')
-        for adapter in (first, second):
-            listed = self.call(adapter, '目录', 'list_jobs')
+        for state in (first, second):
+            listed = self.call(state, '目录', 'list_jobs')
             self.assertEqual(listed['jobs'][0]['job_id'], 1)
             self.assertNotIn('session_id', listed['jobs'][0])
             self.assertEqual(listed['jobs'][0]['command_summary'], 'echo 测试')
@@ -393,33 +396,34 @@ class SandboxHarnessTest(TestCase):
         self.assertEqual(self.call(second, '首段', 'read_job_output', job_id=1)['start_cursor'], 0)
         self.assertEqual(a.calls[-1][1]['job_id'], a.job)
         self.assertEqual(b.calls[-1][1]['job_id'], b.job)
-        first.close()
+        a.close()
+        self.host.close_worker(first)
         _, rebound = self.new('报价', 2)
         self.assertEqual(self.call(rebound, '新目录', 'list_jobs')['jobs'][0]['job_id'], 2)
         self.assertEqual(self.call(rebound, '旧编号', 'cancel_job', job_id=1)['error']['code'], 'UNKNOWN_REFERENCE')
 
     def test_read_observation_and_frozen_batch(self) -> None:
         '''完整读取只在收到匹配的原生工具正文后生效；同批两个写入始终使用原条件。'''
-        session, adapter = self.new('文件')
-        result = self.call(adapter, '读', 'read_file', path='报价.md')
-        self.assertIsNone(adapter.sandbox_tools.ledger.find_call('读')['result'])
+        session, state = self.new('文件')
+        result = self.call(state, '读', 'read_file', path='报价.md')
+        self.assertIsNone(state.sandbox_tools.ledger.find_call('读')['result'])
         history = MessageHistory([ToolMessage('读', result)])
-        _, accepted = request_view(adapter.sandbox_tools, history, history, self.root / 'chat.jsonl')
+        _, accepted = request_view(state.sandbox_tools, history, history, self.root / 'chat.jsonl')
         accepted({'messages': [{'role': 'tool', 'tool_call_id': '读', 'content': '仅有摘要'}]})
         self.assertEqual(session.reads, [])
         accepted({'messages': [{'role': 'tool', 'tool_call_id': '读', 'content': json.dumps(result)}]})
         self.assertEqual(session.reads, ['读'])
-        self.assertEqual(adapter.sandbox_tools.ledger.find_call('读')['acknowledged'], 1)
-        adapter.execute_tool_calls([
+        self.assertEqual(state.sandbox_tools.ledger.find_call('读')['acknowledged'], 1)
+        state.engine.execute_tool_calls([
             ToolCall('改一', 'write_file', {'path': '报价.md', 'content': '统一含税'}),
             ToolCall('改二', 'write_file', {'path': '报价.md', 'content': '比较两家'}),
-        ])
+        ], state=state)
         self.assertEqual(session.written, ['已读版本', '已读版本'])
 
     def test_interactions_and_quiet_delivery(self) -> None:
         '''校验重复事件、真实送达批次、静默代次撤销及错误归属。示例：间隔两批再发一次交互提醒。'''
-        session, adapter = self.new('交互')
-        bound = adapter.sandbox_tools
+        session, state = self.new('交互')
+        bound = state.sandbox_tools
         history = MessageHistory()
         path = self.root / 'notify.jsonl'
         session.status.update(interaction_id='内部问题', interaction_required=True, prompt='含税？')
@@ -427,7 +431,7 @@ class SandboxHarnessTest(TestCase):
         session.publish('INTERACTION_REQUIRED')
         with patch.object(cfg, 'INTERACTION_REMINDER_INTERVAL_ROUNDS', 2):
             bound.ledger.finish_batch(['1'])
-            page = self.call(adapter, '目录', 'list_jobs')
+            page = self.call(state, '目录', 'list_jobs')
             native = MessageHistory([ToolMessage('目录', page)])
             view, _ = request_view(bound, native, native, path)
             self.assertEqual(len(view), 1)
@@ -454,7 +458,7 @@ class SandboxHarnessTest(TestCase):
 
     def test_pause_resume_original_result(self) -> None:
         '''用完整回放覆盖前台暂停、用户提示与宿主附加段顺序、终态更新、重复恢复及旧权限历史。'''
-        session, adapter = self.new('报价')
+        session, state = self.new('报价')
         session.block = 'powershell'
         conversation = ConversationSession('核对报价', self.root / '报价.jsonl')
         start = ToolCall('启动', 'powershell', {
@@ -462,24 +466,24 @@ class SandboxHarnessTest(TestCase):
         })
         with ThreadPoolExecutor() as pool:
             running = pool.submit(conversation.run, '查看报价', model=_Replay([start]),
-                                  adapter=adapter, cancel_event=Event())
+                                  adapter=state.engine, state=state, cancel_event=Event())
             self.assertTrue(session.started.wait(5))
             self.assertEqual(conversation.pause(), 'paused')
             self.assertEqual(running.result(5).finish_reason, 'interrupted')
         self.assertEqual(len([m for m in conversation.history if isinstance(m, ToolMessage)]), 1)
-        self.assertTrue(adapter.sandbox_tools.ledger.find_call('启动')['resume'])
+        self.assertTrue(state.sandbox_tools.ledger.find_call('启动')['resume'])
         session.status.update(status='succeeded', process_group_exited=True)
         conversation.resume()
         model = _Replay([None])
-        restored = ConversationSession.restore('核对报价', conversation.output_path, adapter=adapter)
-        restored.run('继续整理报价', model=model, adapter=adapter, cancel_event=Event())
+        restored = ConversationSession.restore('核对报价', conversation.output_path, adapter=state.engine, state=state)
+        restored.run('继续整理报价', model=model, adapter=state.engine, state=state, cancel_event=Event())
         prompt, attached = model.requests[0][-2:]
         self.assertEqual(prompt['content'], '继续整理报价')
         self.assertIn('宿主附加的原工具结果', attached['content'])
         self.assertIn('succeeded', attached['content'])
         self.assertIn('running', attached['content'])
         self.assertNotIn(session.job, attached['content'])
-        self.assertEqual(adapter.sandbox_tools.ledger.pending(resume=True), [])
+        self.assertEqual(state.sandbox_tools.ledger.pending(resume=True), [])
         self.assertEqual([call[0] for call in session.calls], ['powershell'])
 
     def test_wait_releases_agent_slot_and_accepts_interjection(self) -> None:
@@ -493,11 +497,11 @@ class SandboxHarnessTest(TestCase):
         model = _Replay([waiter, None])
         conversation = ConversationSession('审价', self.root / '报价.jsonl')
         with ThreadPoolExecutor() as pool:
-            waiting = pool.submit(conversation.run, '等待', model=model, adapter=first, cancel_event=Event())
+            waiting = pool.submit(conversation.run, '等待', model=model, adapter=self.host, state=first, cancel_event=Event())
             self.assertTrue(quote.started.wait(5))
             self.assertEqual(first.sandbox_tools.scheduler.state('报价'), 'WAITING_TOOL')
             notes = ConversationSession('整理纪要', self.root / '纪要.jsonl')
-            self.assertEqual(notes.run('整理', model=_Replay([None]), adapter=second,
+            self.assertEqual(notes.run('整理', model=_Replay([None]), adapter=self.host, state=second,
                                        cancel_event=Event()).content, '完成')
             conversation.interject('统一含税')
             self.assertEqual(waiting.result(5).content, '完成')
@@ -505,30 +509,31 @@ class SandboxHarnessTest(TestCase):
         self.assertEqual(quote.status['status'], 'running')
 
     def test_single_owner_and_rebind_historical_receipt(self) -> None:
-        '''同一绑定只能有一个适配器；重绑后续聊仍可送达原工具结果，旧编号不再用于查询。'''
-        old, adapter = self.new('采购')
+        '''同一活跃绑定只能交由一个 Worker 接管；重绑后续聊仍可送达原工具结果，旧编号不再用于查询。'''
+        old, state = self.new('采购')
         other = ToolAdapter()
         self.addCleanup(other.close)
+        other_state = other.open_worker(old.binding.agent_id)
         with self.assertRaisesRegex(ValueError, 'ALREADY_BOUND'):
-            other.bind_sandbox(old)
+            other_state.attach_sandbox(old.manager, auth=old.session_id)
         old.block = 'powershell'
         old.interrupted.set()
-        page = self.call(adapter, '原启动', 'powershell', command='echo', yield_time_ms=5, timeout_ms=50)
+        page = self.call(state, '原启动', 'powershell', command='echo', yield_time_ms=5, timeout_ms=50)
         self.assertEqual(page['job_id'], 1)
         old.close()
         new = _Binding(self.root, '采购', 2)
-        bound = adapter.bind_sandbox(new)
+        bound = state.attach_sandbox(new.manager, auth=new.session_id)
         user = MessageHistory([UserMessage('按新权限继续')])
         view, accepted = request_view(bound, user, user, self.root / 'rebound.jsonl')
         self.assertIn('旧绑定历史', view[-1].content)
         accepted({'messages': [message_record(message) for message in view]})
         self.assertEqual(bound.ledger.pending(resume=True), [])
-        self.assertEqual(self.call(adapter, '新目录', 'list_jobs')['jobs'][0]['job_id'], 2)
-        self.assertEqual(self.call(adapter, '取消旧作业', 'cancel_job', job_id=1)['error']['code'], 'UNKNOWN_REFERENCE')
+        self.assertEqual(self.call(state, '新目录', 'list_jobs')['jobs'][0]['job_id'], 2)
+        self.assertEqual(self.call(state, '取消旧作业', 'cancel_job', job_id=1)['error']['code'], 'UNKNOWN_REFERENCE')
 
     def test_recovery_uses_original_admission(self) -> None:
         '''模拟已记录助手调用、尚未记入原生工具结果便重启。恢复时补待确认结果，避免重放。'''
-        session, adapter = self.new('复原')
+        session, state = self.new('复原')
         path = self.root / 'recover.jsonl'
         call = ToolCall('原始调用', 'powershell', {'command': 'echo'})
         history = MessageHistory()
@@ -536,7 +541,7 @@ class SandboxHarnessTest(TestCase):
         session.replies[call.id] = {**session.status, 'success': False, 'status': 'state_unknown'}
         restored = ConversationSession.restore('核对', path)
         self.assertFalse(any(isinstance(item, ToolMessage) for item in restored.history))
-        restored.run('继续', adapter=adapter, model=_Replay([None]), cancel_event=Event())
+        restored.run('继续', adapter=state.engine, state=state, model=_Replay([None]), cancel_event=Event())
         receipts = [item for item in restored.history if isinstance(item, ToolMessage)]
         self.assertEqual(len(receipts), 1)
         self.assertEqual(receipts[0].tool_call_id, call.id)
@@ -545,23 +550,23 @@ class SandboxHarnessTest(TestCase):
 
     def test_stale_silence_before_transport(self) -> None:
         '''静默前台回执准备发送时进程已继续输出，追加最新快照，原回执仍按原调用结算。'''
-        session, adapter = self.new('静默')
+        session, state = self.new('静默')
         session.status['last_no_change_notified_generation'] = 0
-        result = self.call(adapter, '快照', 'list_jobs')
+        result = self.call(state, '快照', 'list_jobs')
         history = MessageHistory([ToolMessage('快照', result)])
         session.status['output_generation'] = 1
-        view, _ = request_view(adapter.sandbox_tools, history, history, self.root / 'latest.jsonl')
+        view, _ = request_view(state.sandbox_tools, history, history, self.root / 'latest.jsonl')
         self.assertIn('状态已更新', view[-1].content)
         self.assertEqual(view[0].content, result)
 
     def test_restart_expires_objects_and_keeps_pending_result(self) -> None:
         '''重启后相同 session_id 的旧编号仍失效，历史状态不占用新编号，未送达原调用可以补送。'''
-        session, adapter = self.new('报价')
+        session, state = self.new('报价')
         session.status.update(last_no_change_notified_generation=0)
-        row = self.call(adapter, '原启动', 'powershell', command='echo', yield_time_ms=5, timeout_ms=50)
+        row = self.call(state, '原启动', 'powershell', command='echo', yield_time_ms=5, timeout_ms=50)
         self.assertEqual(row['job_id'], 1)
         DeliveryLedger.expire_restarted_bindings(self.root)
-        bound = adapter.sandbox_tools
+        bound = state.sandbox_tools
         with self.assertRaises(LookupError):
             bound.ledger.resolve('job', 1)
         audit = MessageHistory([ToolMessage('原启动', row), UserMessage('我已恢复')])
@@ -572,10 +577,12 @@ class SandboxHarnessTest(TestCase):
         self.assertEqual(bound.ledger.pending(resume=True), [])
         # 新管理器重用相同会话 ID，旧适配器仍被宿主持有。之后清理旧适配器不能影响新对象。
         session.close()
-        reopened, newer = self.new('报价')
+        restarted = ToolAdapter()
+        self.addCleanup(restarted.close)
+        reopened, newer = self.new('报价', host=restarted)
         reopened.job = '另一个作业'
         reopened.status['job_id'] = reopened.job
         self.assertEqual(self.call(newer, '新列表', 'list_jobs')['jobs'][0]['job_id'], 2)
-        adapter.close()
+        self.host.close_worker(state)
         self.assertEqual(self.call(newer, '续读', 'read_job_output', job_id=2)['stdout'], '结果')
         self.assertEqual(len(session.calls), 1)

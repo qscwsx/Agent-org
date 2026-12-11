@@ -45,6 +45,6 @@ Worker 接第三方 MCP 工具时，宿主先通过临时连接握手、列目�
 
 长任务运行期间，优先推进不依赖其结果的工作。例如，等待第三份报价时，可以先统一前两份报价的字段和单位。
 
-已绑定本机沙箱的 Worker 通过同一个宿主实例执行文件和命令工具。新增工具时，同时核对模型与实际读取端口使用的身份和权限。宿主只创建一次 `ToolAdapter(shared=True)`。对稳定执行主体使用 `state = adapter.open_worker(worker_id)`，再用 `state.attach_sandbox(manager, auth=session.session_id)` 挂载本代绑定。批次准备处理器通过 `state.add_batch_hook(tool_ids, prepare)` 接入，由 AgentLoop 在预校验后、实际派发前触发。工具业务签名仅发布模型字段，受保护的工具把内部凭证原样透传到沙箱准入入口。正常权限拒绝在执行时返回；隔离边界无法核实时撤下沙箱工具。文件版本、短编号、作业归属及审批请求都从可信会话取得，审批时按实际动作和目标展示。接入方式见[Windows 沙箱接入与验收](../../../documents/Windows沙箱接入与验收.md)。
+已绑定本机沙箱的 Worker 通过同一个宿主实例执行文件和命令工具。新增工具时，同时核对模型与实际读取端口使用的身份和权限。宿主只创建一次 `ToolAdapter()`。对稳定执行主体使用 `state = adapter.open_worker(worker_id)`，再用 `state.attach_sandbox(manager, auth=session.session_id)` 挂载本代绑定。批次准备处理器通过 `state.add_batch_hook(tool_ids, prepare)` 接入，由 AgentLoop 在预校验后、实际派发前触发。工具业务签名仅发布模型字段，受保护的工具把内部凭证原样透传到沙箱准入入口。正常权限拒绝在执行时返回；隔离边界无法核实时撤下沙箱工具。文件版本、短编号、作业归属及审批请求都从可信会话取得，审批时按实际动作和目标展示。接入方式见[Windows 沙箱接入与验收](../../../documents/Windows沙箱接入与验收.md)。
 
 前台等待、作业硬期限、无输出观测及单次等待期限分别由对应调用管理。工具结果实际进入模型请求后，才确认送达并推进游标。用户主动暂停期间保留后台命令，重绑前核实旧进程组已退出。新增运行数值时，同时核对执行器、工具 Schema、展示文案及独立计时器使用的统一配置。

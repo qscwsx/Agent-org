@@ -30,10 +30,11 @@ class ClientTest(unittest.TestCase):
     '''覆盖宿主设置和 Worker 执行入口。示例：用 unittest 运行本类。'''
 
     def setUp(self) -> None:
-        '''给每个用例创建独立适配器。示例：self.services.configure(self.config)。'''
+        '''为每个用例创建隔离宿主及其报价 Worker。示例：self.services.configure(self.config)。'''
         self.adapter = ToolAdapter()
-        self.adapter.extensions.add(PurposeExtension())
-        self.services = MCPServices(self.adapter)
+        self.state = self.adapter.open_worker("报价员")
+        self.state.extensions.add(PurposeExtension())
+        self.services = MCPServices(self.adapter, state=self.state)
         self.addCleanup(self.adapter.close)
         fixture = Path(__file__).parent / "fixtures" / "mcp_quotes.py"
         self.config = ServiceSelection(
@@ -46,7 +47,7 @@ class ClientTest(unittest.TestCase):
     ) -> dict:
         '''通过实际快照分派。示例：self.call("read", {"currency": "CNY"})。'''
         call = ToolCall("one", "mcp__quotes__" + name, {**fields, "purpose": "核对报价"})
-        message, = self.adapter.execute_tool_calls([call], snapshot=snapshot)
+        message, = self.adapter.execute_tool_calls([call], snapshot=snapshot, state=self.state)
         return message.content
 
     def test_selection_and_calls(self) -> None:
@@ -60,7 +61,7 @@ class ClientTest(unittest.TestCase):
         self.assertEqual(self.services.statuses(), [])
         self.assertEqual(self.call("read", {})["error"]["code"], "UNKNOWN_TOOL")
         self.assertEqual(self.services.configure(self.config).state, "connected")
-        snapshot = self.adapter.snapshot()
+        snapshot = self.adapter.snapshot(state=self.state)
         spec = next(t for t in snapshot.specs if t.name == "mcp__quotes__read")
         params = spec.model_schema()["function"]["parameters"]
         fields = {"currency": "CNY", "purpose": "核对报价"}
@@ -91,11 +92,10 @@ class ClientTest(unittest.TestCase):
         '''验证远端撤销和会话隔离。示例：旧快照中的 read 被服务端撤销。'''
         selected = self.config.model_copy(update={"tools": frozenset({"retire", "read"})})
         self.services.configure(selected)
-        other = ToolAdapter()
-        self.addCleanup(other.close)
-        other_names = [s.name for s in other.snapshot().specs]
+        other = self.adapter.open_worker("纪要")
+        other_names = [s.name for s in self.adapter.snapshot(state=other).specs]
         self.assertCountEqual(other_names, ["skill", "view_image"])
-        snapshot = self.adapter.snapshot()
+        snapshot = self.adapter.snapshot(state=self.state)
         self.assertTrue(self.call("retire", {})["success"])
         deadline = monotonic() + 5
         while monotonic() < deadline:
@@ -115,13 +115,13 @@ class ClientTest(unittest.TestCase):
         statuses = {s.id: s.state for s in self.services.statuses()}
         self.assertEqual(statuses, {"quotes": "disabled", "notes": "connected"})
         call = ToolCall("note", "mcp__notes__read", {"purpose": "核对笔记", "currency": "USD"})
-        result, = self.adapter.execute_tool_calls([call])
+        result, = self.adapter.execute_tool_calls([call], state=self.state)
         self.assertTrue(result.content["success"])
         self.assertFalse(self.call("read", {"currency": "CNY"})["success"])
 
     def test_shared_worker_service_scopes(self) -> None:
         """两个同名服务使用各自的测试账户和回执。关闭其中一个 Worker 后另一个仍可续读。"""
-        host = ToolAdapter(shared=True)
+        host = ToolAdapter()
         self.addCleanup(host.close)
         first, second = (host.open_worker(key) for key in ('报价-1', '报价-2'))
         with TemporaryDirectory() as temporary:
@@ -151,7 +151,7 @@ class ClientTest(unittest.TestCase):
         bad = self.config.model_copy(update={"endpoint": missing})
         self.assertEqual(probe(bad).state, "failed")
         self.assertIn("connect", self.services.configure(bad).error)
-        names = [s.name for s in self.adapter.snapshot().specs]
+        names = [s.name for s in self.adapter.snapshot(state=self.state).specs]
         self.assertCountEqual(names, ["skill", "view_image"])
 
     def test_interrupt_and_uncertain_outcome(self) -> None:
@@ -169,7 +169,7 @@ class ClientTest(unittest.TestCase):
             while not receipt.exists() and monotonic() < deadline:
                 sleep(0.02)
             self.assertTrue(receipt.exists())
-            self.adapter.interrupt_calls()
+            self.state.interrupt_calls()
             self.assertEqual(pending.result(timeout=2)["error"]["code"], "MCP_CALL_CANCELLED")
             lost = self.call("disconnect", {})
             self.assertFalse(lost["success"])
@@ -183,9 +183,9 @@ class ClientTest(unittest.TestCase):
     def test_host_restriction(self) -> None:
         '''收紧 Worker 权限后，重新挂载服务也无法恢复禁用工具。示例：只允许 skill。'''
         self.services.configure(self.config)
-        self.adapter.restrict_tools(["skill"])
+        self.state.restrict_tools(["skill"])
         self.services.configure(self.config)
-        self.assertEqual([s.name for s in self.adapter.snapshot().specs], ["skill"])
+        self.assertEqual([s.name for s in self.adapter.snapshot(state=self.state).specs], ["skill"])
 
     def test_restored_worker_queries_original_receipt(self) -> None:
         '''模拟服务写入一次后断线，记录落盘前中断 Worker，再按原业务编号查询。'''
@@ -211,7 +211,7 @@ class ClientTest(unittest.TestCase):
 
             with self.assertRaisesRegex(InterruptedError, '落盘前中断'):
                 ConversationSession('核实发送', journal).run(
-                    '发送', model=_Replay([send]), adapter=self.adapter,
+                    '发送', model=_Replay([send]), adapter=self.adapter, state=self.state,
                     cancel_event=Event(), on_event=interrupt,
                 )
             self.assertEqual(receipt.read_text().splitlines(), ['disconnect'])
@@ -219,7 +219,7 @@ class ClientTest(unittest.TestCase):
             restored = ConversationSession.restore('核实发送', journal)
             query = ToolCall('核实', 'mcp__quotes__receipt', {'record': 'disconnect', 'purpose': '查回执'})
             replay = _Replay([query, None])
-            restored.run('核实原操作', model=replay, adapter=self.adapter, cancel_event=Event())
+            restored.run('核实原操作', model=replay, adapter=self.adapter, state=self.state, cancel_event=Event())
             original, = [m for m in replay.requests[0] if m.get('tool_call_id') == send.id]
             self.assertEqual(original['content']['outcome'], 'unknown')
             lookup, = [m for m in restored.history if isinstance(m, ToolMessage) and m.tool_call_id == query.id]
@@ -263,9 +263,9 @@ class ClientTest(unittest.TestCase):
         with TemporaryDirectory() as directory:
             sandbox = _Binding(Path(directory), '报价员')
             sandbox.operations['fs.write'] = 'deny'
-            self.adapter.bind_sandbox(sandbox)
+            self.state.attach_sandbox(sandbox.manager, auth=sandbox.session_id)
             try:
-                loop = AgentLoop(model, "隔离报价测试", self.adapter, console_output=False)
+                loop = AgentLoop(model, "隔离报价测试", self.adapter, state=self.state, console_output=False)
                 result = loop.run("读取报价", output_path=Path(directory) / "fixture.jsonl")
             finally:
                 self.adapter.close()

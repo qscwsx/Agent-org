@@ -13,7 +13,7 @@ from agent_org.harness.session import ConversationSession
 from agent_org.harness.tools.adapter import ToolAdapter
 
 # 宿主启动时创建一次。不同事项在同一对象上打开各自的作用域。
-adapter = ToolAdapter(shared=True)
+adapter = ToolAdapter()
 state = adapter.open_worker('quote-1')
 try:
     conversation = ConversationSession("核对报价并说明差异。", journal)

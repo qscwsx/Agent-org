@@ -15,7 +15,7 @@ from agent_org.harness.session import ConversationSession, SessionStateError
 from agent_org.harness.tools.adapter import ToolAdapter, WorkerToolState
 from agent_org.harness.tools.batch import BatchInput
 from agent_org.harness.tools.contracts import SkillSpec
-from test_sandbox_harness import _Binding, replay_metrics
+from test_sandbox_harness import _Binding
 from test_skill_delivery import SkillReplay
 
 
@@ -32,10 +32,30 @@ class SharedToolsTest(TestCase):
         directory = TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
-        self.host = ToolAdapter(shared=True)
+        self.host = ToolAdapter()
         self.addCleanup(self.host.close)
         self.quote = self.host.open_worker('报价-1')
         self.notes = self.host.open_worker('纪要-1')
+
+    def test_host_requires_worker_scope(self) -> None:
+        '''宿主只接受作用域明确的调用。例如遗漏 state 时，即使已有 Worker 也不能派发。'''
+        with self.assertRaises(TypeError):
+            ToolAdapter(shared=False)
+        self.assertFalse(hasattr(ToolAdapter, 'from_functions'))
+        self.assertFalse(hasattr(self.quote, 'bind_sandbox'))
+        with self.assertRaises(AttributeError):
+            self.host.context_directory = self.root
+        with self.assertRaises(TypeError):
+            self.host.snapshot()
+        with self.assertRaises(TypeError):
+            self.host.execute_tool_calls([])
+        journal = self.root / '未绑定.jsonl'
+        with self.assertRaisesRegex(ValueError, 'WORKER_SCOPE_MISMATCH'):
+            ConversationSession('报价', journal).run(
+                '开始', model=SkillReplay([None]), adapter=self.host, cancel_event=Event(),
+            )
+        self.assertFalse(journal.exists())
+        self.assertFalse(journal.with_suffix('.checkpoint.json').exists())
 
     def test_catalog_visibility_revisions_and_restart(self) -> None:
         '''核对共享定义、不同步骤的模型请求、同名注册撤销和恢复时的 Worker 身份。'''
@@ -46,8 +66,6 @@ class SharedToolsTest(TestCase):
         self.assertIs(self.quote.engine, third.engine)
         self.assertNotIn('write_file', snapshots[0].schemas())
         self.assertNotIn('state', snapshots[0].schemas()['skill']['properties'])
-        with self.assertRaisesRegex(ValueError, 'WORKER_SCOPE'):
-            self.host.snapshot()
         with self.assertRaisesRegex(ValueError, 'TOOL_SNAPSHOT_OWNER'):
             self.host.execute_tool_calls([], state=self.notes, snapshot=snapshots[0])
         with self.assertRaisesRegex(ValueError, 'Duplicate tool name'):
@@ -94,7 +112,7 @@ class SharedToolsTest(TestCase):
         self.assertIn('skill', self.host.snapshot(state=self.notes).schemas())
         self.host.close()
         self.host.close()
-        restarted = ToolAdapter(shared=True)
+        restarted = ToolAdapter()
         self.addCleanup(restarted.close)
         scope = restarted.open_worker('报价-1')
         scope.register_skills([skill])
@@ -226,15 +244,6 @@ class SharedToolsTest(TestCase):
         self.assertFalse(sessions[0].closed)
         self.assertIn('read_file', self.host.snapshot(state=self.notes).schemas())
 
-    def test_shared_fixed_model_replay(self) -> None:
-        '''用与 v1.5 相同的输入、模型响应和权限验证完整任务。'''
-        metrics = replay_metrics(self.root, shared=True)
-        self.assertEqual(metrics['first_valid'], 3)
-        self.assertEqual(metrics['schema_corrections'], 1)
-        self.assertEqual(metrics['duplicate_starts'], 0)
-        self.assertEqual(metrics['requests'], 6)
-        self.assertEqual(metrics['tasks_completed'], 1)
-
     def test_cancel_during_sandbox_preparation_and_rebind(self) -> None:
         '''准备后撤销本代或取消回合，确认依赖调用零执行且相邻 Worker 继续运行。'''
         original = _Binding(self.root, self.quote.worker_id)
@@ -348,7 +357,7 @@ class SharedToolsTest(TestCase):
 
     def test_cleanup_keeps_original_result(self) -> None:
         '''执行后清理出错时保留成功回执，宿主显式报告该 Worker 收尾待核实。'''
-        host = ToolAdapter(shared=True, functions=[echo])
+        host = ToolAdapter(functions=[echo])
         worker = host.open_worker('清理测试')
 
         @contextmanager

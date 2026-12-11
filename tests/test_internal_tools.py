@@ -21,18 +21,19 @@ class BuiltinToolsTest(TestCase):
     def setUp(self) -> None:
         '''创建与 Worker 一致的适配器。示例：self.call("view_image", path=path)。'''
         self.adapter = ToolAdapter()
-        self.adapter.extensions.add(PurposeExtension())
+        self.state = self.adapter.open_worker("内置工具")
+        self.state.extensions.add(PurposeExtension())
         self.addCleanup(self.adapter.close)
 
     def call(self, name: str, **fields: object) -> dict[str, object]:
         '''校验并执行一个本地工具。示例：self.call("view_image", path=path) 返回截图引用。'''
         call = ToolCall("local", name, {"purpose": "验证本地工具", **fields})
-        result, = self.adapter.execute_tool_calls([call])
+        result, = self.adapter.execute_tool_calls([call], state=self.state)
         return result.content
 
     def test_schema_and_permissions(self) -> None:
         '''校验普通和严格调用，以及独立停用。示例：停用 view_image 后仍发布 skill。'''
-        snapshot = self.adapter.snapshot()
+        snapshot = self.adapter.snapshot(state=self.state)
         name = "view_image"
         args = {"path": "/workspace/evidence/screenshots/a.png", "purpose": "查看截图"}
         spec = next(spec for spec in snapshot.specs if spec.name == name)
@@ -41,11 +42,11 @@ class BuiltinToolsTest(TestCase):
         wire_args = encode_arguments(args, schema)
         Draft7Validator(_compile(schema, schema)).validate(wire_args)
         self.assertEqual(decode_arguments(wire_args, schema), args)
-        self.adapter.configure_plugins({"builtin." + name: False})
+        self.state.configure_plugins({"builtin." + name: False})
         call = ToolCall("stale", name, args)
-        rejected, = self.adapter.execute_tool_calls([call], snapshot=snapshot)
+        rejected, = self.adapter.execute_tool_calls([call], state=self.state, snapshot=snapshot)
         self.assertFalse(rejected.content["success"])
-        self.assertIn("skill", [tool.name for tool in self.adapter.snapshot().specs])
+        self.assertIn("skill", [tool.name for tool in self.adapter.snapshot(state=self.state).specs])
 
     def test_view_image(self) -> None:
         '''执行真实工具并验证下一次模型请求收到图片。示例：用临时 PNG 检查消息和访问边界。'''
@@ -54,10 +55,10 @@ class BuiltinToolsTest(TestCase):
         self.assertEqual(unbound["error"]["code"], "IMAGE_CONTEXT_NOT_BOUND")
         with TemporaryDirectory() as temporary:
             directory = Path(temporary)
-            self.adapter.context_directory = directory
+            self.state.context_directory = directory
             unavailable = self.call("view_image", path=path)
             self.assertEqual(unavailable["error"]["code"], "IMAGE_INPUT_UNAVAILABLE")
-            self.adapter.image_inputs_enabled = True
+            self.state.image_inputs_enabled = True
             folder = directory / "screenshots"
             folder.mkdir()
             self.assertEqual(self.call("view_image", path=path)["error"]["code"], "IMAGE_NOT_FOUND")
@@ -87,7 +88,7 @@ class BuiltinToolsTest(TestCase):
 
     def test_skill_purpose_schema(self) -> None:
         '''检查 Worker 的技能参数。例如目录查询须提供非空 purpose，并能经严格模式往返。'''
-        snapshot = self.adapter.snapshot()
+        snapshot = self.adapter.snapshot(state=self.state)
         skill = next(spec for spec in snapshot.specs if spec.name == "skill")
         schema = skill.model_schema()["function"]["parameters"]
         arguments = {"query": "list all", "purpose": "检查技能目录"}

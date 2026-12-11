@@ -89,13 +89,12 @@ def lifecycle_scope(function: Callable[..., AssistantMessage]) -> Callable[..., 
         output_path = cast(str | Path | None, kwargs.get('output_path'))
         with ExitStack() as stack:
             state = loop.tool_state
-            if getattr(loop.tool_adapter, 'shared', False):
-                if output_path is not None:
-                    loop.tool_adapter.bind_history(state, Path(output_path))
-                if loop.managed_run is None:
-                    stack.enter_context(state.turn(loop.request_cancel))
-                elif loop.managed_run != state.run_id:
-                    raise RuntimeError('WORKER_TURN_UNAVAILABLE')
+            if output_path is not None:
+                loop.tool_adapter.bind_history(state, Path(output_path))
+            if loop.managed_run is None:
+                stack.enter_context(state.turn(loop.request_cancel))
+            elif loop.managed_run != state.run_id:
+                raise RuntimeError('WORKER_TURN_UNAVAILABLE')
             stack.enter_context(turn)
             path = stack.enter_context(loop.lifecycle.scope(loop, prompt, output_path))
             if path is not None:

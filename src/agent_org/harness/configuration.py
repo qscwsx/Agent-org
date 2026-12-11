@@ -32,12 +32,10 @@ SCREENSHOT_MAX_REQUEST_IMAGES: int | None = 50
 # 既有协议适配器由对应供应商限制一次请求的图片数量。
 PROTOCOL_MAX_REQUEST_IMAGES: int | None = None
 
-# 同名工具连续被拒绝的轮数，以及不同工具注册方式的默认并发数。
+# 同名工具连续被拒绝的轮数，以及普通工具与控制调用的默认并发数。
 TOOL_FORMAT_RETRY_LIMIT = 3
 PLUGIN_TOOL_WORKERS = 3
-EXPLICIT_TOOL_WORKERS = 1
 CONTROL_TOOL_WORKERS = 2
-EXECUTION_MAX_ACTIVE = 3
 # 文件观测表的每会话容量（条）；达到上限后按最近使用顺序回收。
 FILE_OBSERVATION_MAX_ENTRIES_PER_SESSION: int = 4096
 # 文件读取的默认页、单页字节上限，以及等待文件锁时检查取消的秒数。

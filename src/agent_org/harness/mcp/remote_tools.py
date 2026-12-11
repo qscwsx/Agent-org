@@ -66,7 +66,7 @@ def _fields(node: dict, root: dict, path: str, refs: tuple[str, ...] = ()) -> di
     return result
 
 
-def describe_remote(server: str, tool: types.Tool, *, shared: bool = True) -> RemoteTool:
+def describe_remote(server: str, tool: types.Tool) -> RemoteTool:
     '''保留上游身份及诊断，名称冲突由目录统一处理。示例：describe_remote("quotes", tool)。'''
     name = TOOL_PREFIX + server + "__" + re.sub(r"[^A-Za-z0-9_-]", "_", tool.name)
     issue: str | None = None
@@ -81,7 +81,7 @@ def describe_remote(server: str, tool: types.Tool, *, shared: bool = True) -> Re
         if "purpose" in schema.get("properties", {}) or "purpose" in schema.get("required", []):
             raise ValueError("上游 purpose 与会话扩展字段冲突")
         reserved = RUNTIME_FIELDS.intersection(schema.get("properties", {}))
-        if shared and reserved:
+        if reserved:
             raise ValueError("上游字段与宿主调用数据冲突：" + "、".join(sorted(reserved)))
     except (SchemaError, ValueError) as exc:
         issue = "输入 Schema 无效" if isinstance(exc, SchemaError) else str(exc)

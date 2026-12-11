@@ -17,18 +17,18 @@ if TYPE_CHECKING:
 class ContextTurn:
     '''宿主传入的一轮上下文；策略不得从模型文本推导授权。
 
-    示例：ContextTurn(history, adapter, cancel.is_set, on_event=emit)。
+    示例：ContextTurn(history, adapter, cancel.is_set, state, on_event=emit)。
     segment_id 是调用方拥有的分段标识；核心不解释其业务含义。
     '''
 
     history: MessageHistory
     adapter: ToolAdapter
     cancelled: Callable[[], bool]
+    tool_state: WorkerToolState
     previous_usage: Mapping[str, object] | None = None
     segment_id: str | None = None
     authorization: Mapping[str, object] | None = None
     on_event: Callable[[dict[str, object]], None] | None = None
-    tool_state: WorkerToolState | None = None
 
 
 class ContextPolicy(Protocol):
