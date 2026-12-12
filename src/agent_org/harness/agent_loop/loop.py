@@ -3,14 +3,14 @@ from __future__ import annotations
 
 from ..tools.presentation import PurposeExtension
 from ..tools.documentation import PROMPT_MARKER, strict_tool_examples
-from ..tools.validation import RUNTIME_FIELDS, validate_call, FormatRecovery, ToolFormatRecoveryExhausted
+from ..tools.validation import FormatRecovery, ToolFormatRecoveryExhausted
 
 import json
 from collections.abc import Callable, Collection
 from contextlib import ExitStack
 from time import monotonic, time
 from threading import Event, Lock
-from dataclasses import asdict
+from copy import deepcopy
 
 import httpx
 import openai
@@ -27,14 +27,14 @@ from ..context.messages import (
     AssistantMessage,
     SystemMessage,
     ToolCall,
-    ToolMessage,
     UserMessage,
 )
 from ..model.base import ModelAdapter
 from ..model import stream_policy
 from ..model.stream_policy import IncompleteModelResponse, StreamRetriesExhausted
 from ..model.context_usage import usage_snapshot, ContextWindowFull
-from ..tools.adapter import ToolAdapter, WorkerToolState, diagnostic_arguments
+from ..tools.adapter import ToolAdapter, WorkerToolState
+from ..tools.dispatcher import diagnostic_arguments
 from .lifecycle import AgentLifecycle, lifecycle_scope
 
 
@@ -243,7 +243,6 @@ class AgentLoop:
                 bind_snapshot(tool_snapshot.model_tools())
             else:
                 self.model.bind_tools(tool_snapshot.functions)
-            call_schemas = tool_snapshot.schemas()
             self.lifecycle.before_request(history, self.output_path, self.model)
             strict = bool(getattr(self.model, 'strict_tools', False))
             instructions = tool_snapshot.instructions(strict=strict)
@@ -533,33 +532,34 @@ class AgentLoop:
             if self._is_cancelled():
                 return self._interrupted(history)
             started = monotonic()
-            executable_calls = []
-            rejected = {}
+            # 模型协议只负责规范化；通用批次入口统一校验，并把格式错误与运行失败区分开。
+            calls: list[ToolCall] = []
+            normalize = getattr(self.model, 'normalize_tool_arguments', None)
             for raw_call in assistant_message.tool_calls:
-                # Keep the provider reply intact in history. Only the execution
-                # view removes optional nulls / decodes declared JSON fields.
-                normalize = getattr(self.model, 'normalize_tool_arguments', None)
-                call = (ToolCall(raw_call.id, raw_call.name, normalize(raw_call.name, raw_call.arguments))
-                        if normalize else raw_call)
-                failure = validate_call(
-                    call, call_schemas.get(call.name),
-                    reserved=RUNTIME_FIELDS,
+                call = (
+                    ToolCall(raw_call.id, raw_call.name, normalize(raw_call.name, raw_call.arguments))
+                    if normalize else raw_call
                 )
-                purpose = None
-                if isinstance(call.arguments, dict):
-                    value = call.arguments.get('purpose')
-                    purpose = value.strip() if isinstance(value, str) and value.strip() else None
-                if failure is not None:
-                    rejected[call.id] = ToolMessage(call.id, failure)
-                    record('tool.rejected', component='tool', level='ERROR', reason=failure['error']['message'],
-                           stage='schema_validation', turn_id=message_id,
-                           model_request_id=getattr(self.model, 'last_request_id', None),
-                           code=failure['error']['code'], issues=failure['error']['issues'],
-                           tool_call_id=call.id, name=call.name, arguments=diagnostic_arguments(call))
-                else:
-                    executable_calls.append(call)
-                self._emit("tool_start", id=call.id, name=call.name,
-                           arguments=diagnostic_arguments(call), purpose=purpose)
+                calls.append(call)
+                value = call.arguments.get('purpose') if isinstance(call.arguments, dict) else None
+                purpose = value.strip() if isinstance(value, str) and value.strip() else None
+                self._emit(
+                    'tool_start', id=call.id, name=call.name,
+                    arguments=diagnostic_arguments(call), purpose=purpose,
+                )
+            invalid_ids: set[str] = set()
+            token = strict_tool_examples.set(strict)
+            try:
+                with self.tool_adapter.before_tool_batch(
+                    calls, state=self.tool_state, snapshot=tool_snapshot,
+                    cancelled=self._is_cancelled, invalid_ids=invalid_ids,
+                ) as dispatch:
+                    tool_messages = dispatch()
+            finally:
+                strict_tool_examples.reset(token)
+            rejected = {
+                m.tool_call_id: m for m in tool_messages if m.tool_call_id in invalid_ids
+            }
             exhausted = format_recovery.observe(assistant_message.tool_calls, rejected)
             if rejected:
                 record('tool.format_recovery', component='tool', level='WARNING',
@@ -567,37 +567,26 @@ class AgentLoop:
                        turn_id=message_id, counts=dict(format_recovery.counts),
                        limit=format_recovery.limit, exhausted=exhausted,
                        tool_call_ids=list(rejected))
-            # Skill 正文随工具结果交付，示例使用发起这批调用的模型格式。
-            token = strict_tool_examples.set(strict)
-            try:
-                if executable_calls:
-                    with self.tool_adapter.before_tool_batch(
-                        executable_calls, state=self.tool_state, snapshot=tool_snapshot,
-                        cancelled=self._is_cancelled,
-                    ) as dispatch:
-                        executed = dispatch()
-                else:
-                    executed = []
-            finally:
-                strict_tool_examples.reset(token)
-            results_by_id = {message.tool_call_id: message for message in executed}
-            results_by_id.update(rejected)
-            tool_messages = [results_by_id[call.id] for call in assistant_message.tool_calls]
             after_batch = getattr(self.lifecycle, 'after_tool_batch', None)
             if after_batch is None:
                 after_batch = self.lifecycle.decorate_results
             after_batch(tool_messages)
-            for tool_message in tool_messages:
-                changes = tool_message.content.pop('file_changes', None) if isinstance(tool_message.content, dict) else None
-                self._emit("tool_end", id=tool_message.tool_call_id,
-                           output=tool_message.content, elapsed=round(monotonic() - started, 2), **({"changes": changes} if changes is not None else {}))
-                history.append(tool_message)
-                history.append_jsonl(
-                    self.output_path,
-                    tool_message,
-                )
+            # 工具执行已结束。整批回执先持久化，界面断连不能改变工具的结算状态。
+            changes_by_id: dict[str, object] = {}
+            for message in tool_messages:
+                if isinstance(message.content, dict) and 'file_changes' in message.content:
+                    changes_by_id[message.tool_call_id] = message.content.pop('file_changes')
+                history.append(message)
+                history.append_jsonl(self.output_path, message)
             if sandbox is not None:
                 sandbox.ledger.finish_batch([message.tool_call_id for message in tool_messages])
+            for message in tool_messages:
+                changes = changes_by_id.get(message.tool_call_id)
+                self._emit(
+                    'tool_end', id=message.tool_call_id, output=deepcopy(message.content),
+                    elapsed=round(monotonic() - started, 2),
+                    **({'changes': changes} if changes is not None else {}),
+                )
             if exhausted:
                 message = ('工具参数格式连续错误，已停止本次运行以避免重复调用：' + '、'.join(exhausted)
                            + f'（连续 {format_recovery.limit} 轮）。工具结果和错误路径已保留，可修正后继续。')

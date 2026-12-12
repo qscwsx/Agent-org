@@ -316,7 +316,7 @@ class ToolPluginSession:
                     handles[identifier] = owned.pop_all().close
                     stack.callback(handles[identifier])
             # 全部插件到位后核对说明与依赖，失败时撤销整次装配。
-            adapter._build_snapshot(worker)
+            worker.validate_catalog()
             with self._lock:
                 self._attachments[key] = {**existing, **handles}
             def detach():

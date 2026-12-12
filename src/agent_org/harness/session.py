@@ -57,6 +57,9 @@ class ConversationSession:
         self._maintenance_cancel: Event | None = None
         self._tool_state: WorkerToolState | None = None
         self._worker_id: str | None = None
+        # 新实例只能写空记录。恢复实例必须先核对自己读到的日志尾和检查点版本。
+        self._loaded_version: tuple[int, int, int] = (0, 0, 0)
+        self._saved_owner: tuple[str | None, str | None] = (None, None)
         self._sandbox_agent: str | None = None
         self._sandbox_task: tuple[str, str] | None = None
 
@@ -68,7 +71,9 @@ class ConversationSession:
         '''从检查点恢复，可显式关联已核实的沙箱。示例：restore(prompt, path, adapter=adapter, state=state)。'''
         session = cls(system_prompt, output_path)
         try:
+            session._loaded_version = session._record_version()
             messages, saved = load_records(session.output_path)
+            session._require_current()
             session.history.messages = messages
             session.active_skills = set(saved.get('active_skills', []))
             # 检查点已有激活集合，只用尚未写入检查点的工具结果补全崩溃前的读取。
@@ -90,8 +95,10 @@ class ConversationSession:
                 project, task = saved['sandbox_task']
                 session._sandbox_task = (project, task)
             session._worker_id = saved.get('worker_id')
+            session._saved_owner = (session._worker_id, session._sandbox_agent)
             if adapter is not None:
                 session._tool_state = session._select_worker(adapter, state)
+                session._tool_state.bind_history(session.output_path)
             elif state is not None:
                 raise ValueError('WORKER_ADAPTER_REQUIRED')
             session._settle_tool_results(session._tool_state, defer_sandbox=adapter is None)
@@ -108,7 +115,6 @@ class ConversationSession:
             raise SessionStateError('会话记录属于另一个 Worker')
         if self._sandbox_agent is not None:
             self._require_binding(selected)
-        adapter.bind_history(selected, self.output_path)
         self._worker_id = selected.worker_id
         return selected
 
@@ -164,6 +170,7 @@ class ConversationSession:
             cancelled = lambda: cancel.is_set() or local.is_set()
             if cancelled():
                 raise InterruptedError('CONTEXT_CANCELLED')
+            self._require_current()
             result = operation(cancelled)
             try:
                 self.checkpoint('ready')
@@ -225,7 +232,27 @@ class ConversationSession:
         settle()
         self.history.messages[:] = repaired
 
-    def checkpoint(self, status):
+    def _record_version(self) -> tuple[int, int, int]:
+        '''记录日志尾与原子替换的检查点身份。例如恢复前后比较 _record_version()。'''
+        size = self.output_path.stat().st_size if self.output_path.exists() else 0
+        try:
+            info = self.output_path.with_suffix('.checkpoint.json').stat()
+        except FileNotFoundError:
+            return (size, 0, 0)
+        return (size, info.st_ino, info.st_mtime_ns)
+
+    def _require_current(self) -> None:
+        '''在取得回合所有权后检查旧实例。例如调用 _require_current() 防止旧历史覆盖新进度。'''
+        if self._loaded_version != self._record_version():
+            raise SessionStateError('会话已有更新，请从最新检查点重新恢复。')
+
+    def checkpoint(self, status: str) -> None:
+        '''手动保存当前会话。例如 session.checkpoint('ready') 拒绝旧实例覆盖较新记录。'''
+        self._require_current()
+        self._save_checkpoint(status)
+
+    def _save_checkpoint(self, status: str) -> None:
+        '''持有回合写入权时原子保存。例如 _save_checkpoint('running') 先登记首轮归属。'''
         path = self.output_path.with_suffix('.checkpoint.json')
         path.parent.mkdir(parents=True, exist_ok=True)
         data = {"version": 1, "status": status, "active_skills": sorted(self.active_skills), "usage": self.usage,
@@ -240,6 +267,8 @@ class ConversationSession:
         pending = path.with_suffix('.pending')
         pending.write_text(json.dumps(data, ensure_ascii=False, default=str), encoding='utf-8')
         pending.replace(path)
+        self._loaded_version = self._record_version()
+        self._saved_owner = (self._worker_id, self._sandbox_agent)
 
     def run(
         self,
@@ -267,6 +296,9 @@ class ConversationSession:
             state = self._select_worker(adapter, state)
             # 只有取得回合所有权的一方可以保存检查点，包括异常退出时的检查点。
             context_scope.enter_context(state.turn(self.request_cancel))
+            # 旧实例在进入模型或工具之前退出，且不能触发收尾检查点。
+            self._require_current()
+            state.bind_history(self.output_path)
             self._tool_state = state
         except BaseException:
             context_scope.close()
@@ -287,6 +319,9 @@ class ConversationSession:
                     raise SessionStateError('上下文插件资源已关闭或清理失败')
                 self.context_binding.context.cancel.clear()
             self._settle_tool_results(state)
+            if self._saved_owner != (self._worker_id, self._sandbox_agent):
+                # 第一条用户消息之前保留归属。无身份的旧检查点首次续聊时一并升级。
+                self._save_checkpoint('running')
             # 只保留宿主公开的只读事实出口，维护操作无需重建工具或访问任务内部对象。
             self.context_facts = state.context_facts
             capabilities = getattr(model, 'capabilities', None)
@@ -345,8 +380,9 @@ class ConversationSession:
                         self._pending_tools.add(event['id'])
                     elif event['type'] == 'tool_end':
                         self._pending_tools.discard(event['id'])
-                    if on_event:
-                        on_event({**event, **({'id': f'{prefix}:{event["id"]}'} if 'id' in event else {})})
+                # 外部回调可能同步发起取消，不能持有该回调会再次获取的锁。
+                if on_event:
+                    on_event({**event, **({'id': f'{prefix}:{event["id"]}'} if 'id' in event else {})})
 
             loop = AgentLoop(model, system_prompt, adapter, state=state, on_event=emit,
                              select_tools=select_tools,
@@ -373,7 +409,7 @@ class ConversationSession:
                     self.active_skills = set(state.active_skill_ids)
                 self._settle_tool_results(state)
                 try:
-                    self.checkpoint(status)
+                    self._save_checkpoint(status)
                 except Exception as exc:
                     raise SessionStateError('会话状态保存失败，已停止续接，请检查日志和磁盘空间。') from exc
             finally:

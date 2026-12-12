@@ -1,0 +1,260 @@
+'''用隔离目录和固定回放核对职责迁移。示例 python -m unittest test_tool_scope。'''
+
+from __future__ import annotations
+
+from contextlib import contextmanager
+from collections.abc import Iterator
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Event
+from unittest import TestCase
+from unittest.mock import patch
+
+from agent_org.harness.context.messages import ToolCall, ToolMessage, UserMessage
+from agent_org.harness.session import ConversationSession, SessionStateError
+from agent_org.harness.tools.adapter import ToolAdapter
+from agent_org.harness.tools.batch import BatchInput
+from agent_org.harness.tools.contracts import SkillSpec, ToolSpec
+from agent_org.harness.tools.plugins import (
+    ToolContribution,
+    ToolPluginContext,
+    ToolPluginManifest,
+    ToolPluginRegistration,
+    ToolPluginRegistry,
+    ToolPluginSession,
+)
+from agent_org.harness.tools.validation import validate_call
+from test_shared_tools import echo
+from test_skill_delivery import SkillReplay
+
+
+class ToolScopeTest(TestCase):
+    '''各用例独占宿主与记录。例如 test_explicit_scope 用同一个调用号检验隔离。'''
+
+    def setUp(self) -> None:
+        '''创建报价作用域。例如 self.worker.scope 供新旧入口交替使用。'''
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.path: Path = Path(directory.name) / '会话.jsonl'
+        self.host: ToolAdapter = ToolAdapter()
+        self.addCleanup(self.host.close)
+        self.worker = self.host.open_worker('报价')
+        self.scope = self.worker.scope
+
+    def test_explicit_scope(self) -> None:
+        '''新旧入口共享相同作用域，错用快照或双重指定作用域时应拒绝。'''
+        other = self.host.open_scope('纪要')
+        remove = self.host.register_tools([echo], scope=self.scope)
+        call = ToolCall('相同编号', 'echo', {'value': '含税'})
+        snapshot = self.host.snapshot(scope=self.scope, selection=['echo'])
+        (result,) = self.host.execute_tool_calls([call], state=self.worker, snapshot=snapshot)
+        self.assertEqual(result.content, '含税')
+        self.assertNotIn('echo', self.host.snapshot(scope=other).schemas())
+        with self.assertRaisesRegex(ValueError, 'TOOL_SNAPSHOT_OWNER_MISMATCH'):
+            self.host.execute_tool_calls([call], scope=other, snapshot=snapshot)
+        with self.assertRaises(TypeError):
+            self.host.snapshot(state=self.worker, scope=other)
+        remove()
+        self.host.register_tools([echo], scope=self.scope)
+        (stale,) = self.host.execute_tool_calls([call], scope=self.scope, snapshot=snapshot)
+        self.assertFalse(stale.content['success'])
+        self.host.close_scope(other)
+        with self.assertRaisesRegex(ValueError, 'WORKER_SCOPE'):
+            self.host.snapshot(scope=other)
+        self.assertIn('echo', self.host.snapshot(scope=self.scope).schemas())
+
+    def test_selection_and_permanent_limit(self) -> None:
+        '''只选一步不能改变长期范围。替换定义后也要遵守宿主已收紧的范围。'''
+        spec = ToolSpec('remote.echo', echo)
+        self.host.replace_tool_set([], [spec], scope=self.scope)
+        selected = self.host.snapshot(scope=self.scope, selection=['echo'])
+        self.assertEqual(set(selected.schemas()), {'echo'})
+        self.assertIn('skill', self.host.snapshot(scope=self.scope).schemas())
+        self.worker.restrict_tools(['skill'])
+        self.host.replace_tool_set([spec], [spec], scope=self.scope)
+        limited = self.host.snapshot(scope=self.scope, selection=['echo'])
+        self.assertEqual(limited.schemas(), {})
+
+    def test_switches_do_not_activate_skills(self) -> None:
+        '''兼容开关不覆盖插件选择，关闭加载器后只允许宿主显式预加载。'''
+        self.worker.register_skills([SkillSpec('tax', '报价口径', '核对税率', (echo,))])
+        self.worker.configure_plugins({'builtin.view_image': False, 'builtin.skills': False})
+        self.assertEqual(self.worker.active_skill_ids, set())
+        self.assertEqual(self.host.snapshot(scope=self.scope).schemas(), {})
+        self.worker.configure_tools({'echo': False})
+        self.assertEqual(self.host.snapshot(scope=self.scope).schemas(), {})
+        self.worker.configure_tools({'echo': True})
+        self.worker.on_skill_read('tax')
+        self.assertEqual(set(self.host.snapshot(scope=self.scope).schemas()), {'echo'})
+
+    def test_catalog_preview_and_rollback(self) -> None:
+        '''缺依赖时回滚并保留原步骤。合法的目录试算也不能使已发出的快照失效。'''
+        spec = ToolSpec('host.echo', echo, requires_tools=('view_image',))
+        self.worker.register_tools([spec])
+        with self.worker.turn(lambda: None):
+            old = self.host.snapshot(scope=self.scope)
+            with self.assertRaisesRegex(ValueError, 'TOOL_DEPENDENCY_MISSING'):
+                self.worker.configure_plugins({'builtin.view_image': False})
+            self.assertIn('view_image', self.worker.validate_catalog().schemas())
+            self.assertEqual(old.step_id, self.scope.step_id)
+            self.assertEqual(old.revision, self.scope.revision)
+            call = ToolCall('原调用', 'echo', {'value': '保留'})
+            (result,) = self.host.execute_tool_calls([call], scope=self.scope, snapshot=old)
+            self.assertEqual(result.content, '保留')
+
+    def test_plugin_session(self) -> None:
+        '''插件会话负责装配和撤销。示例，卸载后已发出的快照不能调用已卸载的函数。'''
+
+        def create(context: ToolPluginContext, config: dict[str, object]) -> ToolContribution:
+            '''模拟插件工厂。例如 create(context, {}) 返回单个回显工具。'''
+            return ToolContribution(tools=(echo,))
+
+        registry = ToolPluginRegistry()
+        manifest = ToolPluginManifest('quote.echo', '回显', '回显报价内容')
+        registry.register(ToolPluginRegistration(manifest, create))
+        plugins = ToolPluginSession(registry)
+        self.addCleanup(plugins.close)
+        with plugins.mount([{'id': manifest.id}], {}):
+            detach = plugins.attach(self.host, state=self.worker)
+            snapshot = self.host.snapshot(scope=self.scope)
+            self.assertIn('echo', snapshot.schemas())
+            detach()
+            self.assertNotIn('echo', self.host.snapshot(scope=self.scope).schemas())
+            (result,) = self.host.execute_tool_calls(
+                [ToolCall('旧', 'echo', {'value': '未执行'})],
+                scope=self.scope,
+                snapshot=snapshot,
+            )
+            self.assertFalse(result.content['success'])
+
+    def test_directory_skill(self) -> None:
+        '''读取临时目录 Skill。示例，报价激活后仍应与纪要的激活状态相互独立。'''
+        folder = self.path.parent / 'skills' / 'quote'
+        folder.mkdir(parents=True)
+        manifest = {
+            'id': 'quote',
+            'name': '报价',
+            'description': '核对税率',
+            'skill': 'guide.md',
+        }
+        (folder / 'plugin.json').write_text(json.dumps(manifest), encoding='utf-8')
+        (folder / 'guide.md').write_text('按含税价核对。', encoding='utf-8')
+        host = ToolAdapter(skills_directory=folder.parent)
+        self.addCleanup(host.close)
+        quote = host.open_worker('报价')
+        notes = host.open_worker('纪要')
+        self.assertEqual(quote.read_skill('quote'), '按含税价核对。')
+        self.assertEqual(quote.active_skill_ids, {'quote'})
+        self.assertFalse(notes.active_skill_ids)
+
+    def test_single_validation_and_format_recovery(self) -> None:
+        '''同一合法调用只做一次格式校验，缺参不进入前置钩子，下一步可纠错。'''
+        prepared: list[str] = []
+
+        @contextmanager
+        def prepare(batch: BatchInput) -> Iterator[None]:
+            '''记录钩子收到的原始编号。例如 prepare(batch) 只看到合法调用。'''
+            prepared.extend(call.id for call in batch.calls)
+            yield
+
+        self.worker.register_tools([echo])
+        self.scope.add_batch_hook(['host.echo'], prepare)
+        replay = SkillReplay(
+            [
+                ToolCall('缺参', 'echo', {'purpose': '核实'}),
+                ToolCall('纠正', 'echo', {'purpose': '核实', 'value': '含税'}),
+                None,
+            ]
+        )
+        session = ConversationSession('报价', self.path)
+        with patch('agent_org.harness.tools.adapter.validate_call', wraps=validate_call) as check:
+            session.run(
+                '开始', model=replay, adapter=self.host, state=self.worker, cancel_event=Event()
+            )
+        self.assertEqual(check.call_count, 2)
+        self.assertEqual(prepared, ['纠正'])
+        error = replay.requests[1][-1]['content']['error']
+        self.assertEqual(error['recovery']['rejected_rounds'], 1)
+        self.assertEqual(replay.requests[2][-1]['content'], '含税')
+
+    def test_history_owner_before_first_reply(self) -> None:
+        '''第一条模型回复前检查归属。例如运行期间捕获的历史不能交给纪要 Worker。'''
+        seen: list[str] = []
+
+        def inspect(event: dict[str, object]) -> None:
+            '''在首次模型事件读取已持久化的 Worker 身份。'''
+            if not seen and self.path.exists():
+                checkpoint = self.path.with_suffix('.checkpoint.json')
+                saved = json.loads(checkpoint.read_text(encoding='utf-8'))
+                seen.append(saved['worker_id'])
+                self.assertEqual(saved['status'], 'running')
+                restarted = ToolAdapter()
+                self.addCleanup(restarted.close)
+                with self.assertRaises(SessionStateError):
+                    ConversationSession.restore(
+                        '纪要',
+                        self.path,
+                        adapter=restarted,
+                        state=restarted.open_worker('纪要'),
+                    )
+
+        ConversationSession('报价', self.path).run(
+            '报价专用',
+            model=SkillReplay([None]),
+            adapter=self.host,
+            state=self.worker,
+            cancel_event=Event(),
+            on_event=inspect,
+        )
+        self.assertEqual(seen, ['报价'])
+
+    def test_stale_session_cannot_commit(self) -> None:
+        '''同一路径两个实例顺序写入。第二个实例应在模型请求之前发现进度过期。'''
+        session = ConversationSession('报价', self.path)
+        session.run(
+            '第一轮',
+            model=SkillReplay([None]),
+            adapter=self.host,
+            state=self.worker,
+            cancel_event=Event(),
+        )
+        old = ConversationSession.restore('报价', self.path, adapter=self.host, state=self.worker)
+        session.run('第二轮', model=SkillReplay([None]), adapter=self.host, cancel_event=Event())
+        replay = SkillReplay([None])
+        with self.assertRaises(SessionStateError):
+            old.run('第三轮', model=replay, adapter=self.host, cancel_event=Event())
+        self.assertEqual(replay.requests, [])
+        restored = ConversationSession.restore('报价', self.path)
+        inputs = [m.content for m in restored.history if isinstance(m, UserMessage)]
+        self.assertEqual(inputs, ['第一轮', '第二轮'])
+
+    def test_result_before_notification(self) -> None:
+        '''模拟界面断连，成功回执仍须原样保存，监听器持有的副本不能修改历史。'''
+
+        def submit() -> dict[str, str]:
+            '''模拟正常提交。例如 submit() 返回本地回执。'''
+            return {'receipt': 'ok'}
+
+        def disconnect(event: dict[str, object]) -> None:
+            '''模拟界面修改自己的数据并在 tool_end 抛错。'''
+            if event['type'] == 'tool_end':
+                output = event['output']
+                assert isinstance(output, dict)
+                output.clear()
+                raise ConnectionError('界面断开')
+
+        self.worker.register_tools([submit])
+        replay = SkillReplay([ToolCall('已提交', 'submit', {'purpose': '模拟提交'}), None])
+        with self.assertRaises(ConnectionError):
+            ConversationSession('报价', self.path).run(
+                '提交',
+                model=replay,
+                adapter=self.host,
+                state=self.worker,
+                cancel_event=Event(),
+                on_event=disconnect,
+            )
+        restored = ConversationSession.restore('报价', self.path)
+        receipts = [m.content for m in restored.history if isinstance(m, ToolMessage)]
+        self.assertEqual(receipts, [{'receipt': 'ok'}])

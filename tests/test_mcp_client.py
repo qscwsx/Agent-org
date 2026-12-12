@@ -188,7 +188,7 @@ class ClientTest(unittest.TestCase):
         self.assertEqual([s.name for s in self.adapter.snapshot(state=self.state).specs], ["skill"])
 
     def test_restored_worker_queries_original_receipt(self) -> None:
-        '''模拟服务写入一次后断线，记录落盘前中断 Worker，再按原业务编号查询。'''
+        '''模拟服务写入一次后断线，收到结果通知时中断 Worker，再按原业务编号查询。'''
         from test_sandbox_harness import _Replay
 
         with TemporaryDirectory() as temporary:
@@ -203,13 +203,13 @@ class ClientTest(unittest.TestCase):
             send = ToolCall('原调用', 'mcp__quotes__disconnect', {'purpose': '发送测试纪要'})
 
             def interrupt(event: dict[str, object]) -> None:
-                '''在结果写入历史之前中断，检查客户端观察到的断联原因。'''
+                '''在结果写入历史之后中断，检查客户端观察到的断联原因。'''
                 if event['type'] == 'tool_end':
                     self.assertEqual(event['output']['outcome'], 'unknown')
                     self.assertIn('断开', event['output']['error']['message'])
-                    raise InterruptedError('模拟回执落盘前中断')
+                    raise InterruptedError('模拟回执通知时中断')
 
-            with self.assertRaisesRegex(InterruptedError, '落盘前中断'):
+            with self.assertRaisesRegex(InterruptedError, '通知时中断'):
                 ConversationSession('核实发送', journal).run(
                     '发送', model=_Replay([send]), adapter=self.adapter, state=self.state,
                     cancel_event=Event(), on_event=interrupt,

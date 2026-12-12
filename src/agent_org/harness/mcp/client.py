@@ -296,10 +296,7 @@ class MCPServices:
         self._adapter = adapter.worker_state(state)
         self._resources = ExitStack()
         self._close_lock = Lock()
-        with self._adapter._lock:
-            if self._adapter.closed or self._adapter.mcp_services is not None:
-                raise ValueError('MCP_SERVICE_SCOPE_UNAVAILABLE')
-            self._adapter.mcp_services = self
+        self._adapter.attach_mcp(self)
         try:
             self._portal = self._resources.enter_context(start_blocking_portal())
             self._bindings: dict[str, _Binding] = {}
@@ -370,6 +367,4 @@ class MCPServices:
         '''收回远端工具并释放后台线程。示例：由 adapter.close() 自动调用。'''
         with self._close_lock:
             self._resources.close()
-            with self._adapter._lock:
-                if self._adapter.mcp_services is self:
-                    self._adapter.mcp_services = None
+            self._adapter.detach_mcp(self)

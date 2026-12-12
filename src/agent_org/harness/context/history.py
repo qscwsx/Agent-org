@@ -127,3 +127,27 @@ class MessageHistory:
         index: int,
     ) -> Message:
         return self.messages[index]
+
+
+class HistoryBindings:
+    '''同一宿主内的会话路径索引。例如 index.claim(worker_id, journal)。'''
+
+    def __init__(self) -> None:
+        '''创建空索引。例如 index = HistoryBindings()。调用方持宿主锁。'''
+        self._paths: dict[str, Path] = {}
+        self._owners: dict[Path, str] = {}
+
+    def claim(self, worker_id: str, path: Path) -> None:
+        '''登记唯一归属。例如 claim('报价', journal) 可重复，换人或换路径会失败。'''
+        resolved = path.resolve()
+        if (self._paths.get(worker_id, resolved) != resolved
+                or self._owners.get(resolved, worker_id) != worker_id):
+            raise ValueError('WORKER_HISTORY_MISMATCH')
+        self._paths[worker_id] = resolved
+        self._owners[resolved] = worker_id
+
+    def release(self, worker_id: str) -> None:
+        '''待运行时完全关闭后解除活动声明。例如 release('报价')。'''
+        path = self._paths.pop(worker_id, None)
+        if path is not None:
+            del self._owners[path]

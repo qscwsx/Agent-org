@@ -2,6 +2,14 @@
 
 宿主在启动时创建一个共享工具适配器，为每个 Worker 提供稳定的执行身份、独立工具状态、系统指令、会话记录路径和模型。`ConversationSession` 持有这一段对话；每次调用 `run`，由 `AgentLoop` 驱动本轮模型请求和工具执行，直到返回助手消息、中断或失败。[会话入口](../src/agent_org/harness/session.py) · [回合循环](../src/agent_org/harness/agent_loop/loop.py)
 
+## 运行时、工具作用域与历史
+
+`adapter.open_worker(worker_id)` 返回 [WorkerRuntime](../src/agent_org/harness/runtime.py)。原有 `WorkerToolState` 类型名仍可导入。它持有插件、Skill 和服务的会话状态，`state.scope` 只维护[工具调用约束](../src/agent_org/harness/tools/scope.py)。直接使用工具时也可打开独立作用域，参见[迁移指南](工具适配器职责与迁移.md)。
+
+同一个运行域内，[历史路径索引](../src/agent_org/harness/context/history.py)为每个活跃 Worker 登记一份独占日志。首次执行前 `ConversationSession` 先保存包含归属的检查点，恢复后在取得执行权时核对日志长度和检查点版本。若提示会话已有更新，应丢弃旧实例并重新恢复。已有的无身份历史由宿主按原路径核实归属后续接。单进程检查不提供跨进程文件锁。
+
+同一批工具的结果先写入会话记录，再发出 `tool_end`。外部回调在会话锁之外接收输出副本。即使回调异常终止本轮执行，已记录的工具结果仍应按原编号恢复。
+
 ## 开始和继续一段对话
 
 下例中的 `model` 是宿主配置好的模型适配器，`journal` 是该 Worker 独占的 JSONL 文件路径。宿主应先安装[运行依赖](../src/agent_org/harness/requirements.txt)，并将项目的 `src` 加入 `PYTHONPATH`。

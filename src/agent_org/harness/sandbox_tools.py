@@ -24,7 +24,8 @@ from .tools.contracts import ToolSpec, runtime_tool
 from .tools.schema import function_to_tool
 
 if TYPE_CHECKING:
-    from agent_org.sandbox import SandboxSession
+    from agent_org.sandbox import SandboxSession, SandboxManager
+    from .tools.loading import PluginBindings
     from .agent_loop.loop import AgentLoop
     from .tools.adapter import WorkerToolState
 
@@ -55,7 +56,7 @@ def sandbox_arguments(state: WorkerToolState, binding: SandboxTools) -> dict[str
 
 
 def register_definitions(
-    state: WorkerToolState, directory: Path, resources: ExitStack,
+    state: PluginBindings, directory: Path, resources: ExitStack,
 ) -> None:
     """注册不持有会话凭证的沙箱定义。例如宿主在公共目录初始化时调用一次。"""
     entry = importlib.util.spec_from_file_location('agent_org_bound_tools', directory / 'tools.py')
@@ -77,6 +78,54 @@ def register_definitions(
         function.scheduling_barrier = True
         spec = ToolSpec.from_function(function, plugin_id=manifest.id)
         resources.callback(state.register_plugin(manifest, (spec,)))
+
+
+def mount_sandbox(
+    worker: WorkerToolState, manager: SandboxManager, *, auth: str,
+) -> SandboxTools:
+    '''按可信绑定挂载一代沙箱。例如 mount_sandbox(state, manager, auth=sid)。
+    先验证归属与在途读取，再安装批次钩子。关闭工具作用域仅解绑，沙箱会话由宿主关闭。
+    '''
+    session = manager.session(auth)
+    scope = worker.scope
+    if session.binding.agent_id != worker.worker_id:
+        raise ValueError('SANDBOX_WORKER_MISMATCH')
+    with scope._lock:
+        if scope.closed:
+            raise ValueError('TOOL_ADAPTER_CLOSED')
+        readers = {
+            spec.name for spec in scope.registry.specs()
+            if getattr(spec.function, 'uses_binding_reader', False)
+        }
+        if scope.busy(readers):
+            raise ValueError('PLUGIN_BUSY: 请在截图读取完成后更换沙箱绑定。')
+        task = (session.binding.project_id, session.binding.task_id)
+        if worker._task_key is not None and worker._task_key != task:
+            raise ValueError('SANDBOX_TASK_MISMATCH')
+        previous = worker.sandbox_tools
+        if previous is not None:
+            if not previous.session.closed:
+                raise ValueError('SANDBOX_ALREADY_BOUND')
+            previous.close()
+        bound = SandboxTools(session)
+        bound.install(worker)
+        worker.sandbox_tools = bound
+        scope.binding = bound
+        worker._task_key = task
+        if previous is None:
+            # 只登记一次，重绑后通过当前引用发出中断，避免保留旧绑定。
+            def interrupt() -> None:
+                '''回合取消时调用 interrupt()，解除当前代的等待。'''
+                if worker.sandbox_tools is not None:
+                    worker.sandbox_tools.interrupt()
+
+            def release() -> None:
+                '''运行时收尾时调用 release()，卸下当前代回调。'''
+                if worker.sandbox_tools is not None:
+                    worker.sandbox_tools.close()
+
+            worker.add_cleanup(release, interrupt=interrupt)
+        return bound
 
 
 class SandboxTools:
