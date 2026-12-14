@@ -2,6 +2,57 @@
 
 **Skill 专用目录允许存放可直接运行的 Python 脚本，不允许存放要注册给模型调用的工具实现。**
 
+以下目录以项目根目录为起点，描述计划采用的布局。当前加载方式见文末的[当前实现](#当前实现)。
+
+## 独立 Skill 目录
+
+每个独立 Skill 在 `skills/<Skill ID>/` 下至少包含一份 `SKILL.md`，其余目录按需创建。
+
+```text
+skills/
+└── excel-analysis/
+    ├── SKILL.md
+    ├── scripts/
+    │   └── analyze.py
+    ├── references/
+    │   └── 财务指标计算规则.md
+    └── assets/
+        └── 分析报告模板.xlsx
+```
+
+| 文件或目录 | 用途 |
+| --- | --- |
+| `SKILL.md` | 写明名称、简介、适用场景和操作步骤，按需引用同目录下的资源 |
+| `scripts/` | 存放模型可通过 Shell 运行的脚本 |
+| `references/` | 存放模型按需查阅的规则、接口文档等参考资料 |
+| `assets/` | 存放生成交付物时直接使用的模板、图片等素材 |
+
+## 插件目录
+
+插件放在 `plugins/<插件 ID>/` 下。插件根目录的 `plugin.json` 声明插件 ID、名称、简介、
+所含 Skill 的目录和工具入口。插件按需设置 `skills/` 和 `tools/`，两者互为同级目录。
+
+```text
+plugins/
+└── office/
+    ├── plugin.json
+    ├── skills/
+    │   ├── quotation/
+    │   │   ├── SKILL.md
+    │   │   └── assets/
+    │   │       └── 报价单模板.xlsx
+    │   └── report-review/
+    │       └── SKILL.md
+    └── tools/
+        ├── read_excel.py
+        └── write_excel.py
+```
+
+插件内的每个 Skill 沿用独立 Skill 的目录结构。上例中，报价单模板放在 `quotation/assets/` 下。
+报价单制作和报表复核共用的 `read_excel` 工具只需在 `office/tools/` 中保存一份。
+
+## 脚本与工具的存放位置
+
 判断文件放在哪里，先看模型如何调用它。
 
 | 调用方式 | 存放位置 | 示例 |
@@ -27,6 +78,7 @@
 
 ## 当前实现
 
-独立的插件启动工具尚未实现。当前项目仍支持通过 `tools/<目录>/plugin.json`
-同时声明 Skill 正文和配套工具，读取 Skill 时可激活这些工具。现有接入方式见
+当前加载器尚未按上述布局扫描根目录下的 `skills/` 和 `plugins/`，独立的插件启动工具也尚未实现。
+当前项目通过 `tools/<目录>/plugin.json` 同时声明 Skill 正文和配套工具，
+读取 Skill 时可激活这些工具。现有接入方式见
 [工具使用说明](工具使用说明.md#宿主如何扩展工具目录)。
