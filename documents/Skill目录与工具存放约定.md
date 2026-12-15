@@ -1,24 +1,89 @@
-# Skill 目录与工具存放约定
+# 内置工具、Skill 与插件的目录约定
 
-**Skill 专用目录允许存放可直接运行的 Python 脚本，不允许存放要注册给模型调用的工具实现。**
+根目录的 `tools/` 存放项目内置工具，`skills/` 存放独立 Skill，`plugins/` 存放功能扩展包。
+插件自带的工具和 Skill 随插件保存，无需复制到根目录的 `tools/` 或 `skills/`。
 
-以下目录以项目根目录为起点，描述计划采用的布局。当前加载方式见文末的[当前实现](#当前实现)。
+## 目标目录结构
+
+以下是已确定的目录布局，仅列出相关路径。独立 Skill 和插件名称用于举例。
+现有文件尚未迁移，接入当前版本时请看[当前实现](#当前实现)。
+
+```text
+Agent-org/
+│
+├── tools/                          # 项目内置工具
+│   ├── manifest.json
+│   │
+│   ├── common/
+│   │   ├── skill.py
+│   │   ├── plugin.py
+│   │   └── view_image.py
+│   │
+│   ├── filesystem/
+│   │   ├── read_file.py
+│   │   └── write_file.py
+│   │
+│   ├── shell/
+│   │   └── powershell.py
+│   │
+│   └── jobs/
+│       ├── read_job_output.py
+│       ├── write_stdin.py
+│       ├── wait_job.py
+│       ├── cancel_job.py
+│       └── list_jobs.py
+│
+├── skills/                         # 独立 Skill
+│   ├── code-review/
+│   │   ├── SKILL.md
+│   │   ├── scripts/
+│   │   ├── references/
+│   │   └── assets/
+│   │
+│   └── document-writing/
+│       └── SKILL.md
+│
+├── plugins/                        # 功能扩展包
+│   ├── office/
+│   │   ├── plugin.json
+│   │   ├── skills/
+│   │   │   ├── excel-analysis/
+│   │   │   │   └── SKILL.md
+│   │   │   └── word-writing/
+│   │   │       └── SKILL.md
+│   │   └── tools/
+│   │       ├── excel.py
+│   │       └── word.py
+│   │
+│   └── browser/
+│       ├── plugin.json
+│       ├── skills/
+│       └── tools/
+│
+└── src/
+    └── agent_org/
+        ├── harness/                # Agent 运行框架
+        └── sandbox/                # 沙箱底层实现
+```
+
+## 内置工具目录
+
+`tools/manifest.json` 是内置工具清单。工具按功能分组，执行时需要沙箱的工具也遵循同一规则。
+
+| 目录 | 存放内容 |
+| --- | --- |
+| `tools/common/` | 读取 Skill、启动插件、查看图片等通用工具 |
+| `tools/filesystem/` | 文件读写工具 |
+| `tools/shell/` | PowerShell 等命令执行工具 |
+| `tools/jobs/` | 读取作业输出、提交输入、等待、取消和列举作业的工具 |
+
+例如，`tools/shell/powershell.py` 定义模型调用的命令工具，`src/agent_org/harness/`
+负责工具注册和调用调度，`src/agent_org/sandbox/` 实现执行隔离和权限控制。
 
 ## 独立 Skill 目录
 
-每个独立 Skill 在 `skills/<Skill ID>/` 下至少包含一份 `SKILL.md`，其余目录按需创建。
-
-```text
-skills/
-└── excel-analysis/
-    ├── SKILL.md
-    ├── scripts/
-    │   └── analyze.py
-    ├── references/
-    │   └── 财务指标计算规则.md
-    └── assets/
-        └── 分析报告模板.xlsx
-```
+`tools/common/skill.py` 是读取 Skill 的内置工具。每个独立 Skill 在 `skills/<Skill ID>/` 下
+至少包含一份 `SKILL.md`，其余目录按需创建。
 
 | 文件或目录 | 用途 |
 | --- | --- |
@@ -29,39 +94,27 @@ skills/
 
 ## 插件目录
 
-插件放在 `plugins/<插件 ID>/` 下。插件根目录的 `plugin.json` 声明插件 ID、名称、简介、
-所含 Skill 的目录和工具入口。插件按需设置 `skills/` 和 `tools/`，两者互为同级目录。
+每个插件在 `plugins/<插件 ID>/` 下保存自己的 `plugin.json` 清单，
+声明插件 ID、名称、简介、所含 Skill 的目录和工具入口。
+插件按需设置同级的 `skills/` 和 `tools/`。插件内的每个 Skill 沿用独立 Skill 的目录结构。
 
-```text
-plugins/
-└── office/
-    ├── plugin.json
-    ├── skills/
-    │   ├── quotation/
-    │   │   ├── SKILL.md
-    │   │   └── assets/
-    │   │       └── 报价单模板.xlsx
-    │   └── report-review/
-    │       └── SKILL.md
-    └── tools/
-        ├── read_excel.py
-        └── write_excel.py
-```
-
-插件内的每个 Skill 沿用独立 Skill 的目录结构。上例中，报价单模板放在 `quotation/assets/` 下。
-报价单制作和报表复核共用的 `read_excel` 工具只需在 `office/tools/` 中保存一份。
+例如，Office 插件的分析报告模板可以放在 `plugins/office/skills/excel-analysis/assets/` 下。
+多个 Skill 共用的 `read_excel` 工具只需在 `plugins/office/tools/excel.py` 中实现一次。
 
 ## 脚本与工具的存放位置
 
-判断文件放在哪里，先看模型如何调用它。
+**Skill 目录允许存放可直接运行的脚本，不允许存放要注册给模型调用的工具实现。**
+这条规则同时适用于独立 Skill 和插件内的 Skill。
 
-| 调用方式 | 存放位置 | 示例 |
+| 调用方式 | 存放位置 | 文件示例 |
 | --- | --- | --- |
-| 模型通过已有的 Shell 工具运行脚本 | Skill 目录下的 `scripts/` | `python scripts/analyze.py report.xlsx` |
-| 模型按独立工具名和参数 Schema 调用函数 | 插件的工具目录或独立工具模块 | `read_excel(path="report.xlsx")` |
+| 模型通过已有的 Shell 工具运行脚本 | Skill 目录下的 `scripts/` | `skills/code-review/scripts/check.py` |
+| 模型调用项目内置工具 | 根目录 `tools/` 下对应的功能目录 | `tools/filesystem/read_file.py` |
+| 模型调用插件提供的工具 | `plugins/<插件 ID>/tools/` | `plugins/office/tools/excel.py` |
 
-以 Excel Skill 为例，`SKILL.md` 可以说明如何运行 `scripts/analyze.py`，也可以指导模型使用
-已注册的 `read_excel`。读取 Skill 时，宿主不把目录里的脚本注册成模型工具。
+例如，`excel-analysis/SKILL.md` 可以说明如何在该 Skill 目录下运行
+`python scripts/analyze.py report.xlsx`，也可以指导模型使用已注册的 `read_excel`。
+读取 Skill 时，宿主不把目录里的脚本注册成模型工具。
 
 ## 插件启动工具
 
@@ -78,7 +131,9 @@ plugins/
 
 ## 当前实现
 
-当前加载器尚未按上述布局扫描根目录下的 `skills/` 和 `plugins/`，独立的插件启动工具也尚未实现。
-当前项目通过 `tools/<目录>/plugin.json` 同时声明 Skill 正文和配套工具，
-读取 Skill 时可激活这些工具。现有接入方式见
-[工具使用说明](工具使用说明.md#宿主如何扩展工具目录)。
+当前版本仍使用[常驻工具清单](../tools/common/plugin.json)和[沙箱工具清单](../tools/sandbox/manifest.json)。
+文件、命令和作业工具仍集中定义在 [tools/sandbox/tools.py](../tools/sandbox/tools.py)。
+
+当前加载器通过 `tools/<目录>/plugin.json` 读取 Skill 声明及配套工具入口，读取 Skill 时可激活
+这些工具。根目录的 `skills/` 和 `plugins/` 尚未接入加载器，独立的插件启动工具也尚未实现。
+现有接入方式见[工具使用说明](工具使用说明.md#宿主如何扩展工具目录)。
