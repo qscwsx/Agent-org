@@ -8,3 +8,6 @@
 /database/
 /var/
 __pycache__/
+
+# Agent 开发笔记仅保留在本机。
+/.agents/skills/agent-development-notes/
