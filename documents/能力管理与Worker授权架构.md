@@ -22,6 +22,13 @@ Worker 通过 `CapabilityAccess` 控制模型能看到什么、能调用什么�
     └── AgentLoop                      使用本 Worker 的目录和工具调用模型
 ```
 
+### Worker 目录
+
+[worker/roles/](../src/agent_org/worker/roles/) 预留给角色定义，
+[worker/permissions/](../src/agent_org/worker/permissions/) 预留给权限配置、授权规则和
+`CapabilityAccess`。按此设计，宿主创建 Worker 时向 `WorkerRuntime` 注入访问检查接口。
+工具实现沿用[内置工具和插件的存放约定](Skill目录与工具存放约定.md#脚本与工具的存放位置)。
+
 ### 宿主看到的目录
 
 `CapabilityManager` 按[目录约定](Skill目录与工具存放约定.md#目标目录结构)建立公共索引。
