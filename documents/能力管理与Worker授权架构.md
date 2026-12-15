@@ -1,0 +1,97 @@
+# 能力管理与 Worker 授权架构
+
+**目标设计。** 宿主通过 `CapabilityManager` 查询系统提供的能力，为每个 Worker 单独授权。
+Worker 通过 `CapabilityAccess` 控制模型能看到什么、能调用什么。
+共享的 `ToolAdapter` 负责工具调用，沿用[现有调用机制](工具适配器职责与迁移.md)。
+
+## 组件分工
+
+```text
+应用宿主
+├── CapabilityManager                  共享的能力管理入口
+│   ├── SkillManager                   索引 Skill、读取正文和资源
+│   ├── PluginManager                  解析插件清单、按需装配插件
+│   └── ToolAdapter                    注册工具、生成 Schema、校验参数、调度执行
+│
+└── Worker                             每个 Worker 独立运行
+    ├── WorkerRuntime                  保存本 Worker 的状态
+    │   ├── permissions                宿主授予的权限
+    │   ├── CapabilityAccess           过滤目录、核对访问请求
+    │   ├── active_plugins             已启动的插件
+    │   └── ToolScope                  当前工具、绑定与调用快照
+    └── AgentLoop                      使用本 Worker 的目录和工具调用模型
+```
+
+### 宿主看到的目录
+
+`CapabilityManager` 按[目录约定](Skill目录与工具存放约定.md#目标目录结构)建立公共索引。
+宿主创建 Worker 时可以查询以下四类信息。每项都有稳定 ID、名称和简介。
+
+| 类别 | 归属信息 | 示例 |
+| --- | --- | --- |
+| 内置工具 | 功能分组 | `powershell` 属于 `shell`，执行时使用沙箱 |
+| 外部工具 | 来源类型及所属插件 ID 或 MCP 服务 ID | `read_excel` 来自插件 `office` |
+| Skill | 独立 Skill 或所属插件 ID | `office/excel-analysis` 属于 `office` |
+| 插件 | 所含 Skill 和工具的 ID | `office` 提供表格分析流程和读写工具 |
+
+索引插件清单时只记录入口，启动时才装配工具。MCP 工具按对应服务连接和账户查询，
+连接、凭证和实际授权留在所属 Worker。
+
+## 宿主授权与 Worker 检查
+
+宿主在创建 Worker 时传入三张权限表，运行期间也可以更新。以下是报价 Worker 的示例配置。
+
+```json
+{
+  "tools": {
+    "builtin.skill": true,
+    "builtin.plugin": true,
+    "office.read_excel": true,
+    "office.write_excel": false
+  },
+  "skills": {
+    "office/excel-analysis": true
+  },
+  "plugins": {
+    "office": true,
+    "browser": false
+  }
+}
+```
+
+- 只有显式为 `true` 的项才允许发现和访问。`false` 和缺少该 ID 都表示拒绝。
+- 插件内的 Skill 和工具要求所属插件与子项同时获准。启动插件只改变运行状态，不修改权限表。
+- 列目录、按 ID 访问和执行前复核都使用当前 Worker 的同一份授权。宿主撤权后，
+  旧快照和重启前的激活记录都不能恢复调用资格。
+
+## AgentLoop 如何发现和调用能力
+
+每次模型请求前，`CapabilityAccess` 从共享索引选出本 Worker 获准的条目，
+结合插件状态和工具作用域生成快照。`AgentLoop`、`skill` 和 `plugin` 都通过这个入口访问能力。
+系统提示词列出完整的已授权 Skill 和插件目录，包括尚未启动的插件及其状态。
+插件详情也只列获准的子项。API 的 `tools` 字段只发布本步可调用工具的 Schema。
+
+| 模型操作 | Worker 与管理组件的处理 |
+| --- | --- |
+| 用 `skill` 查询列表 | 返回与系统提示词相同的已授权 Skill 目录 |
+| 用 `skill` 按 ID 读取 | Worker 核对权限后由 `SkillManager` 读取正文，通过原工具消息返回。读取不启动插件，也不注册工具 |
+| 用 `plugin` 启动已有插件 | Worker 核对权限，`PluginManager` 装配插件，`ToolAdapter` 只向当前 Worker 注册获准工具，下一次请求生效 |
+| 调用具体工具 | 按原快照校验参数，执行前向 Worker 复核当前授权。沙箱和外部服务继续检查具体操作权限 |
+
+以上述报价 Worker 为例，模型从第一轮就能看到 Office 并读取表格分析流程。
+启动 Office 后，下一次请求新增 `read_excel`，始终不发布 `write_excel`。
+同一宿主下未获 Office 授权的会议纪要 Worker 看不到 Office 及其子项。
+
+## 拒绝访问与执行错误
+
+**Worker 决定是否准入，具体组件处理准入后的错误。** 模型猜中未授权 ID 时，
+Worker 在读取正文、装配插件或执行工具前拦截。对模型而言，未授权与实际不存在返回相同的结果。
+
+| 情况 | 返回给模型 | 内部处理 |
+| --- | --- | --- |
+| 目标未获授权或不存在 | 按目标返回“Skill 不存在”“插件不存在”或“工具不存在” | 宿主日志区分授权拒绝和查无此项 |
+| 已授权的 Skill 文件损坏或插件初始化失败 | 读取失败或启动失败 | 对应管理组件处理，启动失败时撤销本次装配 |
+| 已发布工具的参数错误 | 具体字段和修正要求 | `ToolAdapter` 拒绝执行 |
+| 已授权工具的具体操作被拒绝 | 操作被拒绝或需要审批 | 沙箱或外部服务执行各自的权限规则 |
+
+目录过滤只能控制后续发现和访问。宿主还需限制资源文件的可读范围，撤权也无法收回已交付的正文。
