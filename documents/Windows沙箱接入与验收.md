@@ -63,7 +63,7 @@ description = manager.describe_session(session.session_id)
 | `cancel_job` | `command.control` | 必填 `job_id`。请求停止作业，若进程组退出仍待确认，可继续查询。 |
 | `list_jobs` | `command.control` | 无业务参数。列出当前绑定下本 Agent 可访问的作业、命令摘要和交互状态。 |
 
-[工具清单](../tools/sandbox/manifest.json) · [字段定义](../tools/sandbox/tools.py) · [操作权限映射](../src/agent_org/sandbox/session.py)
+[内置清单](../src/agent_org/harness/tools/builtin/manifest.json) · [文件工具](../src/agent_org/harness/tools/builtin/filesystem/) · [PowerShell](../src/agent_org/harness/tools/builtin/shell/powershell.py) · [作业工具](../src/agent_org/harness/tools/builtin/jobs/) · [操作权限映射](../src/agent_org/sandbox/session.py)
 
 ## 文件读写
 

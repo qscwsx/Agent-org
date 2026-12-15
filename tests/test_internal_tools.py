@@ -4,19 +4,24 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
+from unittest.mock import patch
 
 from PIL import Image
 from jsonschema import Draft7Validator
 
+from agent_org.harness import configuration as cfg
 from agent_org.harness.context.messages import ToolCall
 from agent_org.harness.model.protocol_model import ProtocolModel
 from agent_org.harness.tools.adapter import ToolAdapter
+from agent_org.harness.tools.builtin import MANIFEST
+from agent_org.harness.tools.catalog import directory_tools
 from agent_org.harness.tools.presentation import PurposeExtension
 from agent_org.harness.tools.strict_codec import _compile, decode_arguments, encode_arguments
+from agent_org.sandbox.session import TOOL_OPERATIONS
 
 
 class BuiltinToolsTest(TestCase):
-    '''使用隔离会话执行根目录的真实工具。示例：运行 test_view_image 验证图片输入。'''
+    '''在隔离会话执行 Harness 内置工具。示例：运行 test_view_image 验证图片输入。'''
 
     def setUp(self) -> None:
         '''创建与 Worker 一致的适配器。示例：self.call("view_image", path=path)。'''
@@ -30,6 +35,60 @@ class BuiltinToolsTest(TestCase):
         call = ToolCall("local", name, {"purpose": "验证本地工具", **fields})
         result, = self.adapter.execute_tool_calls([call], state=self.state)
         return result.content
+
+    def test_builtin_manifest(self) -> None:
+        '''检查包内清单、操作映射和可见性。例如未绑定时只能调用两项常驻工具。'''
+        entries = directory_tools(MANIFEST)
+        names = [entry.id for entry in entries]
+        self.assertCountEqual(names, ["skill", "view_image", *TOOL_OPERATIONS])
+        specs = self.state.scope.registry.specs()
+        self.assertEqual([spec.name for spec in specs], names)
+        for spec in specs:
+            with self.subTest(tool=spec.name):
+                self.assertTrue(
+                    spec.function.__module__.startswith("agent_org.harness.tools.builtin.")
+                )
+                protected = spec.name in TOOL_OPERATIONS
+                self.assertEqual(getattr(spec.function, "requires_sandbox", False), protected)
+                fields = spec.model_schema()["function"]["parameters"]["properties"]
+                self.assertFalse({"state", "invoke", "auth"}.intersection(fields))
+        snapshot = self.adapter.snapshot(state=self.state)
+        self.assertEqual(set(snapshot.schemas()), {"skill", "view_image"})
+
+    def test_builtin_limits_per_host(self) -> None:
+        '''复用同一组 Python 模块时各宿主独立固定上限，例如第二个宿主增加作业等待上限。'''
+        limits = {
+            "read_file": ("max_bytes", cfg.FILE_READ_MAX_BYTES),
+            "powershell": ("timeout_ms", cfg.JOB_MAX_TIMEOUT_MS),
+            "wait_job": ("wait_timeout_ms", cfg.JOB_MAX_WAIT_MS),
+        }
+        with patch.multiple(
+            cfg,
+            FILE_READ_MAX_BYTES=cfg.FILE_READ_MAX_BYTES + 1,
+            JOB_MAX_TIMEOUT_MS=cfg.JOB_MAX_TIMEOUT_MS + 1,
+            JOB_MAX_WAIT_MS=cfg.JOB_MAX_WAIT_MS + 1,
+        ):
+            second = ToolAdapter()
+            self.addCleanup(second.close)
+
+        # 配置恢复后，两个宿主均应维持创建时的定义。
+        for state, delta in ((self.state, 0), (second.open_worker("另一宿主"), 1)):
+            specs = {spec.name: spec for spec in state.scope.registry.specs()}
+            for name, (field, limit) in limits.items():
+                schema = specs[name].model_schema()["function"]["parameters"]
+                self.assertEqual(schema["properties"][field]["maximum"], limit + delta)
+
+    def test_custom_catalog_keeps_sandbox_definitions(self) -> None:
+        '''显式旧目录替换常驻项，沙箱定义仍由包提供。例如空目录不发布任何未绑定工具。'''
+        with TemporaryDirectory() as directory:
+            host = ToolAdapter(skills_directory=directory)
+            try:
+                state = host.open_worker("旧目录")
+                self.assertEqual(host.snapshot(state=state).schemas(), {})
+                names = {spec.name for spec in state.scope.registry.specs()}
+                self.assertEqual(names, set(TOOL_OPERATIONS))
+            finally:
+                host.close()
 
     def test_schema_and_permissions(self) -> None:
         '''校验普通和严格调用，以及独立停用。示例：停用 view_image 后仍发布 skill。'''

@@ -72,7 +72,7 @@ DSH 的 MCP 客户端采用第一条路线。它读取远端工具的 `inputSche
 |---|---|
 | [mcp/client.py](../src/agent_org/harness/mcp/client.py) | 管理连接、握手、分页发现、勾选、远端调用和关闭。SDK 提供 `stdio_client`、`streamable_http_client` 和 `ClientSession` |
 | [tools/contracts.py](../src/agent_org/harness/tools/contracts.py) 和 [tools/schema.py](../src/agent_org/harness/tools/schema.py) | 让工具定义能携带显式 Schema 和同步分派入口。本地函数继续从签名生成 Schema；远端工具保留原始对象、数组、枚举、必填项及字段描述。从通用 `**kwargs` 签名反推会丢失这些信息 |
-| [tools/extensions.py](../src/agent_org/harness/tools/extensions.py) 和 [tools/adapter.py](../src/agent_org/harness/tools/adapter.py) | 复用输入扩展、快照和调用准入。插件启停由[插件配置模块](../src/agent_org/harness/tools/loading.py)处理。区分远端原始 Schema 与追加了会话字段的发布 Schema。如果上游已有业务字段 `purpose`，首版报告冲突并跳过该工具，避免覆盖或误删业务值 |
+| [tools/extensions.py](../src/agent_org/harness/tools/extensions.py) 和 [tools/adapter.py](../src/agent_org/harness/tools/adapter.py) | 复用输入扩展、快照和调用准入。插件启停由[插件配置模块](../src/agent_org/harness/plugins/manager.py)处理。区分远端原始 Schema 与追加了会话字段的发布 Schema。如果上游已有业务字段 `purpose`，首版报告冲突并跳过该工具，避免覆盖或误删业务值 |
 | [agent_loop/loop.py](../src/agent_org/harness/agent_loop/loop.py) 和 [model/protocol_model.py](../src/agent_org/harness/model/protocol_model.py) | 初始化和每轮刷新都从当前工具定义生成模型请求和校验视图。远端工具复用原有的严格参数编解码能力；严格传输面向声明好的顶层字段，依赖任意顶层附加键的服务应使用普通模式 |
 | [mcp/remote_tools.py](../src/agent_org/harness/mcp/remote_tools.py) 和 [configuration.py](../src/agent_org/harness/configuration.py) | 目录项保存远端名称、字段约束及不支持原因。会话管理器持有连接，所属 Worker 退出时回收。探测与调用期限集中在项目配置；服务地址、命令和凭据引用由宿主提供 |
 

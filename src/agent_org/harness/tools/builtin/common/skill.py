@@ -1,4 +1,4 @@
-'''提供当前会话的 Skill 目录和按需加载入口，由插件加载器绑定适配器。'''
+'''列出当前 Worker 的 Skill，按完整 ID 读取正文。'''
 
 from typing import Annotated
 
@@ -6,6 +6,7 @@ from agent_org.harness.tools.adapter import WorkerToolState
 from agent_org.harness.tools.contracts import worker_tool
 
 
+# 模型调用示例：skill(query="list all") 返回当前 Worker 可读的 Skill 目录。
 @worker_tool
 def skill(
     query: Annotated[str, {"description": "填 list all 列目录，或填目录中的完整 Skill ID。"}],

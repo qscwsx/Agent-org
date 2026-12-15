@@ -11,16 +11,18 @@ from uuid import uuid4
 
 from . import configuration
 from .context.history import HistoryBindings
+from .plugins.manager import PluginBindings
+from .skills.manager import SkillManager
 from .tools.batch import BatchHandler
+from .tools.builtin import register_builtins
 from .tools.contracts import SkillSpec, ToolSpec, tool_spec
-from .tools.loading import DEFAULT_SKILLS_DIRECTORY, PluginBindings, ToolCatalog
-from .tools.operation_contracts import operation_schemas
-from .tools.schema import cache_public_input
-from .tools.plugins import ToolPluginManifest
 from .tools.extensions import ToolExtensions
+from .tools.loading import ToolCatalog
+from .tools.operation_contracts import operation_schemas
+from .tools.plugins import ToolPluginManifest
 from .tools.registry import ToolNamespace
+from .tools.schema import cache_public_input
 from .tools.scope import ToolScope
-from .tools.skills import SkillManager
 from .tools.snapshot import ToolNotes, ToolSnapshot
 
 if TYPE_CHECKING:
@@ -354,15 +356,9 @@ class RuntimeHost:
         self.max_workers: int = max_workers
         self.history: HistoryBindings = HistoryBindings()
         self.catalog: ToolCatalog = ToolCatalog(directory, functions)
-        # 后端由宿主装配。工具层只收到已绑定的定义，共享部分不持有任何会话凭证。
-        from .sandbox_tools import register_definitions
-
         try:
-            register_definitions(
-                self.catalog.plugins,
-                DEFAULT_SKILLS_DIRECTORY / 'sandbox',
-                self.catalog.resources,
-            )
+            # 显式函数或旧版目录接管常驻工具，沙箱工具始终从 Harness 自身装配。
+            register_builtins(self.catalog, include_common=directory is None and functions is None)
             for spec in self.catalog.registry.specs():
                 function = spec.function
                 if not operation_schemas(function) and not hasattr(function, 'mcp_input_schema'):

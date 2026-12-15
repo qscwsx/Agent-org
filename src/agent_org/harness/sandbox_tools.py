@@ -4,7 +4,6 @@ from __future__ import annotations
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
-import importlib.util
 import json
 from pathlib import Path
 from threading import Lock
@@ -19,13 +18,11 @@ from .context.messages import ToolCall, ToolMessage
 from .sandbox_delivery import DeliveryLedger, quiet_generation, result_digest, result_pages
 from .sandbox_scheduler import scheduler_for
 from .tools.batch import BatchInput
-from .tools.catalog import manifest_from_document, plugin_documents
-from .tools.contracts import ToolSpec, runtime_tool
+from .tools.contracts import runtime_tool
 from .tools.schema import function_to_tool
 
 if TYPE_CHECKING:
     from agent_org.sandbox import SandboxSession, SandboxManager
-    from .tools.loading import PluginBindings
     from .agent_loop.loop import AgentLoop
     from .tools.adapter import WorkerToolState
 
@@ -55,29 +52,17 @@ def sandbox_arguments(state: WorkerToolState, binding: SandboxTools) -> dict[str
     return {'invoke': binding.invoke, 'auth': binding.session.session_id}
 
 
-def register_definitions(
-    state: PluginBindings, directory: Path, resources: ExitStack,
-) -> None:
-    """注册不持有会话凭证的沙箱定义。例如宿主在公共目录初始化时调用一次。"""
-    entry = importlib.util.spec_from_file_location('agent_org_bound_tools', directory / 'tools.py')
-    if entry is None or entry.loader is None:
-        raise ImportError('沙箱工具入口无法加载')
-    module = importlib.util.module_from_spec(entry)
-    entry.loader.exec_module(module)
-    functions = {function.__name__: function for function in module.build_tools()}
-    for item in plugin_documents(directory / 'manifest.json'):
-        manifest = manifest_from_document(item)
-        name = manifest.tools[0].id
-        function = runtime_tool(functions[name], ('invoke', 'auth'), sandbox_arguments)
-        function.requires_sandbox = True
-        if name == 'powershell' and not cfg.JOB_NO_CHANGE_ENABLED:
-            schema = function_to_tool(function)['function']['parameters']
-            schema['properties'].pop('no_change_timeout_seconds')
-            function.mcp_input_schema = schema
-        # 等待或审批期间可以归还整个 Agent 的名额。其余同批调用在安全边界排队。
-        function.scheduling_barrier = True
-        spec = ToolSpec.from_function(function, plugin_id=manifest.id)
-        resources.callback(state.register_plugin(manifest, (spec,)))
+def bind_sandbox_tool(entry: Callable) -> Callable:
+    '''包装公共定义，调用时由原 Worker 注入凭证。例如 bind_sandbox_tool(read_file)。'''
+    function = runtime_tool(entry, ('invoke', 'auth'), sandbox_arguments)
+    function.requires_sandbox = True
+    if entry.__name__ == 'powershell' and not cfg.JOB_NO_CHANGE_ENABLED:
+        schema = function_to_tool(function)['function']['parameters']
+        schema['properties'].pop('no_change_timeout_seconds')
+        function.mcp_input_schema = schema
+    # 等待或审批期间可以归还整个 Agent 的名额。其余同批调用在安全边界排队。
+    function.scheduling_barrier = True
+    return function
 
 
 def mount_sandbox(

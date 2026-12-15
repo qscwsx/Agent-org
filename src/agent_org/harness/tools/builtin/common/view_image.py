@@ -1,4 +1,4 @@
-'''校验本次运行已保存的截图，返回既有图片输入通道使用的逻辑引用。'''
+'''读取当前 Worker 已保存的截图，返回模型可用的图片引用。'''
 
 from typing import Annotated
 
@@ -8,6 +8,7 @@ from agent_org.harness.tools.adapter import WorkerToolState
 from agent_org.harness.tools.contracts import worker_tool
 
 
+# 模型调用示例：view_image(path="/workspace/evidence/screenshots/result.png") 返回截图引用。
 @worker_tool
 def view_image(
     path: Annotated[str, {

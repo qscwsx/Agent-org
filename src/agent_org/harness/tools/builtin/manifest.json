@@ -1,0 +1,83 @@
+{
+  "id": "builtin",
+  "name": "内置工具",
+  "description": "随 Harness 发布的通用、文件、命令和作业工具。",
+  "plugins": [
+    {
+      "id": "builtin.skills",
+      "name": "技能加载",
+      "description": "列出和加载当前会话可用的 Skill。",
+      "tool_metadata": {
+        "skill": {
+          "name": "加载技能",
+          "description": "按 ID 读取技能，或列出可加载的技能。"
+        }
+      },
+      "module": "common.skill",
+      "function_name": "skill"
+    },
+    {
+      "id": "builtin.view_image",
+      "name": "查看截图",
+      "description": "读取当前运行中已保存的截图。",
+      "module": "common.view_image",
+      "function_name": "view_image"
+    },
+    {
+      "id": "sandbox.read",
+      "name": "读取文件",
+      "description": "按页读取文本。",
+      "module": "filesystem.read_file",
+      "function_name": "read_file"
+    },
+    {
+      "id": "sandbox.write",
+      "name": "保存文件",
+      "description": "按模型实际读取的版本发布文件。",
+      "module": "filesystem.write_file",
+      "function_name": "write_file"
+    },
+    {
+      "id": "sandbox.powershell",
+      "name": "运行 PowerShell",
+      "description": "创建本会话的本机作业。",
+      "module": "shell.powershell",
+      "function_name": "powershell"
+    },
+    {
+      "id": "sandbox.output",
+      "name": "读取作业输出",
+      "description": "按游标读取作业输出。",
+      "module": "jobs.read_job_output",
+      "function_name": "read_job_output"
+    },
+    {
+      "id": "sandbox.input",
+      "name": "写入作业输入",
+      "description": "向运行中的作业提交原始文本。",
+      "module": "jobs.write_stdin",
+      "function_name": "write_stdin"
+    },
+    {
+      "id": "sandbox.wait",
+      "name": "等待作业",
+      "description": "有限等待指定作业的状态或交互。",
+      "module": "jobs.wait_job",
+      "function_name": "wait_job"
+    },
+    {
+      "id": "sandbox.cancel",
+      "name": "取消作业",
+      "description": "请求终止所属作业。",
+      "module": "jobs.cancel_job",
+      "function_name": "cancel_job"
+    },
+    {
+      "id": "sandbox.jobs",
+      "name": "列举作业",
+      "description": "查看本会话可见的命令作业。",
+      "module": "jobs.list_jobs",
+      "function_name": "list_jobs"
+    }
+  ]
+}

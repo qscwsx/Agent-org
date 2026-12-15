@@ -1,89 +1,67 @@
 # 内置工具、Skill 与插件的目录约定
 
-根目录的 `tools/` 存放项目内置工具，`skills/` 存放独立 Skill，`plugins/` 存放功能扩展包。
-插件自带的工具和 Skill 随插件保存，无需复制到根目录的 `tools/` 或 `skills/`。
+内置能力随 [Harness 源码](../src/agent_org/harness/) 发布，外置扩展由项目维护者单独添加。
+插件自带的工具和 Skill 随插件保存，独立 Skill 和插件 Skill 使用同一种资源布局。
 
 ## 目标目录结构
 
-以下是已确定的目录布局，仅列出相关路径。独立 Skill 和插件名称用于举例。
-现有文件尚未迁移，接入当前版本时请看[当前实现](#当前实现)。
+下面列出仓库实际目录，省略包初始化文件和测试。四个 Skill 与插件资源目录目前为空，
+用 `.gitkeep` 保留。加载支持范围见[当前实现](#当前实现)。
 
 ```text
 Agent-org/
-│
-├── tools/                          # 项目内置工具
-│   ├── manifest.json
-│   │
-│   ├── common/
-│   │   ├── skill.py
-│   │   ├── plugin.py
-│   │   └── view_image.py
-│   │
-│   ├── filesystem/
-│   │   ├── read_file.py
-│   │   └── write_file.py
-│   │
-│   ├── shell/
-│   │   └── powershell.py
-│   │
-│   └── jobs/
-│       ├── read_job_output.py
-│       ├── write_stdin.py
-│       ├── wait_job.py
-│       ├── cancel_job.py
-│       └── list_jobs.py
-│
-├── skills/                         # 独立 Skill
-│   ├── code-review/
-│   │   ├── SKILL.md
-│   │   ├── scripts/
-│   │   ├── references/
-│   │   └── assets/
-│   │
-│   └── document-writing/
-│       └── SKILL.md
-│
-├── plugins/                        # 功能扩展包
-│   ├── office/
-│   │   ├── plugin.json
-│   │   ├── skills/
-│   │   │   ├── excel-analysis/
-│   │   │   │   └── SKILL.md
-│   │   │   └── word-writing/
-│   │   │       └── SKILL.md
-│   │   └── tools/
-│   │       ├── excel.py
-│   │       └── word.py
-│   │
-│   └── browser/
-│       ├── plugin.json
-│       ├── skills/
-│       └── tools/
-│
-└── src/
-    └── agent_org/
-        ├── harness/                # Agent 运行框架
-        └── sandbox/                # 沙箱底层实现
+├── skills/                              # 外置独立 Skill
+├── plugins/                             # 外置插件
+└── src/agent_org/
+    ├── harness/
+    │   ├── capabilities/                # 预留能力管理入口
+    │   ├── skills/
+    │   │   ├── builtin/                 # 内置独立 Skill
+    │   │   └── manager.py               # Worker 的 Skill 读取与激活
+    │   ├── plugins/
+    │   │   ├── builtin/                 # 内置插件
+    │   │   ├── loader.py                # 解析目录插件清单
+    │   │   └── manager.py               # 工具装配和 Worker 插件开关
+    │   └── tools/
+    │       ├── builtin/
+    │       │   ├── manifest.json        # 内置工具清单
+    │       │   ├── arguments.py         # 共享参数约束和调用协议
+    │       │   ├── common/
+    │       │   │   ├── skill.py
+    │       │   │   └── view_image.py
+    │       │   ├── filesystem/
+    │       │   │   ├── read_file.py
+    │       │   │   └── write_file.py
+    │       │   ├── shell/
+    │       │   │   └── powershell.py
+    │       │   └── jobs/
+    │       │       ├── read_job_output.py
+    │       │       ├── write_stdin.py
+    │       │       ├── wait_job.py
+    │       │       ├── cancel_job.py
+    │       │       └── list_jobs.py
+    │       ├── adapter.py               # 工具调用入口
+    │       ├── loading.py               # 公共工具目录与旧目录兼容
+    │       └── ...
+    └── sandbox/                         # Windows 沙箱底层实现
 ```
 
 ## 内置工具目录
 
-`tools/manifest.json` 是内置工具清单。工具按功能分组，执行时需要沙箱的工具也遵循同一规则。
+[内置清单](../src/agent_org/harness/tools/builtin/manifest.json)中每一项对应一个工具。
+`module` 是相对于 `agent_org.harness.tools.builtin` 的模块名，`function_name` 是入口函数名。
+例如 `shell.powershell` 对应 [shell/powershell.py](../src/agent_org/harness/tools/builtin/shell/powershell.py)。
+清单沿用原有开关 ID，已有的 `builtin.skills` 和 `sandbox.powershell` 等配置继续有效。
 
-| 目录 | 存放内容 |
-| --- | --- |
-| `tools/common/` | 读取 Skill、启动插件、查看图片等通用工具 |
-| `tools/filesystem/` | 文件读写工具 |
-| `tools/shell/` | PowerShell 等命令执行工具 |
-| `tools/jobs/` | 读取作业输出、提交输入、等待、取消和列举作业的工具 |
-
-例如，`tools/shell/powershell.py` 定义模型调用的命令工具，`src/agent_org/harness/`
-负责工具注册和调用调度，`src/agent_org/sandbox/` 实现执行隔离和权限控制。
+工具按功能分组。通用工具放在 `common/`，文件读写、命令执行和作业管理分别放在
+`filesystem/`、`shell/` 和 `jobs/`。需要沙箱的工具仍由宿主按 Worker 绑定，
+实际执行和权限控制由 [sandbox/](../src/agent_org/sandbox/) 负责。
 
 ## 独立 Skill 目录
 
-`tools/common/skill.py` 是读取 Skill 的内置工具。每个独立 Skill 在 `skills/<Skill ID>/` 下
-至少包含一份 `SKILL.md`，其余目录按需创建。
+内置 Skill 放在 [harness/skills/builtin/](../src/agent_org/harness/skills/builtin/)，
+外置 Skill 放在根目录的 [skills/](../skills/)。每个 Skill 占一个以 ID 命名的子目录，
+至少包含 `SKILL.md`。例如外置 Skill 的入口可以是 `skills/code-review/SKILL.md`。
 
 | 文件或目录 | 用途 |
 | --- | --- |
@@ -94,42 +72,47 @@ Agent-org/
 
 ## 插件目录
 
-每个插件在 `plugins/<插件 ID>/` 下保存自己的 `plugin.json` 清单，
-声明插件 ID、名称、简介、所含 Skill 的目录和工具入口。
-插件按需设置同级的 `skills/` 和 `tools/`。插件内的每个 Skill 沿用独立 Skill 的目录结构。
+内置插件放在 [harness/plugins/builtin/](../src/agent_org/harness/plugins/builtin/)，
+外置插件放在根目录的 [plugins/](../plugins/)。两类插件均按以下约定组织，以 Office 为例。
 
-例如，Office 插件的分析报告模板可以放在 `plugins/office/skills/excel-analysis/assets/` 下。
-多个 Skill 共用的 `read_excel` 工具只需在 `plugins/office/tools/excel.py` 中实现一次。
+```text
+office/
+├── plugin.json
+├── skills/
+│   ├── excel-analysis/
+│   │   ├── SKILL.md
+│   │   ├── scripts/
+│   │   ├── references/
+│   │   └── assets/
+│   └── word-writing/
+│       └── SKILL.md
+└── tools/
+    ├── excel.py
+    └── word.py
+```
+
+插件的清单放在插件根目录。插件按需设置同级的 `skills/` 和 `tools/`。
+多个 Skill 共用的 `read_excel` 工具只需在 `office/tools/excel.py` 中实现一次。
 
 ## 脚本与工具的存放位置
 
 **Skill 目录允许存放可直接运行的脚本，不允许存放要注册给模型调用的工具实现。**
-这条规则同时适用于独立 Skill 和插件内的 Skill。
-
-| 调用方式 | 存放位置 | 文件示例 |
-| --- | --- | --- |
-| 模型通过已有的 Shell 工具运行脚本 | Skill 目录下的 `scripts/` | `skills/code-review/scripts/check.py` |
-| 模型调用项目内置工具 | 根目录 `tools/` 下对应的功能目录 | `tools/filesystem/read_file.py` |
-| 模型调用插件提供的工具 | `plugins/<插件 ID>/tools/` | `plugins/office/tools/excel.py` |
-
-例如，`excel-analysis/SKILL.md` 可以说明如何在该 Skill 目录下运行
+例如，`excel-analysis/SKILL.md` 可以说明如何在该目录下运行
 `python scripts/analyze.py report.xlsx`，也可以指导模型使用已注册的 `read_excel`。
-读取 Skill 时，宿主不把目录里的脚本注册成模型工具。
-
-## 插件启动工具
-
-模型通过独立的插件工具启动已有插件，通过 `skill` 工具按需读取 Skill 正文。
-**首版只支持启动插件**，暂不支持关闭插件、安装插件或设计和创建新插件。
-
-按照[能力管理与 Worker 授权架构](能力管理与Worker授权架构.md)，每个 Worker 从第一轮就能
-看到已获授权的插件和 Skill。读取 Skill 正文无需启动插件。启动插件后，获准的插件工具
-从当前 Worker 的下一次模型请求起可用，其他 Worker 的目录和工具保持不变。
+外置工具通过插件提供，根目录不再单设 `tools/`。
 
 ## 当前实现
 
-当前版本仍使用[常驻工具清单](../tools/common/plugin.json)和[沙箱工具清单](../tools/sandbox/manifest.json)。
-文件、命令和作业工具仍集中定义在 [tools/sandbox/tools.py](../tools/sandbox/tools.py)。
+宿主从 Harness 包内清单加载 10 个工具。默认可见 `skill` 和 `view_image`，
+其余 8 个工具需要有效的沙箱绑定。宿主仍可通过注册接口或显式传入 `skills_directory`
+加载旧版 Skill 和配套工具，参见[工具使用说明](工具使用说明.md#宿主如何扩展工具目录)。
 
-当前加载器通过 `tools/<目录>/plugin.json` 读取 Skill 声明及配套工具入口，读取 Skill 时可激活
-这些工具。根目录的 `skills/` 和 `plugins/` 尚未接入加载器，独立的插件启动工具也尚未实现。
-现有接入方式见[工具使用说明](工具使用说明.md#宿主如何扩展工具目录)。
+四个内外置扩展目录已建立。自动发现 `SKILL.md`、加载新版插件包和独立的 `plugin` 工具
+仍属[能力管理设计](能力管理与Worker授权架构.md)，仅放入文件不会启动插件。
+
+## 插件启动工具
+
+按目标设计，模型通过 `skill` 读取获准的正文，通过 `plugin` 启动已有插件。
+首版只支持启动，暂不提供关闭、安装或创建插件的操作。
+读取 Skill 正文无需启动插件。启动插件后，获准的工具从当前 Worker 的下一次模型请求起可用，
+其他 Worker 的目录和工具保持不变。
