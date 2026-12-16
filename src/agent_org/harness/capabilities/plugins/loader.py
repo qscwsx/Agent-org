@@ -55,8 +55,6 @@ def read_plugin(path: Path, *, is_common: bool = False, document: dict | None = 
         not isinstance(data.get('registry_path'), str) or not data['registry_path'].strip()
     ):
         raise ValueError('Tool plugin requires registry_path')
-    if not is_common and " ".join(data["id"].split()).casefold() == "list all":
-        raise ValueError('Plugin ID "list all" is reserved for Skill listing')
 
     # 将清单路径限定在插件根目录内，并要求目标文件存在。
     def relative_file(value: str) -> Path:

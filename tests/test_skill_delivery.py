@@ -65,6 +65,7 @@ class SkillDeliveryTest(TestCase):
         self.assertEqual(result.content, '完成')
         before, after = model.requests
         self.assertEqual(before[0], after[0])
+        self.assertIn('quote：报价流程', before[0]['content'])
         self.assertNotIn(body, before[0]['content'])
         self.assertEqual(model.schemas[0], model.schemas[1])
         self.assertEqual(after[-1]['role'], 'tool')
@@ -87,6 +88,26 @@ class SkillDeliveryTest(TestCase):
         self.assertNotIn(body, str(model.requests[0]))
         self.assertEqual(model.requests[1][-1]['tool_call_id'], reread.id)
         self.assertEqual(model.requests[1][-1]['content'], body)
+
+    def test_skill_only_reads_by_id(self) -> None:
+        '''旧查询指令不能取得目录。例如 list all 作为未知 ID 返回错误，随后仍可按 ID 读取。'''
+        self.state.register_skills([SkillSpec('quote', '报价流程', '核对税率。', (lookup,))])
+        snapshot = self.adapter.snapshot(state=self.state)
+        for query in ('list all', '  LIST   ALL ', 'missing'):
+            with self.subTest(query=query):
+                call = ToolCall('旧查询', 'skill', {'query': query})
+                result, = self.adapter.execute_tool_calls([call], state=self.state)
+                self.assertFalse(result.content['success'])
+                message = result.content['error']['message']
+                self.assertNotIn('list all', message.casefold())
+                self.assertNotIn('报价流程', message)
+                self.assertNotIn('核对税率', message)
+                self.assertFalse(self.state.active_skill_ids)
+        self.assertEqual(self.adapter.snapshot(state=self.state).schemas(), snapshot.schemas())
+        read = ToolCall('读取', 'skill', {'query': 'quote'})
+        result, = self.adapter.execute_tool_calls([read], state=self.state)
+        self.assertEqual(result.content, '核对税率。')
+        self.assertIn('lookup', self.adapter.snapshot(state=self.state).schemas())
 
     def test_examples_and_companion_tool(self) -> None:
         '''带工具的 Skill 按协议渲染并可重复读取。示例：严格格式将省略的 label 写为 null。'''

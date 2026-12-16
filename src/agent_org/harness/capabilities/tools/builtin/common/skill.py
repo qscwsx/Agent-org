@@ -1,4 +1,4 @@
-'''列出当前 Worker 的 Skill，按完整 ID 读取正文。'''
+'''按当前 Worker 目录中的完整 Skill ID 读取正文。'''
 
 from typing import Annotated
 
@@ -6,16 +6,14 @@ from agent_org.harness.capabilities.tools.adapter import WorkerToolState
 from agent_org.harness.capabilities.tools.contracts import worker_tool
 
 
-# 模型调用示例：skill(query="list all") 返回当前 Worker 可读的 Skill 目录。
+# 模型调用示例：skill(query="quote") 返回报价流程正文。
 @worker_tool
 def skill(
-    query: Annotated[str, {"description": "填 list all 列目录，或填目录中的完整 Skill ID。"}],
+    query: Annotated[str, {"description": "填写当前 Skill 目录中的完整 ID。"}],
     *,
     state: WorkerToolState,
-) -> list[dict[str, str]] | str:
-    '''列出当前会话可用的 Skill，或返回指定 Skill 的完整正文并启用其已授权工具。'''
-    if " ".join(query.split()).casefold() == "list all":
-        return state.get_skill_descriptions()
+) -> str:
+    '''按 ID 读取指定 Skill 的完整正文并启用其已授权的配套工具。'''
     return state.read_skill(query.strip())
 
 

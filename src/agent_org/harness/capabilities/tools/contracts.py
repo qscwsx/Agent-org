@@ -125,14 +125,20 @@ def tool_spec(value, *, plugin_id='host'):
 
 @dataclass(frozen=True)
 class SkillSpec:
-    """Installed-plugin instructions and tools activated only after a Skill read."""
+    '''可按 ID 读取的 Skill 定义。例如 SkillSpec('quote', '报价流程', '核对税率。')。'''
     id: str
     description: str
     content: str
     tools: tuple[ToolSpec | Callable, ...] = ()
 
-    def __post_init__(self):
-        if (not isinstance(self.id, str) or not self.id.strip() or self.id.strip().casefold() == 'list all'
-                or not isinstance(self.description, str) or not self.description.strip()
-                or not isinstance(self.content, str) or not self.content.strip()):
+    def __post_init__(self) -> None:
+        '''构造时校验必填内容。例如 SkillSpec('', '报价', '核对税率') 会拒绝空 ID。'''
+        if (
+            not isinstance(self.id, str)
+            or not self.id.strip()
+            or not isinstance(self.description, str)
+            or not self.description.strip()
+            or not isinstance(self.content, str)
+            or not self.content.strip()
+        ):
             raise ValueError('INVALID_PLUGIN_SKILL')

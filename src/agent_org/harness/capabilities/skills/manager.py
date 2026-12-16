@@ -143,7 +143,7 @@ class SkillManager:
             raise ValueError('SKILL_TOOL_SELECTION_INCOMPLETE: ' + skill_id)
         return not disabled
 
-    # 按精确插件 ID 查询索引；未知 ID 给出可发现的错误。
+    # 只按完整 ID 查找，未命中时不在工具结果中展开目录。
     def _get_skill(self, skill_id: str) -> _Plugin | SkillSpec:
         """按完整编号查找。例如 _get_skill('tax') 返回对应定义。"""
         if (
@@ -151,9 +151,7 @@ class SkillManager:
             or skill_id not in self._skills
             and skill_id not in self._contributed_skills
         ):
-            raise ValueError(
-                f'Unknown Skill ID: {skill_id!r}. Use skill("list all") to list available IDs.'
-            )
+            raise ValueError('Skill 不存在，请使用当前 Skill 目录中的完整 ID。')
         return self._contributed_skills.get(skill_id) or self._skills[skill_id]
 
     def get_skill_path(self, skill_id: str) -> Path:

@@ -140,10 +140,11 @@ class ToolPluginRegistry:
         existing = {tool.id for item in self._plugins.values() for tool in item.manifest.tools}
         if existing.intersection(declared):
             raise ValueError('DUPLICATE_TOOL_CATALOG_NAME')
-        if (not isinstance(manifest.skills, tuple)
-                or any(not isinstance(identifier, str) or not identifier.strip()
-                       or identifier.strip().casefold() == 'list all' for identifier in manifest.skills)
-                or len(set(manifest.skills)) != len(manifest.skills)):
+        if (
+            not isinstance(manifest.skills, tuple)
+            or any(not isinstance(item, str) or not item.strip() for item in manifest.skills)
+            or len(set(manifest.skills)) != len(manifest.skills)
+        ):
             raise ValueError('INVALID_SKILL_CATALOG')
         Draft7Validator.check_schema(plugin.config_schema)
         self._plugins[manifest.id] = plugin

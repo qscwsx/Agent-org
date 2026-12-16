@@ -147,15 +147,17 @@ class BuiltinToolsTest(TestCase):
             self.assertNotIn("base64", json.dumps(messages))
 
     def test_skill_purpose_schema(self) -> None:
-        '''检查 Worker 的技能参数。例如目录查询须提供非空 purpose，并能经严格模式往返。'''
+        '''读取正文时需要完整 ID 与用途。例如用 quote 检查普通和严格参数格式。'''
         snapshot = self.adapter.snapshot(state=self.state)
         skill = next(spec for spec in snapshot.specs if spec.name == "skill")
         schema = skill.model_schema()["function"]["parameters"]
-        arguments = {"query": "list all", "purpose": "检查技能目录"}
+        arguments = {"query": "quote", "purpose": "读取报价流程"}
+        self.assertNotIn("list all", json.dumps(skill.model_schema()).casefold())
         validator = Draft7Validator(schema)
         validator.validate(arguments)
         for invalid in (
-            {"query": "list all"},
+            {"query": "quote"},
+            {"purpose": "读取报价流程"},
             {**arguments, "purpose": ""},
             {**arguments, "purpose": "  "},
         ):
