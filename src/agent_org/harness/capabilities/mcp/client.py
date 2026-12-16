@@ -1,4 +1,4 @@
-'''为 Worker 宿主提供出站 MCP 连接测试、会话工具选择和调用。用法见 documents/MCP客户端接入方案.md。'''
+'''为 Worker 宿主提供出站 MCP 连接测试、会话工具选择和调用。用法见 documents/现有架构_MCP客户端接入.md。'''
 
 from __future__ import annotations
 

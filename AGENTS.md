@@ -1,17 +1,17 @@
 # Agent-org 项目指南
 
-Agent-org 面向多任务协作。首版设计中，Router 理解用户目标、澄清问题并提出派工。应用宿主保存事项、用户决定和交付版本，按需启动 Python Worker 执行具体任务。
+Agent-org 面向多任务协作。当前 Host 在同一进程内创建和回收 Worker，Router 仅接入启停。目标理解、智能派工、跨事项决定和交付版本管理仍在设计中。
 
 ## 开发入口
 
-- 从项目根目录将 `src` 加入 `PYTHONPATH` 后运行 `python -m agent_org`。[Host](src/agent_org/host/application.py) 统一启动能力管理器、沙箱和 Router，按需创建和回收 Worker。工具调用使用 `host.tools`。参见[宿主启动与生命周期](documents/宿主启动与生命周期.md)。
+- 从项目根目录将 `src` 加入 `PYTHONPATH` 后运行 `python -m agent_org`。[Host](src/agent_org/host/application.py) 统一启动能力管理器、沙箱和 Router，按需创建和回收 Worker。工具调用使用 `host.tools`。参见[宿主启动与生命周期](documents/现有架构_宿主启动与生命周期.md)。
 - 项目文档统一存放在根目录的 [documents/](documents/)，包括需求、设计、接入方案、开发文档和工具使用说明。从[文档导航](documents/README.md)查找当前实现和对应设计。引用文档时使用指向该目录的相对路径。
-- 修改用户可见行为时，先找到对应的需求和验收场景，再确定改动属于 Router、宿主还是 Worker。参见[基础用户需求](documents/AgentOrg_基础用户需求.md)和[总体架构建议](documents/AgentOrg_总体架构建议.md)。
+- 修改用户可见行为时，先找到对应的需求和验收场景，再确定改动属于 Router、宿主还是 Worker。本机需求与待实现方案见[基础用户需求](documents/需求与验收_基础用户需求.md)和[多任务协作与项目管理](documents/待实现架构_多任务协作与项目管理.md)。
 - Python Worker 的执行与恢复代码位于 `src/agent_org/harness/`。[ConversationSession](src/agent_org/harness/session.py) 管理单个 Worker 的回合与恢复，[AgentLoop](src/agent_org/harness/agent_loop/loop.py) 驱动该回合内的模型和工具调用。
 
 ### 工具说明与验证
 
-- 内置工具及清单放在 [harness/capabilities/tools/builtin/](src/agent_org/harness/capabilities/tools/builtin/)。独立 Skill 统一放在 [harness/capabilities/skills/](src/agent_org/harness/capabilities/skills/)，插件统一放在 [harness/capabilities/plugins/](src/agent_org/harness/capabilities/plugins/)。插件的工具和 Skill 随插件存放。详见[目录约定](documents/Skill目录与工具存放约定.md)和[工具使用说明](documents/工具使用说明.md)。
+- 内置工具及清单放在 [harness/capabilities/tools/builtin/](src/agent_org/harness/capabilities/tools/builtin/)。独立 Skill 统一放在 [harness/capabilities/skills/](src/agent_org/harness/capabilities/skills/)，插件统一放在 [harness/capabilities/plugins/](src/agent_org/harness/capabilities/plugins/)。插件的工具和 Skill 随插件存放。详见[目录约定](documents/现有架构_Skill与插件目录.md)和[工具使用说明](documents/现有架构_工具使用说明.md)。
 - 私有工具通过 `WorkerRuntime.register_tools()` 注册，使用返回的函数撤销。MCP 客户端通过 `WorkerRuntime.replace_tool_set()` 更新本 Worker 获准的远端工具。共享的 `ToolAdapter` 负责工具快照、参数校验和调度。
 - 工具调用说明优先写在工具和参数的 `description` 中。工具描述写清用途、适用时机、关键限制和返回结果，参数描述写清格式、单位和默认值。只有模型还需要额外说明时，才考虑通过 `ToolSpec.instructions` 补充到系统提示词中。避免在系统提示词或 few-shot 中重复已有描述。
 - 工具变更时，同步更新受影响的代码注释、Skill、README 和开发文档，使说明与实现和 Schema 一致。

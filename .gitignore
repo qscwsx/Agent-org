@@ -1,4 +1,8 @@
-# 保留迁移前六份本地参考资料的忽略状态。
+# 本地产品资料保留新旧文件名的忽略规则，避免旧副本被误提交。
+/documents/需求与验收_基础用户需求.md
+/documents/待实现架构_多任务协作与项目管理.md
+/documents/待实现架构_长期记忆与实验方案.md
+/documents/待实现架构_Router上下文与个性化反馈.md
 /documents/AgentOrg_基础用户需求_10分钟讲解.pdf
 /documents/AgentOrg_基础用户需求.md
 /documents/AgentOrg_总体架构建议_讲解PPT.pdf
