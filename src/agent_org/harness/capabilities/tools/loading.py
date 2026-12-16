@@ -1,17 +1,24 @@
-'''装配公共工具目录，保留宿主指定的旧版 Skill 和常驻插件目录接入方式。'''
+'''装配 Harness 内的技能与插件公共目录，兼容宿主显式指定的旧版清单。'''
 
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from contextlib import ExitStack
 import inspect
+import json
 from pathlib import Path
 
-from ..plugins.loader import _Plugin, read_plugin
+from ...plugin_metadata import validate_plugin_metadata
+from ..plugins.loader import _Plugin, plugin_file, read_plugin
 from ..plugins.manager import PluginBindings
+from ..skills.loader import directory_skills
 from .catalog import plugin_documents
 from .extensions import ToolExtensions
+from .plugins import ToolPluginManifest
 from .registry import ToolRegistry
+
+
+CAPABILITIES_ROOT: Path = Path(__file__).resolve().parents[1]
 
 
 class ToolCatalog:
@@ -50,11 +57,48 @@ class ToolCatalog:
         self.resources.close()
         self.registry.release()
 
+    def _index_skills(self, root: Path, plugin_id: str | None = None) -> tuple[str, ...]:
+        '''登记目录下的技能，返回名称供插件开关使用。例如 _index_skills(root, 'office')。'''
+        names: list[str] = []
+        for skill in directory_skills(root, plugin_id=plugin_id):
+            if skill.id in self.skills:
+                raise ValueError(f'Duplicate Skill ID: {skill.id}')
+            self.skills[skill.id] = skill
+            names.append(skill.id)
+        return tuple(names)
+
+    def _discover_packages(self) -> None:
+        '''索引独立技能与插件内的技能。示例：宿主初始化时执行 _discover_packages()。
+
+        插件清单只提供归属和目录信息，扫描阶段不导入插件的工具实现。
+        '''
+        self._index_skills(CAPABILITIES_ROOT / 'skills')
+        plugins = CAPABILITIES_ROOT / 'plugins'
+        for path in sorted(plugins.glob('*/plugin.json')):
+            manifest_path = plugin_file(plugins, path)
+            data = json.loads(manifest_path.read_text(encoding='utf-8-sig'))
+            if not isinstance(data, dict):
+                raise ValueError(f'无效的插件清单：{path}')
+            identifier = data.get('id')
+            if not isinstance(identifier, str) or not identifier.strip():
+                raise ValueError(f'插件清单缺少有效 ID：{path}')
+            validate_plugin_metadata(identifier, data.get('name'), data.get('description'))
+            names = self._index_skills(path.parent / 'skills', identifier)
+            manifest = ToolPluginManifest(
+                id=identifier,
+                name=data['name'],
+                description=data['description'],
+                version=data.get('version', '1'),
+                skills=names,
+            )
+            self.plugins.register_plugin(manifest, (), skill_ids=names)
+
     def discover(self) -> None:
         '''扫描一次公共插件与 Skill 目录。例如初始化时调用 catalog.discover()。'''
-        # 仅显式指定的旧目录使用文件发现。包内工具由宿主从唯一的内置清单装配。
         if self.skills_directory is None:
+            self._discover_packages()
             return
+        # 显式传入的旧版可信目录保持原有装配规则，不与包内同名条目混合。
         common = sorted((self.skills_directory / "common").glob("*/plugin.json"))
         common_manifest = self.skills_directory / "common" / "plugin.json"
         if common_manifest.is_file():

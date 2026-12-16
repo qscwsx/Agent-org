@@ -162,7 +162,7 @@ class SkillManager:
             raise ValueError('Installed plugin Skill is supplied as content, not a host path')
         if plugin.skill is None:
             raise ValueError(f"Plugin has no Skill file: {skill_id}")
-        return plugin_file(plugin, plugin.skill)
+        return plugin_file(plugin.root, plugin.skill)
 
     def read_skill(self, skill_id: str, *, include_location: bool = False) -> str:
         '''读取获准的正文。例如 read_skill('报价', include_location=True) 同时提供文件位置。

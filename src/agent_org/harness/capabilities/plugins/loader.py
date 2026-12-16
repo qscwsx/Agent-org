@@ -115,10 +115,10 @@ def read_plugin(path: Path, *, is_common: bool = False, document: dict | None = 
     )
 
 
-def plugin_file(plugin: _Plugin, path: Path) -> Path:
-    '''再次核对文件归属。例如 plugin_file(plugin, path) 返回真实文件。'''
+def plugin_file(root: Path, path: Path) -> Path:
+    '''按已解析的目录核对文件归属。例如 plugin_file(plugin.root, path) 返回真实文件。'''
     resolved = path.resolve()
-    if not resolved.is_relative_to(plugin.root):
+    if not resolved.is_relative_to(root):
         raise ValueError(f"Plugin file is outside its root: {path}")
     if not resolved.is_file():
         raise FileNotFoundError(path)

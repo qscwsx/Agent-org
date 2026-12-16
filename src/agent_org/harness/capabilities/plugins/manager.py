@@ -74,7 +74,7 @@ class PluginBindings:
         # 导入前重新检查路径，避免索引后的路径变动。
         if plugin.registry_path is None:
             raise ValueError('TOOL_PLUGIN_ENTRY_REQUIRED')
-        plugin_file(plugin, plugin.registry_path)
+        plugin_file(plugin.root, plugin.registry_path)
         module_name = f"_agent_tool_{uuid4().hex}"
         spec = importlib.util.spec_from_file_location(
             module_name,
@@ -105,7 +105,7 @@ class PluginBindings:
                     raise TypeError(f"Tool entry must be a synchronous Python function: {name}")
                 functions.append(function)
             instructions = {
-                name: plugin_file(plugin, path).read_text(encoding='utf-8')
+                name: plugin_file(plugin.root, path).read_text(encoding='utf-8')
                 for name, path in plugin.instructions
             }
             dependencies = dict(plugin.dependencies)
