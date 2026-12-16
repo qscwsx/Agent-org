@@ -58,7 +58,7 @@ class SkillDeliveryTest(TestCase):
         body = '先核对报价。\n\n最后记录税费口径。'
         skill = SkillSpec('quote', '报价流程', body)
         self.state.register_skills([skill])
-        call = ToolCall('read-1', 'skill', {'query': 'quote', 'purpose': '查看报价流程'})
+        call = ToolCall('read-1', 'skill', {'name': 'quote'})
         model = SkillReplay([call, None])
         session = ConversationSession('工作说明', self.journal)
         result = session.run('读取流程', adapter=self.adapter, state=self.state, model=model, cancel_event=Event())
@@ -89,13 +89,13 @@ class SkillDeliveryTest(TestCase):
         self.assertEqual(model.requests[1][-1]['tool_call_id'], reread.id)
         self.assertEqual(model.requests[1][-1]['content'], body)
 
-    def test_skill_only_reads_by_id(self) -> None:
-        '''旧查询指令不能取得目录。例如 list all 作为未知 ID 返回错误，随后仍可按 ID 读取。'''
+    def test_skill_only_reads_by_name(self) -> None:
+        '''按名称精确匹配。例如大小写、首尾空格或旧查询指令均不能命中 quote。'''
         self.state.register_skills([SkillSpec('quote', '报价流程', '核对税率。', (lookup,))])
         snapshot = self.adapter.snapshot(state=self.state)
-        for query in ('list all', '  LIST   ALL ', 'missing'):
-            with self.subTest(query=query):
-                call = ToolCall('旧查询', 'skill', {'query': query})
+        for name in ('list all', '  LIST   ALL ', 'missing', 'Quote', ' quote '):
+            with self.subTest(name=name):
+                call = ToolCall('名称错误', 'skill', {'name': name})
                 result, = self.adapter.execute_tool_calls([call], state=self.state)
                 self.assertFalse(result.content['success'])
                 message = result.content['error']['message']
@@ -104,7 +104,7 @@ class SkillDeliveryTest(TestCase):
                 self.assertNotIn('核对税率', message)
                 self.assertFalse(self.state.active_skill_ids)
         self.assertEqual(self.adapter.snapshot(state=self.state).schemas(), snapshot.schemas())
-        read = ToolCall('读取', 'skill', {'query': 'quote'})
+        read = ToolCall('读取', 'skill', {'name': 'quote'})
         result, = self.adapter.execute_tool_calls([read], state=self.state)
         self.assertEqual(result.content, '核对税率。')
         self.assertIn('lookup', self.adapter.snapshot(state=self.state).schemas())
@@ -114,7 +114,7 @@ class SkillDeliveryTest(TestCase):
         body = ('核对标签。\n```tool-example\n'
                 '{"tool":"lookup","intent":"查看标签","arguments":{"purpose":"核对标签"}}\n```')
         self.state.register_skills([SkillSpec('labels', '标签查询', body, (lookup,))])
-        args = {'query': 'labels', 'purpose': '查看查询说明'}
+        args = {'name': 'labels'}
         session = ConversationSession('工作说明', self.journal)
         previous = self.adapter.snapshot(state=self.state)
         for strict in (True, False):
@@ -162,11 +162,25 @@ class SkillDeliveryTest(TestCase):
         session.history.append_jsonl(self.journal, ToolMessage(call.id, 'Skill quote 已加载'))
         restored = ConversationSession.restore('工作说明', self.journal)
         self.assertEqual(restored.active_skills, {'quote'})
-        model = SkillReplay([ToolCall('new-read', 'skill', call.arguments), None])
+        model = SkillReplay([ToolCall('new-read', 'skill', {'name': 'quote'}), None])
         restored.run('再次查看', adapter=self.adapter, state=self.state, model=model, cancel_event=Event())
         self.assertNotIn('旧版报价正文', model.requests[0][0]['content'])
         self.assertEqual(model.requests[1][0], model.requests[0][0])
         self.assertEqual(model.requests[1][-1]['content'], body)
+
+    def test_recover_name_after_checkpoint(self) -> None:
+        '''崩溃后从新格式回执恢复。例如 name=quote 的成功回执恢复本轮已读集合。'''
+        session = ConversationSession('工作说明', self.journal)
+        call = ToolCall('读取', 'skill', {'name': 'quote'})
+        session.history.messages = [
+            SystemMessage('工作说明'),
+            UserMessage('查看报价流程'),
+            AssistantMessage(tool_calls=[call], finish_reason='tool_calls'),
+        ]
+        session.checkpoint('interrupted')
+        session.history.append_jsonl(self.journal, ToolMessage(call.id, '核对税率。'))
+        restored = ConversationSession.restore('工作说明', self.journal)
+        self.assertEqual(restored.active_skills, {'quote'})
 
     def test_unavailable_example_rolls_back_activation(self) -> None:
         '''示例依赖本轮隐藏的工具时拒绝整次读取。示例：停用 view_image 后尝试激活 lookup。'''
@@ -174,7 +188,7 @@ class SkillDeliveryTest(TestCase):
         body = ('```tool-example\n{"tool":"view_image","intent":"查看图片",'
                 '"arguments":{"path":"a.png"}}\n```')
         self.state.register_skills([SkillSpec('labels', '标签查询', body, (lookup,))])
-        call = ToolCall('bad', 'skill', {'query': 'labels'})
+        call = ToolCall('bad', 'skill', {'name': 'labels'})
         result, = self.adapter.execute_tool_calls([call], state=self.state)
         self.assertFalse(result.content['success'])
         self.assertNotIn('lookup', self.adapter.snapshot(state=self.state).schemas())

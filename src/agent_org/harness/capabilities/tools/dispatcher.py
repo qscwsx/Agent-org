@@ -66,7 +66,7 @@ def dispatch_batch(
                     'error': {'code': 'INVALID_ARGUMENT', 'message': 'Tool name must be a string'},
                 },
             )
-        # 宿主直接调用与模型调用共用校验逻辑，启用用途扩展时要求填写 purpose。
+        # 模型调用采用预校验的结构化错误，未启用扩展的直接调用沿用原有格式反馈。
         if not isinstance(call.arguments, dict) and 'presentation.purpose' not in state.extensions:
             return ToolMessage(call.id, '工具格式错误')
         failure = failures[call.id]

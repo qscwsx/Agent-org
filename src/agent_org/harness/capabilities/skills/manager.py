@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
+from html import escape
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -151,7 +152,7 @@ class SkillManager:
             or skill_id not in self._skills
             and skill_id not in self._contributed_skills
         ):
-            raise ValueError('Skill 不存在，请使用当前 Skill 目录中的完整 ID。')
+            raise ValueError('技能不存在，请使用当前会话技能目录中的准确名称。')
         return self._contributed_skills.get(skill_id) or self._skills[skill_id]
 
     def get_skill_path(self, skill_id: str) -> Path:
@@ -163,22 +164,38 @@ class SkillManager:
             raise ValueError(f"Plugin has no Skill file: {skill_id}")
         return plugin_file(plugin, plugin.skill)
 
-    def read_skill(self, skill_id: str) -> str:
-        '''激活获准的配套工具并返回完整正文。例如 read_skill('报价') 返回本次调用的文本结果。'''
+    def read_skill(self, skill_id: str, *, include_location: bool = False) -> str:
+        '''读取获准的正文。例如 read_skill('报价', include_location=True) 同时提供文件位置。
+
+        宿主直接读取时默认只返回正文。内存注册的 Skill 没有文件位置，始终只返回正文。
+        '''
         try:
             with self._lock:
                 previous = self._loaded_skills.get(skill_id)
-                self.on_skill_read(skill_id)
+                path = self.on_skill_read(skill_id)
                 try:
                     # 激活后再取实际可见的工具，正文可以引用刚注册的配套工具。
                     schemas = {
                         spec.name: spec.model_schema()['function']['parameters']
                         for spec in self.worker.validate_catalog().specs
                     }
-                    return render_documentation(
+                    content = render_documentation(
                         self._loaded_skills[skill_id].content,
                         schemas,
                         strict=strict_tool_examples.get(),
+                    )
+                    if not include_location or path is None:
+                        return content
+                    # 用本次成功读取的文件定位配套资源，避免相对路径误指向任务工作区。
+                    return (
+                        f'<skill_content name="{escape(skill_id)}">\n'
+                        '<skill_resources>\n'
+                        f'技能文件：{path}\n'
+                        f'基础目录：{path.parent}\n'
+                        '正文中的相对路径以此目录为基准，按需读取引用的资源。\n'
+                        '</skill_resources>\n\n'
+                        f'<skill_instructions>\n{content}\n</skill_instructions>\n'
+                        '</skill_content>'
                     )
                 except BaseException:
                     # 示例无法按当前权限或协议交付时，撤销此次读取产生的状态变化。
@@ -220,17 +237,18 @@ class SkillManager:
             if set(spec.requires_tools) - schemas.keys():
                 raise ValueError('TOOL_DEPENDENCY_MISSING: ' + spec.name)
 
-    def on_skill_read(self, skill_id: str) -> None:
-        """显式加载一次。例如 on_skill_read('tax') 在本作用域激活获准工具。"""
+    def on_skill_read(self, skill_id: str) -> Path | None:
+        '''激活获准工具并返回实际读取的路径。例如 on_skill_read('tax') 对内存正文返回 None。'''
         with self._lock:
             plugin = self._get_skill(skill_id)
             if not self._skill_enabled(skill_id):
                 raise ValueError('SKILL_DISABLED: ' + skill_id)
-            content = (
-                plugin.content
-                if isinstance(plugin, SkillSpec)
-                else self.get_skill_path(skill_id).read_bytes().decode('utf-8')
-            )
+            path: Path | None = None
+            if isinstance(plugin, SkillSpec):
+                content = plugin.content
+            else:
+                path = self.get_skill_path(skill_id)
+                content = path.read_bytes().decode('utf-8')
             if not content.strip():
                 raise ValueError('INVALID_PLUGIN_SKILL')
             if skill_id in self._active_skills:
@@ -239,7 +257,7 @@ class SkillManager:
                 self._loaded_skills[skill_id] = replace(
                     self._loaded_skills[skill_id], content=content
                 )
-                return
+                return path
             if isinstance(plugin, SkillSpec):
                 specs = tuple(replace(tool_spec(tool), instructions='') for tool in plugin.tools)
                 self.validate_content(content, specs)
@@ -272,3 +290,4 @@ class SkillManager:
             self._skill_disposers[skill_id] = remove
             self._loaded_skills[skill_id] = SkillSpec(skill_id, plugin.description, content, specs)
             self._active_skills.add(skill_id)
+            return path

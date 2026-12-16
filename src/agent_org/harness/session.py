@@ -78,17 +78,24 @@ class ConversationSession:
             session.active_skills = set(saved.get('active_skills', []))
             # 检查点已有激活集合，只用尚未写入检查点的工具结果补全崩溃前的读取。
             checkpoint_count = len(saved.get('messages', [])) if 'active_skills' in saved else 0
-            reads: dict[str, object] = {}
+            reads: dict[str, str] = {}
             for index, message in enumerate(messages):
                 if isinstance(message, AssistantMessage):
                     for call in message.tool_calls:
                         if call.name == 'skill' and isinstance(call.arguments, dict):
-                            reads[call.id] = call.arguments.get('query')
+                            # 新请求只接受 name。旧日志使用 query，旧版读取时曾去除首尾空格。
+                            name = call.arguments.get('name')
+                            if isinstance(name, str):
+                                reads[call.id] = name
+                            elif isinstance(legacy := call.arguments.get('query'), str):
+                                reads[call.id] = legacy.strip()
                 elif (index >= checkpoint_count and isinstance(message, ToolMessage)
                       and message.tool_call_id in reads):
-                    query = reads[message.tool_call_id]
-                    if isinstance(query, str) and isinstance(message.content, str) and not message.content.startswith('[Sandbox Skill: documentation only.'):
-                        session.active_skills.add(query.strip())
+                    if (
+                        isinstance(message.content, str)
+                        and not message.content.startswith('[Sandbox Skill: documentation only.')
+                    ):
+                        session.active_skills.add(reads[message.tool_call_id])
             session.usage = saved.get('usage')
             session._sandbox_agent = saved.get('sandbox_agent')
             if 'sandbox_task' in saved:

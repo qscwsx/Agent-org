@@ -26,7 +26,7 @@ class CapabilityManagerTest(TestCase):
         first = host.tools.snapshot(state=quote)
         self.assertEqual(first.catalog, (("tax", "报价流程"),))
         self.assertEqual(set(first.schemas()), {"skill"})
-        call = ToolCall("读取", "skill", {"query": "tax"})
+        call = ToolCall("读取", "skill", {"name": "tax"})
         result, = host.tools.execute_tool_calls([call], state=quote, snapshot=first)
         self.assertEqual(result.content, guide.content)
         host.close_worker(quote)

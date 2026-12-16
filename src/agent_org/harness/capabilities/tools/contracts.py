@@ -15,7 +15,7 @@ def runtime_tool(
 ) -> Callable:
     """发布业务签名，在最终执行时由可信运行时补齐内部参数。
 
-    示例：runtime_tool(skill, ('state',), worker_arguments) 发布仅含 query 的函数。
+    示例：runtime_tool(skill, ('state',), worker_arguments) 发布仅含 name 的函数。
     """
     signature = inspect.signature(function)
     public = [p for name, p in signature.parameters.items() if name not in fields]
@@ -47,7 +47,7 @@ def transform_tool(function: Callable, transform: Callable[[Callable], Callable]
         return transform(admitted)(**arguments)
 
     published.runtime_invoke = invoke
-    for name in ('requires_sandbox', 'uses_binding_reader', 'scheduling_barrier'):
+    for name in ('requires_sandbox', 'uses_binding_reader', 'scheduling_barrier', 'loads_skills'):
         if getattr(function, name, False):
             setattr(published, name, True)
     return published

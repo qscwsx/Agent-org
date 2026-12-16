@@ -8,13 +8,14 @@ from .extensions import InputExtension
 
 
 class PurposeExtension(InputExtension):
-    '''为已发布的工具添加 purpose 字段。示例：PurposeExtension().tools([read])。'''
+    '''给技能加载入口以外的工具添加 purpose。示例：PurposeExtension().tools([read])。'''
 
     def __init__(self) -> None:
         '''定义调用目的的字段说明和校验约束。示例：state.extensions.add(PurposeExtension())。'''
         super().__init__(
             id='presentation.purpose',
             field='purpose',
+            applies_to=lambda function: not getattr(function, 'loads_skills', False),
             annotation=str,
             schema={
                 'type': 'string',

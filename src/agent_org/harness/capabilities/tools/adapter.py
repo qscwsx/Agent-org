@@ -95,12 +95,17 @@ class ToolAdapter:
             ids.add(call.id)
         functions = {spec.name: spec.function for spec in snapshot.specs}
         schemas = snapshot.schemas()
-        require_purpose = 'presentation.purpose' in active.extensions
+        # 同一批次可能既有按名称读取的 Skill，又有必须说明用途的工具。
+        # 按本步实际发布的扩展校验，避免给未声明 purpose 的工具强加必填字段。
+        purpose_tools = {
+            name for name, schema in schemas.items()
+            if 'presentation.purpose' in schema.get('x-input-extensions', {})
+        }
         failures = {
             call.id: validate_call(
                 call,
                 schemas.get(call.name),
-                require_purpose=require_purpose,
+                require_purpose=call.name in purpose_tools,
                 reserved=RUNTIME_FIELDS,
             )
             for call in calls

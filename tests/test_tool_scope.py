@@ -162,6 +162,10 @@ class ToolScopeTest(TestCase):
         quote = host.open_worker('报价')
         notes = host.open_worker('纪要')
         self.assertEqual(quote.read_skill('quote'), '按含税价核对。')
+        located = quote.read_skill('quote', include_location=True)
+        self.assertIn(str((folder / 'guide.md').resolve()), located)
+        self.assertIn(f'基础目录：{folder.resolve()}', located)
+        self.assertIn('<skill_instructions>\n按含税价核对。\n</skill_instructions>', located)
         self.assertEqual(quote.active_skill_ids, {'quote'})
         self.assertFalse(notes.active_skill_ids)
 

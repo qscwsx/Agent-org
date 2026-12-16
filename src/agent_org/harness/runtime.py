@@ -337,10 +337,10 @@ class WorkerRuntime:
         """委派给 skills。示例 state.get_skill_path('tax')。"""
         return self.skills.get_skill_path(skill_id)
 
-    def read_skill(self, skill_id: str) -> str:
-        """委派给 skills。示例 state.read_skill('tax')。"""
-        return self.skills.read_skill(skill_id)
+    def read_skill(self, skill_id: str, *, include_location: bool = False) -> str:
+        '''例如 state.read_skill('tax', include_location=True) 为文件型技能附上资源位置。'''
+        return self.skills.read_skill(skill_id, include_location=include_location)
 
     def on_skill_read(self, skill_id: str) -> None:
         """委派给 skills。示例 state.on_skill_read('tax')。"""
-        return self.skills.on_skill_read(skill_id)
+        self.skills.on_skill_read(skill_id)

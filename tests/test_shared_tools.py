@@ -97,7 +97,7 @@ class SharedToolsTest(TestCase):
         self.quote.register_skills([skill])
         path = self.root / 'quote.jsonl'
         session = ConversationSession('报价', path)
-        read = ToolCall('读流程', 'skill', {'query': 'tax', 'purpose': '查报价口径'})
+        read = ToolCall('读流程', 'skill', {'name': 'tax'})
         model = SkillReplay([read, None], strict=True)
         session.run(
             '核对报价', model=model, adapter=self.host.tools, state=self.quote, cancel_event=Event(),

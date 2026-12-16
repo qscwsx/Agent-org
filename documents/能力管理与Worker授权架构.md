@@ -110,7 +110,7 @@ with Host(sandbox_directory=None) as host:
 
 | 模型操作 | Worker 与管理组件的处理 |
 | --- | --- |
-| 用 `skill` 按 ID 读取 | Worker 核对权限后由 `SkillManager` 读取正文，通过原工具消息返回。读取不启动插件，也不注册工具 |
+| 用 `skill` 按名称读取 | 模型只传 `name`。Worker 核对权限后，由 `SkillManager` 通过原工具消息返回正文及可用的资源位置。读取不启动插件，也不注册工具 |
 | 用 `plugin` 启动已有插件 | Worker 核对权限，`PluginManager` 装配插件，`WorkerRuntime` 将获准工具注册到自己的作用域，下一次请求生效 |
 | 调用具体工具 | 按原快照校验参数，执行前向 Worker 复核当前授权。沙箱和外部服务继续检查具体操作权限 |
 

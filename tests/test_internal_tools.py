@@ -15,6 +15,7 @@ from agent_org.harness.context.messages import ToolCall
 from agent_org.harness.model.protocol_model import ProtocolModel
 from agent_org.harness.capabilities.tools.builtin import MANIFEST
 from agent_org.harness.capabilities.tools.catalog import directory_tools
+from agent_org.harness.capabilities.tools.contracts import SkillSpec
 from agent_org.harness.capabilities.tools.presentation import PurposeExtension
 from agent_org.harness.capabilities.tools.strict_codec import _compile, decode_arguments, encode_arguments
 from agent_org.sandbox.session import TOOL_OPERATIONS
@@ -146,21 +147,39 @@ class BuiltinToolsTest(TestCase):
             self.assertIn("data:image/png;base64,", json.dumps(projected[-1]))
             self.assertNotIn("base64", json.dumps(messages))
 
-    def test_skill_purpose_schema(self) -> None:
-        '''读取正文时需要完整 ID 与用途。例如用 quote 检查普通和严格参数格式。'''
+    def test_skill_name_schema(self) -> None:
+        '''普通和严格模式均只发布 name。例如 quote 不需要 purpose，也不接受旧字段。'''
         snapshot = self.adapter.snapshot(state=self.state)
         skill = next(spec for spec in snapshot.specs if spec.name == "skill")
-        schema = skill.model_schema()["function"]["parameters"]
-        arguments = {"query": "quote", "purpose": "读取报价流程"}
-        self.assertNotIn("list all", json.dumps(skill.model_schema()).casefold())
-        validator = Draft7Validator(schema)
-        validator.validate(arguments)
-        for invalid in (
-            {"query": "quote"},
-            {"purpose": "读取报价流程"},
-            {**arguments, "purpose": ""},
-            {**arguments, "purpose": "  "},
-        ):
-            self.assertFalse(validator.is_valid(invalid))
+        definition = skill.model_schema()["function"]
+        self.assertIn("先调用", definition["description"])
+        schema = definition["parameters"]
+        arguments = {"name": "quote"}
+        for published in (schema, _compile(schema, schema)):
+            self.assertEqual(set(published["properties"]), {"name"})
+            self.assertEqual(published["required"], ["name"])
+            self.assertEqual(published["properties"]["name"]["type"], "string")
+            validator = Draft7Validator(published)
+            validator.validate(arguments)
+            for invalid in (
+                {}, {"name": ""}, {"name": "  "}, {"name": 1},
+                {"query": "quote"}, {**arguments, "purpose": "读取报价流程"},
+            ):
+                self.assertFalse(validator.is_valid(invalid))
         snapshot.instructions(strict=True)
         self.assertEqual(decode_arguments(encode_arguments(arguments, schema), schema), arguments)
+
+    def test_skill_mixed_batch(self) -> None:
+        '''同一批次分别检查参数。例如仅 skill 免填用途，查看图片仍然需要用途。'''
+        self.state.register_skills([SkillSpec("quote", "报价流程", "先核对税费。")])
+        calls = [
+            ToolCall("原参数", "skill", {"query": "quote", "purpose": "读取流程"}),
+            ToolCall("多余字段", "skill", {"name": "quote", "purpose": "读取流程"}),
+            ToolCall("名称", "skill", {"name": "quote"}),
+            ToolCall("截图", "view_image", {"path": "/workspace/evidence/screenshots/a.png"}),
+        ]
+        old, extra, loaded, image = self.adapter.execute_tool_calls(calls, state=self.state)
+        for rejected in (old, extra):
+            self.assertEqual(rejected.content["error"]["code"], "INVALID_TOOL_ARGUMENTS")
+        self.assertEqual(loaded.content, "先核对税费。")
+        self.assertEqual(image.content["error"]["code"], "INVALID_TOOL_PURPOSE")

@@ -43,7 +43,7 @@ with Host() as host:
 ```
 
 - **续聊与重启。** 同一进程中继续调用同一实例的 `run`。重启后用 `ConversationSession.restore(prompt, journal, adapter=adapter, state=state)` 读取同名的 `.checkpoint.json` 和其后追加的完整 JSONL 记录。宿主用原 Worker ID 打开状态，重新应用工具、MCP 和沙箱授权。检查点保存 Worker ID、消息、已加载 Skill 的 ID、用量及事项身份。旧检查点依据原沙箱归属和宿主提供的记录路径恢复。[记录恢复](../src/agent_org/harness/context/recovery.py)
-- **恢复已读 Skill。** 宿主重新应用工具选择，只恢复仍获准的 Skill。新版会话从原工具消息续接正文。旧会话若只有加载确认，需要正文时可用同一 ID 再读一次。[Skill 读取](工具使用说明.md#skill) · [恢复回归](../tests/test_skill_delivery.py)
+- **恢复已读 Skill。** 宿主重新应用工具选择，只恢复仍获准的 Skill。新版会话从原工具消息续接正文。旧记录仍可用此前的 query 字段识别已读技能。新调用仅传 name，旧会话缺少正文时也按新格式重读。[Skill 读取](工具使用说明.md#skill) · [恢复回归](../tests/test_skill_delivery.py)
 - **恢复沙箱与 MCP 调用。** 若有沙箱历史，须提供对应 Agent 和事项的有效绑定。缺失的沙箱工具回执按原调用核对。第三方 MCP 调用有回执时沿用原结果，缺少回执时按原调用号报告结果未知。恢复连接后可用已授权的查询工具核实。[沙箱绑定恢复](Windows沙箱接入与验收.md#暂停重绑与恢复) · [MCP 故障处理](MCP客户端接入方案.md#首版范围与故障处理)
 - **回合控制。** `run(..., on_event=callback)` 可观察用量和工具起止。`request_cancel()` 中断当前执行。同一会话的回合和 `run_maintenance` 共用执行锁。已绑定沙箱时，宿主另可用 `interject(text)` 投递用户补充，用 `pause()` 和 `resume()` 控制暂停与恢复。[会话实现](../src/agent_org/harness/session.py)
 
@@ -75,4 +75,4 @@ with Host() as host:
 
 流式请求分别限制等待首个片段、后续片段空闲和关闭的时间。`usage_snapshot` 根据最近一次请求的供应商用量和已知模型窗口计算占用；窗口未知时返回 `unknown`。需要排查中断或上下文告警时，可查看对应模块。[流执行与取消](../src/agent_org/harness/model/cancellable_stream.py) · [流重试策略](../src/agent_org/harness/model/stream_policy.py) · [上下文用量](../src/agent_org/harness/model/context_usage.py)
 
-工具集按每一步生成快照。`adapter.snapshot(state=state).schemas()` 包含取快照时已安装的工具扩展。Worker 初始化时加入 `purpose`。如模型启用了严格传输，另需核对编码后的模型请求。[工具适配器](../src/agent_org/harness/capabilities/tools/adapter.py) · [严格参数编解码](../src/agent_org/harness/capabilities/tools/strict_codec.py) · [Worker 工具 Schema 回归](../tests/test_internal_tools.py)
+工具集按每一步生成快照。`adapter.snapshot(state=state).schemas()` 包含取快照时已安装的工具扩展。技能加载工具只接收 `name`，其他工具仍使用 `purpose`。如模型启用了严格传输，另需核对编码后的模型请求。[工具适配器](../src/agent_org/harness/capabilities/tools/adapter.py) · [严格参数编解码](../src/agent_org/harness/capabilities/tools/strict_codec.py) · [Worker 工具 Schema 回归](../tests/test_internal_tools.py)

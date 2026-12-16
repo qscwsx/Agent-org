@@ -6,11 +6,11 @@
     {
       "id": "builtin.skills",
       "name": "技能加载",
-      "description": "按完整 ID 读取当前会话可用的 Skill。",
+      "description": "按当前会话目录中的准确名称加载技能。",
       "tool_metadata": {
         "skill": {
           "name": "加载技能",
-          "description": "按 ID 读取指定技能的完整正文。"
+          "description": "任务点名或明显匹配某项技能时，先加载该技能的完整操作指引。"
         }
       },
       "module": "common.skill",
