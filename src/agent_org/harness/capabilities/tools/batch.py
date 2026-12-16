@@ -6,7 +6,7 @@ from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from typing import TypeAlias
 
-from ..context.messages import ToolCall
+from ...context.messages import ToolCall
 
 CallScope: TypeAlias = Callable[[ToolCall], AbstractContextManager[None]]
 

@@ -16,11 +16,11 @@ from .context.messages import AssistantMessage, ToolCall, ToolMessage, SystemMes
 from .context.recovery import load_records
 from .context.policy import ContextPolicy, ContextTurn
 from .context.plugins import ContextBinding
-from .mcp import TOOL_PREFIX, unknown_result
+from .capabilities.mcp import TOOL_PREFIX, unknown_result
 
 if TYPE_CHECKING:
     from .model.base import ModelAdapter
-    from .tools.adapter import ToolAdapter, WorkerToolState
+    from .capabilities.tools.adapter import ToolAdapter, WorkerToolState
 
 T = TypeVar('T')
 

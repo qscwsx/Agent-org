@@ -5,7 +5,7 @@ from pathlib import Path
 
 from .contracts import ToolInfo
 from .plugins import ToolPluginManifest
-from ..plugin_metadata import validate_plugin_metadata
+from ...plugin_metadata import validate_plugin_metadata
 
 
 def plugin_documents(path: Path) -> list[dict]:

@@ -10,7 +10,7 @@ from .history import MessageHistory
 
 if TYPE_CHECKING:
     from ..model.base import ModelAdapter
-    from ..tools.adapter import ToolAdapter, WorkerToolState
+    from ..capabilities.tools.adapter import ToolAdapter, WorkerToolState
 
 
 @dataclass(frozen=True)

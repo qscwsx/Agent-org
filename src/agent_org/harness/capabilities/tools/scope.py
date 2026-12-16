@@ -8,7 +8,7 @@ from threading import Condition, RLock
 from typing import TYPE_CHECKING, TypeVar
 import sys
 
-from ..log import record
+from ...log import record
 from .batch import BatchHandler, BatchHook
 from .contracts import ToolSpec, tool_spec
 from .extensions import ToolExtensions
@@ -18,7 +18,7 @@ from .snapshot import ToolSnapshot
 from .validation import RUNTIME_FIELDS
 
 if TYPE_CHECKING:
-    from ..runtime import WorkerRuntime
+    from ...runtime import WorkerRuntime
 
 T = TypeVar('T')
 

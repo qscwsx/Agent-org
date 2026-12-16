@@ -12,9 +12,9 @@ from unittest import TestCase
 from agent_org.harness.context.messages import ToolCall
 from agent_org.harness.model.protocol_model import ProtocolModel
 from agent_org.harness.session import ConversationSession, SessionStateError
-from agent_org.harness.tools.adapter import ToolAdapter, WorkerToolState
-from agent_org.harness.tools.batch import BatchInput
-from agent_org.harness.tools.contracts import SkillSpec
+from agent_org.harness.capabilities.tools.adapter import ToolAdapter, WorkerToolState
+from agent_org.harness.capabilities.tools.batch import BatchInput
+from agent_org.harness.capabilities.tools.contracts import SkillSpec
 from test_sandbox_harness import _Binding
 from test_skill_delivery import SkillReplay
 

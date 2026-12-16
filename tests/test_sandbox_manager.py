@@ -17,8 +17,8 @@ from unittest.mock import patch
 
 from agent_org.harness import configuration as cfg
 from agent_org.harness.context.messages import ToolCall
-from agent_org.harness.tools.adapter import ToolAdapter
-from agent_org.harness.tools.presentation import PurposeExtension
+from agent_org.harness.capabilities.tools.adapter import ToolAdapter
+from agent_org.harness.capabilities.tools.presentation import PurposeExtension
 from agent_org.sandbox import Operation, PermissionProfile, SandboxError, SandboxManager, SessionBinding
 from agent_org.sandbox.contracts import ApprovalDecision
 from agent_org.sandbox.storage import connect
@@ -249,7 +249,7 @@ class ManagerTests(TestCase):
 
     def test_missing_executor_and_read_only_snapshot(self) -> None:
         '''核对执行器缺失与只读绑定。例如只读 Worker 可读取文件。'''
-        from agent_org.harness.tools.adapter import ToolAdapter
+        from agent_org.harness.capabilities.tools.adapter import ToolAdapter
         self.manager._shell_paths['7'] = self.root / '不存在.exe'
         with self.assertRaisesRegex(SandboxError, 'pwsh.exe'):
             self.manager.open_session(replace(self.binding, operations={'command.run': 'allow'}))

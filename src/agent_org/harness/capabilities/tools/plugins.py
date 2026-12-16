@@ -19,7 +19,7 @@ if TYPE_CHECKING:
 
 from jsonschema import Draft7Validator
 
-from ..plugin_metadata import validate_plugin_metadata
+from ...plugin_metadata import validate_plugin_metadata
 from .contracts import SkillSpec, ToolInfo, ToolSpec, tool_spec
 
 API_VERSION = 1

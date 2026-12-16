@@ -7,13 +7,13 @@ from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from ..log import LogWriteError, record
+from ...log import LogWriteError, record
 from ..plugins.loader import _Plugin, plugin_file
 from ..tools.contracts import SkillSpec, ToolSpec, tool_spec
 from ..tools.documentation import render_documentation, strict_tool_examples
 
 if TYPE_CHECKING:
-    from ..runtime import WorkerRuntime
+    from ...runtime import WorkerRuntime
 
 
 class SkillManager:

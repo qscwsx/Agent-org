@@ -9,9 +9,9 @@ from contextvars import copy_context
 from copy import deepcopy
 import inspect
 
-from .. import configuration
-from ..context.messages import ToolCall, ToolMessage
-from ..log import LogWriteError, observed, record
+from ... import configuration
+from ...context.messages import ToolCall, ToolMessage
+from ...log import LogWriteError, observed, record
 from .batch import CallScope
 from .operation_contracts import internal_arguments, operation_schemas
 from .scope import ToolScope

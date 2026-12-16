@@ -6,7 +6,7 @@ from functools import wraps
 import re
 from typing import Callable
 
-from ..plugin_metadata import validate_plugin_metadata
+from ...plugin_metadata import validate_plugin_metadata
 from .schema import function_to_tool, validation_schema
 
 

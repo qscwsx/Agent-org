@@ -446,11 +446,11 @@ IPC 可评估 Windows 本地命名管道或受保护的本地 RPC；当前不指
 
 | 阶段 | 主要涉及现有位置 | 最小交付及门槛 |
 | --- | --- | --- |
-| P0：盘点状态与建立回归基线 | `harness/tools/adapter.py`、`harness/session.py`、`harness/agent_loop/loop.py`、`harness/sandbox_tools.py`、`harness/mcp/client.py` | 枚举所有 ToolAdapter 创建、attach/bind、close、snapshot、执行、回调注册调用点；标明每个字段属于宿主、Worker、回合、批次或后端；核实 `prepare_batch()` 当前调用点及可复用的前置扩展接口；保存原回归结果。不得先做单例替换 |
+| P0：盘点状态与建立回归基线 | `harness/capabilities/tools/adapter.py`、`harness/session.py`、`harness/agent_loop/loop.py`、`harness/sandbox_tools.py`、`harness/capabilities/mcp/client.py` | 枚举所有 ToolAdapter 创建、attach/bind、close、snapshot、执行、回调注册调用点；标明每个字段属于宿主、Worker、回合、批次或后端；核实 `prepare_batch()` 当前调用点及可复用的前置扩展接口；保存原回归结果。不得先做单例替换 |
 | P1：抽出会话状态与调用凭证 | `tools/adapter.py`（Harness 内）、`contracts.py`、`extensions.py`、`presentation.py`、`tools/sandbox/tools.py`、`sandbox/session.py` | 先在仍各自使用适配器的兼容路径上验证状态显式传递、模型字段隔离、真实沙箱准入、旧代次拒绝。通过后再合并实例 |
-| P2：公共注册与快照作用域 | `harness/tools/adapter.py`、`schema.py`、`validation.py`、`strict_codec.py`、`tools/common/skill.py`、AgentLoop | 宿主创建唯一适配器，AgentLoop 选择工具；实现公共/私有注册、快照归属、修订与禁用竞态；两个 Worker 共用同一对象并有不同工具集 |
+| P2：公共注册与快照作用域 | `harness/capabilities/tools/adapter.py`、`schema.py`、`validation.py`、`strict_codec.py`、`tools/common/skill.py`、AgentLoop | 宿主创建唯一适配器，AgentLoop 选择工具；实现公共/私有注册、快照归属、修订与禁用竞态；两个 Worker 共用同一对象并有不同工具集 |
 | P3：沙箱批次、截图及运行生命周期 | `harness/agent_loop/loop.py`、`harness/sandbox_tools.py`、现有扩展接口（具体位置待核对）、`sandbox_scheduler.py`、`sandbox_delivery.py`、`sandbox_notifications.py`、`harness/session.py`、`model/screenshot_inputs.py` | 优先复用或最小化增加通用批次前置钩子，将 `SandboxTools.prepare_batch()` 接入可信扩展；消除 AgentLoop 的直接沙箱准备依赖；绑定等待所有权移至 Worker 运行时；保留批次版本、短编号、通知、审批、回执和取消；验证 Worker 退出不关闭共享资源 |
-| P4：MCP 作用域与恢复 | `harness/mcp/client.py`、`remote_tools.py`、会话恢复模块 | 独立 MCPServices 注册会话作用域代理；同名服务不同身份；断联/目录刷新/停用/重启隔离；不重复发送 |
+| P4：MCP 作用域与恢复 | `harness/capabilities/mcp/client.py`、`remote_tools.py`、会话恢复模块 | 独立 MCPServices 注册会话作用域代理；同名服务不同身份；断联/目录刷新/停用/重启隔离；不重复发送 |
 | P5：切换生产入口并更新文档 | 宿主创建/恢复入口、所有生产 `ToolAdapter()` 和旧关闭路径、测试与接入文档 | 全部生产 Worker 注入同一适配器，旧调用语义通过适配层或迁移显式替代；完整 Windows 原生测试和隔离协议回放通过。禁止混用新旧绑定权限路径 |
 | P6：可选 IPC | 独立服务和客户端边界 | 仅当 Worker 进程拆分确有需求时实施，另加身份认证、回执和故障测试 |
 

@@ -10,8 +10,8 @@ Agent-org 面向多任务协作。首版设计中，Router 理解用户目标、
 
 ### 工具说明与验证
 
-- 内置工具及清单放在 [harness/tools/builtin/](src/agent_org/harness/tools/builtin/)。内置 Skill 和插件分别放在 `harness/skills/builtin/`、`harness/plugins/builtin/`，外置扩展放在根目录的 `skills/` 和 `plugins/`。插件工具随插件存放。详见[目录约定](documents/Skill目录与工具存放约定.md)和[工具使用说明](documents/工具使用说明.md)。
-- `src/agent_org/harness/tools/` 负责注册、Schema、参数校验和调度。Worker 通过 MCP 客户端连接第三方服务，并将获准的远端工具注册到宿主共享适配器中本 Worker 的作用域。
+- 内置工具及清单放在 [harness/capabilities/tools/builtin/](src/agent_org/harness/capabilities/tools/builtin/)。内置 Skill 和插件分别放在 `harness/capabilities/skills/builtin/`、`harness/capabilities/plugins/builtin/`，外置扩展放在根目录的 `skills/` 和 `plugins/`。插件工具随插件存放。详见[目录约定](documents/Skill目录与工具存放约定.md)和[工具使用说明](documents/工具使用说明.md)。
+- `src/agent_org/harness/capabilities/tools/` 负责注册、Schema、参数校验和调度。Worker 通过 MCP 客户端连接第三方服务，并将获准的远端工具注册到宿主共享适配器中本 Worker 的作用域。
 - 工具调用说明优先写在工具和参数的 `description` 中。工具描述写清用途、适用时机、关键限制和返回结果，参数描述写清格式、单位和默认值。只有模型还需要额外说明时，才考虑通过 `ToolSpec.instructions` 补充到系统提示词中。避免在系统提示词或 few-shot 中重复已有描述。
 - 工具变更时，同步更新受影响的代码注释、Skill、README 和开发文档，使说明与实现和 Schema 一致。
 - 按实际会话提供工具启用状态、权限边界和旧运行的兼容规则。分别核对受影响模式下模型收到的可用工具、Schema 和权限说明，清理过时的字段、调用方式和权限描述。

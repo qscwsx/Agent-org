@@ -13,10 +13,10 @@ from unittest.mock import patch
 
 from agent_org.harness.context.messages import ToolCall, ToolMessage, UserMessage
 from agent_org.harness.session import ConversationSession, SessionStateError
-from agent_org.harness.tools.adapter import ToolAdapter
-from agent_org.harness.tools.batch import BatchInput
-from agent_org.harness.tools.contracts import SkillSpec, ToolSpec
-from agent_org.harness.tools.plugins import (
+from agent_org.harness.capabilities.tools.adapter import ToolAdapter
+from agent_org.harness.capabilities.tools.batch import BatchInput
+from agent_org.harness.capabilities.tools.contracts import SkillSpec, ToolSpec
+from agent_org.harness.capabilities.tools.plugins import (
     ToolContribution,
     ToolPluginContext,
     ToolPluginManifest,
@@ -24,7 +24,7 @@ from agent_org.harness.tools.plugins import (
     ToolPluginRegistry,
     ToolPluginSession,
 )
-from agent_org.harness.tools.validation import validate_call
+from agent_org.harness.capabilities.tools.validation import validate_call
 from test_shared_tools import echo
 from test_skill_delivery import SkillReplay
 
@@ -168,7 +168,7 @@ class ToolScopeTest(TestCase):
             ]
         )
         session = ConversationSession('报价', self.path)
-        with patch('agent_org.harness.tools.adapter.validate_call', wraps=validate_call) as check:
+        with patch('agent_org.harness.capabilities.tools.adapter.validate_call', wraps=validate_call) as check:
             session.run(
                 '开始', model=replay, adapter=self.host, state=self.worker, cancel_event=Event()
             )

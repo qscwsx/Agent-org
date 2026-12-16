@@ -29,7 +29,7 @@ from agent_org.harness.model.protocols.receipts import delivery_receipt
 from agent_org.harness.sandbox_notifications import request_view
 from agent_org.harness.sandbox_delivery import DeliveryLedger
 from agent_org.harness.session import ConversationSession
-from agent_org.harness.tools.adapter import ToolAdapter, WorkerToolState
+from agent_org.harness.capabilities.tools.adapter import ToolAdapter, WorkerToolState
 from agent_org.sandbox.contracts import SandboxError
 from agent_org.sandbox.session import TOOL_OPERATIONS
 

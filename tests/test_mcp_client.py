@@ -18,12 +18,13 @@ from agent_org.harness.context.messages import ToolCall, ToolMessage
 from agent_org.harness.session import ConversationSession
 from agent_org.harness.agent_loop.loop import AgentLoop
 from agent_org.harness.model.protocol_model import ProtocolModel
-from agent_org.harness.mcp.client import (
+from agent_org.harness.capabilities import CapabilityManager
+from agent_org.harness.capabilities.mcp.client import (
     HttpEndpoint, MCPServices, ServiceSelection, StdioEndpoint, test_connection as probe,
 )
-from agent_org.harness.tools.adapter import ToolAdapter, ToolSnapshot
-from agent_org.harness.tools.presentation import PurposeExtension
-from agent_org.harness.tools.strict_codec import decode_arguments, encode_arguments
+from agent_org.harness.capabilities.tools.adapter import ToolAdapter, ToolSnapshot
+from agent_org.harness.capabilities.tools.presentation import PurposeExtension
+from agent_org.harness.capabilities.tools.strict_codec import decode_arguments, encode_arguments
 
 
 class ClientTest(unittest.TestCase):
@@ -31,11 +32,12 @@ class ClientTest(unittest.TestCase):
 
     def setUp(self) -> None:
         '''为每个用例创建隔离宿主及其报价 Worker。示例：self.services.configure(self.config)。'''
-        self.adapter = ToolAdapter()
-        self.state = self.adapter.open_worker("报价员")
+        manager = CapabilityManager()
+        self.addCleanup(manager.close)
+        self.adapter = manager.tools
+        self.state = manager.open_worker("报价员")
         self.state.extensions.add(PurposeExtension())
-        self.services = MCPServices(self.adapter, state=self.state)
-        self.addCleanup(self.adapter.close)
+        self.services = manager.open_mcp(self.state)
         fixture = Path(__file__).parent / "fixtures" / "mcp_quotes.py"
         self.config = ServiceSelection(
             id="quotes", endpoint=StdioEndpoint(command=sys.executable, args=("-s", str(fixture))),

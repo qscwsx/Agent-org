@@ -22,7 +22,7 @@ def register_builtins(catalog: ToolCatalog, *, include_common: bool) -> None:
     例如 register_builtins(catalog, include_common=True) 装配全部内置定义。
     宿主显式提供函数或旧目录时只补充受沙箱约束的定义，仍需 Worker 绑定后才能使用。
     '''
-    from ...sandbox_tools import bind_sandbox_tool
+    from ....sandbox_tools import bind_sandbox_tool
 
     for row in plugin_documents(MANIFEST):
         manifest = manifest_from_document(row)

@@ -14,43 +14,47 @@ Agent-org/
 ├── plugins/                             # 外置插件
 └── src/agent_org/
     ├── harness/
-    │   ├── capabilities/                # 预留能力管理入口
-    │   ├── skills/
-    │   │   ├── builtin/                 # 内置独立 Skill
-    │   │   └── manager.py               # Worker 的 Skill 读取与激活
-    │   ├── plugins/
-    │   │   ├── builtin/                 # 内置插件
-    │   │   ├── loader.py                # 解析目录插件清单
-    │   │   └── manager.py               # 工具装配和 Worker 插件开关
-    │   └── tools/
-    │       ├── builtin/
-    │       │   ├── manifest.json        # 内置工具清单
-    │       │   ├── arguments.py         # 共享参数约束和调用协议
-    │       │   ├── common/
-    │       │   │   ├── skill.py
-    │       │   │   └── view_image.py
-    │       │   ├── filesystem/
-    │       │   │   ├── read_file.py
-    │       │   │   └── write_file.py
-    │       │   ├── shell/
-    │       │   │   └── powershell.py
-    │       │   └── jobs/
-    │       │       ├── read_job_output.py
-    │       │       ├── write_stdin.py
-    │       │       ├── wait_job.py
-    │       │       ├── cancel_job.py
-    │       │       └── list_jobs.py
-    │       ├── adapter.py               # 工具调用入口
-    │       ├── loading.py               # 公共工具目录与旧目录兼容
-    │       └── ...
+    │   └── capabilities/                    # 能力管理层
+    │       ├── manager.py                   # 宿主统一入口
+    │       ├── mcp/
+    │       │   ├── client.py                # Worker 的 MCP 连接
+    │       │   └── remote_tools.py          # 远端工具映射
+    │       ├── skills/
+    │       │   ├── builtin/                 # 内置独立 Skill
+    │       │   └── manager.py               # Worker 的 Skill 读取与激活
+    │       ├── plugins/
+    │       │   ├── builtin/                 # 内置插件
+    │       │   ├── loader.py                # 解析目录插件清单
+    │       │   └── manager.py               # 工具装配和 Worker 插件开关
+    │       └── tools/
+    │           ├── builtin/
+    │           │   ├── manifest.json        # 内置工具清单
+    │           │   ├── arguments.py         # 共享参数约束和调用协议
+    │           │   ├── common/
+    │           │   │   ├── skill.py
+    │           │   │   └── view_image.py
+    │           │   ├── filesystem/
+    │           │   │   ├── read_file.py
+    │           │   │   └── write_file.py
+    │           │   ├── shell/
+    │           │   │   └── powershell.py
+    │           │   └── jobs/
+    │           │       ├── read_job_output.py
+    │           │       ├── write_stdin.py
+    │           │       ├── wait_job.py
+    │           │       ├── cancel_job.py
+    │           │       └── list_jobs.py
+    │           ├── adapter.py               # 工具调用入口
+    │           ├── loading.py               # 公共工具目录与旧目录兼容
+    │           └── ...
     └── sandbox/                         # Windows 沙箱底层实现
 ```
 
 ## 内置工具目录
 
-[内置清单](../src/agent_org/harness/tools/builtin/manifest.json)中每一项对应一个工具。
-`module` 是相对于 `agent_org.harness.tools.builtin` 的模块名，`function_name` 是入口函数名。
-例如 `shell.powershell` 对应 [shell/powershell.py](../src/agent_org/harness/tools/builtin/shell/powershell.py)。
+[内置清单](../src/agent_org/harness/capabilities/tools/builtin/manifest.json)中每一项对应一个工具。
+`module` 是相对于 `agent_org.harness.capabilities.tools.builtin` 的模块名，`function_name` 是入口函数名。
+例如 `shell.powershell` 对应 [shell/powershell.py](../src/agent_org/harness/capabilities/tools/builtin/shell/powershell.py)。
 清单沿用原有开关 ID，已有的 `builtin.skills` 和 `sandbox.powershell` 等配置继续有效。
 
 工具按功能分组。通用工具放在 `common/`，文件读写、命令执行和作业管理分别放在
@@ -59,7 +63,7 @@ Agent-org/
 
 ## 独立 Skill 目录
 
-内置 Skill 放在 [harness/skills/builtin/](../src/agent_org/harness/skills/builtin/)，
+内置 Skill 放在 [harness/capabilities/skills/builtin/](../src/agent_org/harness/capabilities/skills/builtin/)，
 外置 Skill 放在根目录的 [skills/](../skills/)。每个 Skill 占一个以 ID 命名的子目录，
 至少包含 `SKILL.md`。例如外置 Skill 的入口可以是 `skills/code-review/SKILL.md`。
 
@@ -72,7 +76,7 @@ Agent-org/
 
 ## 插件目录
 
-内置插件放在 [harness/plugins/builtin/](../src/agent_org/harness/plugins/builtin/)，
+内置插件放在 [harness/capabilities/plugins/builtin/](../src/agent_org/harness/capabilities/plugins/builtin/)，
 外置插件放在根目录的 [plugins/](../plugins/)。两类插件均按以下约定组织，以 Office 为例。
 
 ```text

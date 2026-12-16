@@ -12,11 +12,11 @@ from jsonschema import Draft7Validator
 from agent_org.harness import configuration as cfg
 from agent_org.harness.context.messages import ToolCall
 from agent_org.harness.model.protocol_model import ProtocolModel
-from agent_org.harness.tools.adapter import ToolAdapter
-from agent_org.harness.tools.builtin import MANIFEST
-from agent_org.harness.tools.catalog import directory_tools
-from agent_org.harness.tools.presentation import PurposeExtension
-from agent_org.harness.tools.strict_codec import _compile, decode_arguments, encode_arguments
+from agent_org.harness.capabilities.tools.adapter import ToolAdapter
+from agent_org.harness.capabilities.tools.builtin import MANIFEST
+from agent_org.harness.capabilities.tools.catalog import directory_tools
+from agent_org.harness.capabilities.tools.presentation import PurposeExtension
+from agent_org.harness.capabilities.tools.strict_codec import _compile, decode_arguments, encode_arguments
 from agent_org.sandbox.session import TOOL_OPERATIONS
 
 
@@ -46,7 +46,7 @@ class BuiltinToolsTest(TestCase):
         for spec in specs:
             with self.subTest(tool=spec.name):
                 self.assertTrue(
-                    spec.function.__module__.startswith("agent_org.harness.tools.builtin.")
+                    spec.function.__module__.startswith("agent_org.harness.capabilities.tools.builtin.")
                 )
                 protected = spec.name in TOOL_OPERATIONS
                 self.assertEqual(getattr(spec.function, "requires_sandbox", False), protected)

@@ -8,9 +8,9 @@ from copy import deepcopy
 from pathlib import Path
 from uuid import uuid4
 
-from .. import configuration
-from ..context.messages import ToolCall, ToolMessage
-from ..runtime import RuntimeHost, WorkerRuntime
+from ... import configuration
+from ...context.messages import ToolCall, ToolMessage
+from ...runtime import RuntimeHost, WorkerRuntime
 from .batch import BatchInput, CallScope
 from .contracts import ToolSpec
 from .dispatcher import dispatch_batch

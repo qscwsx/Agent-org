@@ -4,8 +4,8 @@ from typing import Annotated
 
 from agent_org.harness.model.browser_paths import resolve_screenshot_reference
 from agent_org.harness.model.image_base64 import read_image
-from agent_org.harness.tools.adapter import WorkerToolState
-from agent_org.harness.tools.contracts import worker_tool
+from agent_org.harness.capabilities.tools.adapter import WorkerToolState
+from agent_org.harness.capabilities.tools.contracts import worker_tool
 
 
 # 模型调用示例：view_image(path="/workspace/evidence/screenshots/result.png") 返回截图引用。

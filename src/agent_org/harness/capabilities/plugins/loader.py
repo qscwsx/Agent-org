@@ -6,7 +6,7 @@ from dataclasses import dataclass
 import json
 from pathlib import Path
 
-from ..plugin_metadata import validate_plugin_metadata
+from ...plugin_metadata import validate_plugin_metadata
 from ..tools.catalog import manifest_from_document
 from ..tools.plugins import ToolPluginManifest
 

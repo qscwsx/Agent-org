@@ -13,7 +13,7 @@ from unittest.mock import patch
 from agent_org.harness.context.messages import ToolCall, ToolMessage, UserMessage
 from agent_org.harness.sandbox_tools import SandboxTools
 from agent_org.harness.session import ConversationSession
-from agent_org.harness.tools.adapter import ToolAdapter
+from agent_org.harness.capabilities.tools.adapter import ToolAdapter
 from agent_org.sandbox import PermissionProfile, SandboxManager, SessionBinding
 from agent_org.sandbox.processes import ProcessRuntime
 from test_sandbox_harness import _Replay

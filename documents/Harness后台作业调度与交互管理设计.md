@@ -38,7 +38,7 @@ reply = conversation.run(
 
 ## 工具快照与短编号
 
-- 适配器为每一步固定已启用的工具和环境说明。沙箱在实际执行时鉴权，隔离边界无法核实时撤下本机工具。AgentLoop 在协议转换之后进入 `before_tool_batch`。批次入口按步骤快照统一校验参数，将错误编号交给 AgentLoop 统计纠错，只有有效调用进入匹配的钩子。沙箱注册的处理器调用 `SandboxTools.prepare_batch()`，一次固定同批写入条件和等待元数据。必要准备失败时，依赖它的调用按原调用号返回未执行结果。[模型工具绑定](../src/agent_org/harness/sandbox_tools.py) · [快照和派发](../src/agent_org/harness/tools/adapter.py)
+- 适配器为每一步固定已启用的工具和环境说明。沙箱在实际执行时鉴权，隔离边界无法核实时撤下本机工具。AgentLoop 在协议转换之后进入 `before_tool_batch`。批次入口按步骤快照统一校验参数，将错误编号交给 AgentLoop 统计纠错，只有有效调用进入匹配的钩子。沙箱注册的处理器调用 `SandboxTools.prepare_batch()`，一次固定同批写入条件和等待元数据。必要准备失败时，依赖它的调用按原调用号返回未执行结果。[模型工具绑定](../src/agent_org/harness/sandbox_tools.py) · [快照和派发](../src/agent_org/harness/capabilities/tools/adapter.py)
 - 作业和明确交互分别分配从 1 开始的短整数。两个 Agent 可以各自有作业 1。映射保留内部标识、会话与代次；使用短编号前核对归属，失效编号返回 `UNKNOWN_REFERENCE`。同一历史的编号单调递增，旧代次的历史回执仍可展示。[编号与送达台账](../src/agent_org/harness/sandbox_delivery.py)
 - 省略 `read_job_output` 的 `cursor` 时，从该 Agent 上次确认收到的连续位置读取。工具函数返回只表示本地执行结束，带有输出的回执还须得到传输确认。工具名、业务字段和结果见[沙箱工具与权限操作表](Windows沙箱接入与验收.md#沙箱工具与权限操作)。
 

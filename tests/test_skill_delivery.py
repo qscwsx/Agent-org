@@ -13,10 +13,10 @@ from agent_org.harness.context.messages import (
 )
 from agent_org.harness.model.protocols.common import Chunk
 from agent_org.harness.session import ConversationSession
-from agent_org.harness.tools.adapter import ToolAdapter
-from agent_org.harness.tools.contracts import SkillSpec
-from agent_org.harness.tools.documentation import PROMPT_MARKER
-from agent_org.harness.tools.schema import function_to_tool
+from agent_org.harness.capabilities.tools.adapter import ToolAdapter
+from agent_org.harness.capabilities.tools.contracts import SkillSpec
+from agent_org.harness.capabilities.tools.documentation import PROMPT_MARKER
+from agent_org.harness.capabilities.tools.schema import function_to_tool
 from test_sandbox_harness import _Replay
 
 

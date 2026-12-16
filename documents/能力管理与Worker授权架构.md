@@ -1,16 +1,47 @@
 # 能力管理与 Worker 授权架构
 
-**目标设计。** 宿主通过 `CapabilityManager` 查询系统提供的能力，为每个 Worker 单独授权。
-Worker 通过 `CapabilityAccess` 控制模型能看到什么、能调用什么。
-共享的 `ToolAdapter` 负责工具调用，沿用[现有调用机制](工具适配器职责与迁移.md)。
+## 当前能力管理层
 
-## 组件分工
+工具、Skill、插件和 MCP 客户端集中在 [harness/capabilities/](../src/agent_org/harness/capabilities/)。
+宿主创建一个 [CapabilityManager](../src/agent_org/harness/capabilities/manager.py)，
+通过 `manager.tools` 取得共享的 `ToolAdapter`。每个 Worker 保留独立的运行状态。
+
+```python
+from agent_org.harness.capabilities import CapabilityManager
+from agent_org.harness.capabilities.tools import SkillSpec
+
+manager = CapabilityManager()
+try:
+    quote = manager.open_worker(
+        "报价",
+        skills=[SkillSpec("tax", "报价流程", "先确认税费口径。")],
+        plugins={"builtin.view_image": False},
+    )
+    notes = manager.open_worker("纪要")
+    # 仅报价能看到 tax，纪要保留默认截图工具。
+    assert quote.get_skill_descriptions() == [{"id": "tax", "description": "报价流程"}]
+    assert "view_image" in manager.tools.snapshot(state=notes).schemas()
+finally:
+    manager.close()
+```
+
+`quote` 和 `notes` 都是 [WorkerRuntime](../src/agent_org/harness/runtime.py) 实例。
+它们保存各自的工具作用域、Skill 状态、插件开关、MCP 连接和沙箱绑定。
+`open_worker` 只准备运行状态。真正执行任务时，宿主把状态、适配器和模型交给
+[`ConversationSession.run`](Worker运行与恢复.md#开始和继续一段对话)，由 `AgentLoop` 驱动回合。
+需要连接第三方服务时，宿主调用 [`manager.open_mcp(quote)`](MCP客户端接入方案.md)。
+
+当前 `skills` 参数登记传入的 Skill，`plugins` 参数沿用[已有插件开关](工具使用说明.md#插件开关与作用域)。
+下面的三张权限表、`CapabilityAccess` 和模型侧的 `plugin` 启动工具仍属于目标设计。
+
+## 目标架构与组件分工
 
 ```text
 应用宿主
 ├── CapabilityManager                  共享的能力管理入口
 │   ├── SkillManager                   索引 Skill、读取正文和资源
 │   ├── PluginManager                  解析插件清单、按需装配插件
+│   ├── MCP 客户端                     按 Worker 管理服务连接和远端工具
 │   └── ToolAdapter                    注册工具、生成 Schema、校验参数、调度执行
 │
 └── Worker                             每个 Worker 独立运行

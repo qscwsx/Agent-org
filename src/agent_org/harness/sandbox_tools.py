@@ -17,14 +17,14 @@ from . import configuration as cfg
 from .context.messages import ToolCall, ToolMessage
 from .sandbox_delivery import DeliveryLedger, quiet_generation, result_digest, result_pages
 from .sandbox_scheduler import scheduler_for
-from .tools.batch import BatchInput
-from .tools.contracts import runtime_tool
-from .tools.schema import function_to_tool
+from .capabilities.tools.batch import BatchInput
+from .capabilities.tools.contracts import runtime_tool
+from .capabilities.tools.schema import function_to_tool
 
 if TYPE_CHECKING:
     from agent_org.sandbox import SandboxSession, SandboxManager
     from .agent_loop.loop import AgentLoop
-    from .tools.adapter import WorkerToolState
+    from .capabilities.tools.adapter import WorkerToolState
 
 
 # 公开端按字段投影。后端增加进程句柄、私有目录等诊断字段时不会自动泄露。

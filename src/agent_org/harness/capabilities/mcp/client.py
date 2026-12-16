@@ -19,7 +19,7 @@ from mcp.client.streamable_http import streamable_http_client
 from mcp.shared.exceptions import McpError
 from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field
 
-from .. import configuration
+from ... import configuration
 from ..tools.adapter import ToolAdapter, WorkerToolState
 from ..tools.contracts import ToolSpec
 from . import unknown_result

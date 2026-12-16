@@ -30,7 +30,7 @@ from .protocols.transport import raise_status, sse_events
 from .protocols.receipts import delivery_receipt
 from ..context.history import MessageHistory
 from ..context.messages import AssistantMessage, Message, SystemMessage, ToolMessage, UserMessage
-from ..tools.schema import function_to_tool
+from ..capabilities.tools.schema import function_to_tool
 
 Codec = ChatProtocol | MessagesProtocol | ResponsesProtocol
 MessageInput = MessageHistory | Message | Sequence[Message | Mapping[str, Any]]

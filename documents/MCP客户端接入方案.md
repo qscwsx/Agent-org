@@ -11,12 +11,12 @@ Agent-org 仅作为 MCP 客户端。每个 Worker 会话使用一个 `MCPService
 以下是同步 Python 宿主接口。异步 Web 路由可在线程池中调用它们。每个 Worker 会话持有一个管理器，业务层保存每项服务的配置，重启时逐项恢复。用户提交的 HTTP 地址由宿主按项目的网络访问范围审核；本地启动命令和认证环境变量映射由可信宿主配置。对外提供表单时，只将用户有权选择的端点和凭据绑定到对应项目。
 
 ```python
-from agent_org.harness.mcp.client import MCPServices, ServiceSelection, test_connection
-from agent_org.harness.tools.adapter import ToolAdapter
+from agent_org.harness.capabilities import CapabilityManager
+from agent_org.harness.capabilities.mcp.client import ServiceSelection, test_connection
 
-adapter = ToolAdapter()  # 宿主启动一次
-state = adapter.open_worker('quote-1')
-services = MCPServices(adapter, state=state)
+manager = CapabilityManager()  # 宿主启动一次
+state = manager.open_worker('quote-1')
+services = manager.open_mcp(state)
 draft = {
     "id": "quotes",
     "endpoint": {"transport": "streamable-http", "url": "https://quotes.example/mcp"},
@@ -27,14 +27,14 @@ if probe.state == "connected":
     # 设置页展示 probe.catalog；用勾选的远端原名提交本服务的完整选择。
     saved = {**draft, "enabled": True, "tools": ["get_quote"]}
     status = services.configure(ServiceSelection.model_validate(saved))
-    # 此时将同一个 adapter 和所属 state 交给 Worker。可用 statuses() 刷新服务状态与目录。
+    # 此时将 manager.tools 和所属 state 交给 Worker。可用 statuses() 刷新服务状态与目录。
     rows = [service.model_dump(mode="json") for service in services.statuses()]
     # 去掉某个工具时提交剩余名称；空列表表示服务保持连接，工具全部关闭。
     services.configure(ServiceSelection.model_validate({**saved, "tools": []}))
     # 关闭整项服务会断开连接；下面的配置保留勾选项供下次启用。
     services.configure(ServiceSelection.model_validate({**saved, "enabled": False}))
-adapter.close_worker(state)
-# 宿主整体退出时再调用 adapter.close()。
+manager.close_worker(state)
+# 宿主整体退出时再调用 manager.close()。
 ```
 
 | 接口或字段 | 业务语义 |
@@ -54,7 +54,7 @@ HTTP 认证示例为 `"headers_from_env": {"Authorization": "QUOTES_AUTH_HEADER"
 | 提供一个通用的 `call_mcp(server, tool, arguments)` | 模型需要自己选服务、选工具，再构造嵌套参数 | 适合人工连通性调试。对模型而言会失去逐工具的字段提示，增加一层参数包装 |
 | Worker 的所有工具一律经 MCP 调用 | 本地工具也要处理连接、取消和会话恢复 | 适用于明确要求工具统一跨进程执行的部署。目前没有这个前提 |
 
-DSH 的 MCP 客户端采用第一条路线。它读取远端工具的 `inputSchema`，用带服务名的本地名称注册，转发时使用远端原名。Agent-org 已实现这一映射，使用自己的 Python 调度和回合快照。[远端工具映射](../src/agent_org/harness/mcp/remote_tools.py)
+DSH 的 MCP 客户端采用第一条路线。它读取远端工具的 `inputSchema`，用带服务名的本地名称注册，转发时使用远端原名。Agent-org 已实现这一映射，使用自己的 Python 调度和回合快照。[远端工具映射](../src/agent_org/harness/capabilities/mcp/remote_tools.py)
 
 ## 一次报价查询怎么走
 
@@ -70,11 +70,11 @@ DSH 的 MCP 客户端采用第一条路线。它读取远端工具的 `inputSche
 
 | 位置 | 当前职责 |
 |---|---|
-| [mcp/client.py](../src/agent_org/harness/mcp/client.py) | 管理连接、握手、分页发现、勾选、远端调用和关闭。SDK 提供 `stdio_client`、`streamable_http_client` 和 `ClientSession` |
-| [tools/contracts.py](../src/agent_org/harness/tools/contracts.py) 和 [tools/schema.py](../src/agent_org/harness/tools/schema.py) | 让工具定义能携带显式 Schema 和同步分派入口。本地函数继续从签名生成 Schema；远端工具保留原始对象、数组、枚举、必填项及字段描述。从通用 `**kwargs` 签名反推会丢失这些信息 |
-| [tools/extensions.py](../src/agent_org/harness/tools/extensions.py) 和 [tools/adapter.py](../src/agent_org/harness/tools/adapter.py) | 复用输入扩展、快照和调用准入。插件启停由[插件配置模块](../src/agent_org/harness/plugins/manager.py)处理。区分远端原始 Schema 与追加了会话字段的发布 Schema。如果上游已有业务字段 `purpose`，首版报告冲突并跳过该工具，避免覆盖或误删业务值 |
+| [mcp/client.py](../src/agent_org/harness/capabilities/mcp/client.py) | 管理连接、握手、分页发现、勾选、远端调用和关闭。SDK 提供 `stdio_client`、`streamable_http_client` 和 `ClientSession` |
+| [tools/contracts.py](../src/agent_org/harness/capabilities/tools/contracts.py) 和 [tools/schema.py](../src/agent_org/harness/capabilities/tools/schema.py) | 让工具定义能携带显式 Schema 和同步分派入口。本地函数继续从签名生成 Schema；远端工具保留原始对象、数组、枚举、必填项及字段描述。从通用 `**kwargs` 签名反推会丢失这些信息 |
+| [tools/extensions.py](../src/agent_org/harness/capabilities/tools/extensions.py) 和 [tools/adapter.py](../src/agent_org/harness/capabilities/tools/adapter.py) | 复用输入扩展、快照和调用准入。插件启停由[插件配置模块](../src/agent_org/harness/capabilities/plugins/manager.py)处理。区分远端原始 Schema 与追加了会话字段的发布 Schema。如果上游已有业务字段 `purpose`，首版报告冲突并跳过该工具，避免覆盖或误删业务值 |
 | [agent_loop/loop.py](../src/agent_org/harness/agent_loop/loop.py) 和 [model/protocol_model.py](../src/agent_org/harness/model/protocol_model.py) | 初始化和每轮刷新都从当前工具定义生成模型请求和校验视图。远端工具复用原有的严格参数编解码能力；严格传输面向声明好的顶层字段，依赖任意顶层附加键的服务应使用普通模式 |
-| [mcp/remote_tools.py](../src/agent_org/harness/mcp/remote_tools.py) 和 [configuration.py](../src/agent_org/harness/configuration.py) | 目录项保存远端名称、字段约束及不支持原因。会话管理器持有连接，所属 Worker 退出时回收。探测与调用期限集中在项目配置；服务地址、命令和凭据引用由宿主提供 |
+| [mcp/remote_tools.py](../src/agent_org/harness/capabilities/mcp/remote_tools.py) 和 [configuration.py](../src/agent_org/harness/configuration.py) | 目录项保存远端名称、字段约束及不支持原因。会话管理器持有连接，所属 Worker 退出时回收。探测与调用期限集中在项目配置；服务地址、命令和凭据引用由宿主提供 |
 
 **连接生命周期。** 每个管理器持有一个后台事件循环，每条连接由同一个异步任务进入和退出 SDK 上下文。同步工具入口把请求提交给该循环。关闭服务时取消本地在途调用并回收连接；远端操作可能已经执行，其结果需单独核实。
 

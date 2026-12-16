@@ -1,9 +1,9 @@
 '''驱动模型流、工具执行与会话记录，具体上下文处理由注入的策略负责。'''
 from __future__ import annotations
 
-from ..tools.presentation import PurposeExtension
-from ..tools.documentation import PROMPT_MARKER, strict_tool_examples
-from ..tools.validation import FormatRecovery, ToolFormatRecoveryExhausted
+from ..capabilities.tools.presentation import PurposeExtension
+from ..capabilities.tools.documentation import PROMPT_MARKER, strict_tool_examples
+from ..capabilities.tools.validation import FormatRecovery, ToolFormatRecoveryExhausted
 
 import json
 from collections.abc import Callable, Collection
@@ -33,8 +33,8 @@ from ..model.base import ModelAdapter
 from ..model import stream_policy
 from ..model.stream_policy import IncompleteModelResponse, StreamRetriesExhausted
 from ..model.context_usage import usage_snapshot, ContextWindowFull
-from ..tools.adapter import ToolAdapter, WorkerToolState
-from ..tools.dispatcher import diagnostic_arguments
+from ..capabilities.tools.adapter import ToolAdapter, WorkerToolState
+from ..capabilities.tools.dispatcher import diagnostic_arguments
 from .lifecycle import AgentLifecycle, lifecycle_scope
 
 

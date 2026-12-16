@@ -5,8 +5,8 @@ import json
 
 from jsonschema import Draft7Validator, validators
 
-from ..context.messages import ToolCall
-from ..configuration import TOOL_FORMAT_RETRY_LIMIT
+from ...context.messages import ToolCall
+from ...configuration import TOOL_FORMAT_RETRY_LIMIT
 
 # Execution services require actual integers, not integral JSON floats or booleans.
 ArgumentValidator = validators.extend(Draft7Validator, type_checker=Draft7Validator.TYPE_CHECKER.redefine(

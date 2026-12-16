@@ -11,25 +11,25 @@ from uuid import uuid4
 
 from . import configuration
 from .context.history import HistoryBindings
-from .plugins.manager import PluginBindings
-from .skills.manager import SkillManager
-from .tools.batch import BatchHandler
-from .tools.builtin import register_builtins
-from .tools.contracts import SkillSpec, ToolSpec, tool_spec
-from .tools.extensions import ToolExtensions
-from .tools.loading import ToolCatalog
-from .tools.operation_contracts import operation_schemas
-from .tools.plugins import ToolPluginManifest
-from .tools.registry import ToolNamespace
-from .tools.schema import cache_public_input
-from .tools.scope import ToolScope
-from .tools.snapshot import ToolNotes, ToolSnapshot
+from .capabilities.plugins.manager import PluginBindings
+from .capabilities.skills.manager import SkillManager
+from .capabilities.tools.batch import BatchHandler
+from .capabilities.tools.builtin import register_builtins
+from .capabilities.tools.contracts import SkillSpec, ToolSpec, tool_spec
+from .capabilities.tools.extensions import ToolExtensions
+from .capabilities.tools.loading import ToolCatalog
+from .capabilities.tools.operation_contracts import operation_schemas
+from .capabilities.tools.plugins import ToolPluginManifest
+from .capabilities.tools.registry import ToolNamespace
+from .capabilities.tools.schema import cache_public_input
+from .capabilities.tools.scope import ToolScope
+from .capabilities.tools.snapshot import ToolNotes, ToolSnapshot
 
 if TYPE_CHECKING:
     from agent_org.sandbox import SandboxManager
-    from .mcp.client import MCPServices
+    from .capabilities.mcp.client import MCPServices
     from .sandbox_tools import SandboxTools
-    from .tools.adapter import ToolAdapter
+    from .capabilities.tools.adapter import ToolAdapter
 
 
 class WorkerRuntime:

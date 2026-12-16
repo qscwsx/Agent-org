@@ -12,7 +12,7 @@ from threading import RLock
 from typing import Any, Callable, get_type_hints
 from weakref import WeakValueDictionary
 
-from ..context.messages import ToolCall, ToolMessage
+from ...context.messages import ToolCall, ToolMessage
 
 
 @dataclass

@@ -18,7 +18,7 @@ from ..tools.scope import register_group
 from .loader import _Plugin, plugin_file
 
 if TYPE_CHECKING:
-    from ..runtime import WorkerRuntime
+    from ...runtime import WorkerRuntime
     from ..tools.loading import ToolCatalog
 
 

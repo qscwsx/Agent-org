@@ -2,8 +2,8 @@
 
 from typing import Annotated
 
-from agent_org.harness.tools.adapter import WorkerToolState
-from agent_org.harness.tools.contracts import worker_tool
+from agent_org.harness.capabilities.tools.adapter import WorkerToolState
+from agent_org.harness.capabilities.tools.contracts import worker_tool
 
 
 # 模型调用示例：skill(query="list all") 返回当前 Worker 可读的 Skill 目录。
