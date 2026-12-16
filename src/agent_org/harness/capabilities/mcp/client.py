@@ -170,10 +170,10 @@ class _Binding:
     '''一个会话内某个服务的连接及已发布定义。示例：binding.apply(catalog) 更新选择。'''
 
     def __init__(
-        self, adapter: WorkerToolState, portal: BlockingPortal, config: ServiceSelection,
+        self, worker: WorkerToolState, portal: BlockingPortal, config: ServiceSelection,
     ) -> None:
-        '''在宿主后台事件循环中构造。示例：_Binding(adapter, portal, config)。'''
-        self.adapter = adapter
+        '''在宿主后台事件循环中构造。例如 _Binding(worker, portal, config)。'''
+        self.worker: WorkerToolState = worker
         self.portal = portal
         self.config = config
         self.changed = asyncio.Event()
@@ -204,7 +204,7 @@ class _Binding:
             if tool.name in self.config.tools and tool.issue is None
         )
         if specs != self.specs:
-            self.adapter.replace_tool_set(self.specs, specs)
+            self.worker.replace_tool_set(self.specs, specs)
         self.catalog, self.specs = catalog, specs
 
     def invoke(self, tool: RemoteTool, args: dict[str, object]) -> dict[str, object]:
@@ -213,9 +213,13 @@ class _Binding:
 
     async def _call(self, tool: RemoteTool, args: dict[str, object]) -> dict[str, object]:
         '''发送前核对目录代次和选择，传输异常保留结果未知状态。示例：await binding._call(tool, args)。'''
-        if (self.adapter.closed or self.session is None
-                or self.changed.is_set() or tool.name not in self.config.tools
-                or not any(current is tool for current in self.catalog)):
+        if (
+            self.worker.closed
+            or self.session is None
+            or self.changed.is_set()
+            or tool.name not in self.config.tools
+            or not any(current is tool for current in self.catalog)
+        ):
             return {
                 "success": False, "status": "not_started",
                 "error": {"code": "MCP_TOOL_UNAVAILABLE", "message": "工具未获本次准入，请求未发出。"},
@@ -273,7 +277,7 @@ class _Binding:
             self.error = _diagnostic(stage, error)
         finally:
             self.session = None
-            self.adapter.replace_tool_set(self.specs, ())
+            self.worker.replace_tool_set(self.specs, ())
             self.specs = ()
             if not self.ready.done():
                 self.ready.set_result(None)
@@ -293,17 +297,17 @@ class MCPServices:
 
     def __init__(self, adapter: ToolAdapter, *, state: WorkerToolState) -> None:
         '''创建专用事件循环并登记会话清理。示例：MCPServices(adapter, state=state)。'''
-        self._adapter = adapter.worker_state(state)
+        self._worker: WorkerToolState = adapter.worker_state(state)
         self._resources = ExitStack()
         self._close_lock = Lock()
-        self._adapter.attach_mcp(self)
+        self._worker.attach_mcp(self)
         try:
             self._portal = self._resources.enter_context(start_blocking_portal())
             self._bindings: dict[str, _Binding] = {}
             self._loop = self._portal.call(asyncio.get_running_loop)
             self._lock = self._portal.call(asyncio.Lock)
             self._resources.callback(self._portal.call, self._stop_all)
-            self._adapter.add_cleanup(self.close, interrupt=self.interrupt)
+            self._worker.add_cleanup(self.close, interrupt=self.interrupt)
         except BaseException:
             self.close()
             raise
@@ -328,7 +332,7 @@ class MCPServices:
                 return previous.status()
             if previous:
                 await previous.stop()
-            binding = _Binding(self._adapter, self._portal, config)
+            binding = _Binding(self._worker, self._portal, config)
             self._bindings[config.id] = binding
             if config.enabled:
                 binding.task = asyncio.create_task(binding.run())
@@ -367,4 +371,4 @@ class MCPServices:
         '''收回远端工具并释放后台线程。示例：由 host.close_worker(state) 自动调用。'''
         with self._close_lock:
             self._resources.close()
-            self._adapter.detach_mcp(self)
+            self._worker.detach_mcp(self)

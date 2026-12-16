@@ -94,7 +94,7 @@ def describe_remote(server: str, tool: types.Tool) -> RemoteTool:
 def remote_spec(
     tool: RemoteTool, invoke: Callable[[RemoteTool, dict[str, object]], dict[str, object]],
 ) -> ToolSpec:
-    '''为注册表创建同步代理。示例：remote_spec(tool, connection.call) 交给适配器。'''
+    '''生成同步代理。例如将 remote_spec(tool, binding.invoke) 加入 Worker 的工具集合。'''
     def forward(**arguments: object) -> dict[str, object]:
         '''转发已校验且已提取扩展字段的参数。示例：forward(quote_id="Q-17")。'''
         return invoke(tool, arguments)

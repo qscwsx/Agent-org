@@ -41,10 +41,10 @@ with Host(sandbox_directory=None) as host:
 │   ├── SkillManager                   索引 Skill、读取正文和资源
 │   ├── PluginManager                  解析插件清单、按需装配插件
 │   ├── MCP 客户端                     按 Worker 管理服务连接和远端工具
-│   └── ToolAdapter                    注册工具、生成 Schema、校验参数、调度执行
+│   └── ToolAdapter                    发布工具快照、校验参数、调度执行
 │
 └── Worker                             每个 Worker 独立运行
-    ├── WorkerRuntime                  保存本 Worker 的状态
+    ├── WorkerRuntime                  管理私有工具的注册、撤销与替换
     │   ├── permissions                宿主授予的权限
     │   ├── CapabilityAccess           过滤目录、核对访问请求
     │   ├── active_plugins             已启动的插件
@@ -112,7 +112,7 @@ with Host(sandbox_directory=None) as host:
 | --- | --- |
 | 用 `skill` 查询列表 | 返回与系统提示词相同的已授权 Skill 目录 |
 | 用 `skill` 按 ID 读取 | Worker 核对权限后由 `SkillManager` 读取正文，通过原工具消息返回。读取不启动插件，也不注册工具 |
-| 用 `plugin` 启动已有插件 | Worker 核对权限，`PluginManager` 装配插件，`ToolAdapter` 只向当前 Worker 注册获准工具，下一次请求生效 |
+| 用 `plugin` 启动已有插件 | Worker 核对权限，`PluginManager` 装配插件，`WorkerRuntime` 将获准工具注册到自己的作用域，下一次请求生效 |
 | 调用具体工具 | 按原快照校验参数，执行前向 Worker 复核当前授权。沙箱和外部服务继续检查具体操作权限 |
 
 以上述报价 Worker 为例，模型从第一轮就能看到 Office 并读取表格分析流程。

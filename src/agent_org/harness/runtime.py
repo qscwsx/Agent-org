@@ -278,7 +278,9 @@ class WorkerRuntime:
         return self.scope.extensions
 
     def register_tools(self, functions: Sequence[ToolSpec | Callable]) -> Callable[[], None]:
-        """委派给 scope。示例 state.register_tools([echo])。"""
+        '''注册本 Worker 的私有工具。例如 remove = state.register_tools([echo])，
+        调用 remove() 只撤销本次注册，不影响其他 Worker 的同名工具。
+        '''
         return self.scope.register_tools(functions)
 
     def add_batch_hook(
@@ -290,7 +292,7 @@ class WorkerRuntime:
         return self.scope.add_batch_hook(tool_ids, prepare)
 
     def replace_tool_set(self, old: Sequence[ToolSpec], new: Sequence[ToolSpec]) -> None:
-        """委派给 scope。示例 state.replace_tool_set(old, new)。"""
+        '''原子替换本 Worker 中同一来源的工具。例如 state.replace_tool_set(old, ()) 撤下该组。'''
         return self.scope.replace_tool_set(old, new)
 
     def configure_plugins(

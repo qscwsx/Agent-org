@@ -33,7 +33,7 @@ class ToolScopeTest(TestCase):
     '''各用例独占宿主与记录。例如 test_explicit_scope 用同一个调用号检验隔离。'''
 
     def setUp(self) -> None:
-        '''创建报价作用域。例如 self.worker.scope 供新旧入口交替使用。'''
+        '''创建报价作用域。例如 self.worker.scope 可用于签发本步快照。'''
         directory = TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.path: Path = Path(directory.name) / '会话.jsonl'
@@ -42,10 +42,27 @@ class ToolScopeTest(TestCase):
         self.worker = self.host.open_worker('报价')
         self.scope = self.worker.scope
 
+    def test_worker_owns_tool_changes(self) -> None:
+        '''仅 Worker 提供私有工具变更入口。例如报价撤销 echo 后，纪要仍能调用同名工具。'''
+        self.assertFalse(hasattr(self.host.tools, 'register_tools'))
+        self.assertFalse(hasattr(self.host.tools, 'replace_tool_set'))
+        notes = self.host.open_worker('纪要')
+        remove = self.worker.register_tools([echo])
+        spec = ToolSpec('remote.echo', echo)
+        notes.replace_tool_set([], [spec])
+        snapshot = self.host.tools.snapshot(state=notes)
+        remove()
+        self.assertNotIn('echo', self.host.tools.snapshot(state=self.worker).schemas())
+        call = ToolCall('纪要调用', 'echo', {'value': '草稿'})
+        result, = self.host.tools.execute_tool_calls([call], state=notes, snapshot=snapshot)
+        self.assertEqual(result.content, '草稿')
+        notes.replace_tool_set([spec], [])
+        self.assertNotIn('echo', self.host.tools.snapshot(state=notes).schemas())
+
     def test_explicit_scope(self) -> None:
-        '''新旧入口共享相同作用域，错用快照或双重指定作用域时应拒绝。'''
+        '''Worker 注册后按作用域调用。错用快照或双重指定作用域时应拒绝。'''
         other = self.host.open_worker('纪要').scope
-        remove = self.host.tools.register_tools([echo], scope=self.scope)
+        remove = self.worker.register_tools([echo])
         call = ToolCall('相同编号', 'echo', {'value': '含税'})
         snapshot = self.host.tools.snapshot(scope=self.scope, selection=['echo'])
         (result,) = self.host.tools.execute_tool_calls([call], state=self.worker, snapshot=snapshot)
@@ -56,7 +73,7 @@ class ToolScopeTest(TestCase):
         with self.assertRaises(TypeError):
             self.host.tools.snapshot(state=self.worker, scope=other)
         remove()
-        self.host.tools.register_tools([echo], scope=self.scope)
+        self.worker.register_tools([echo])
         (stale,) = self.host.tools.execute_tool_calls([call], scope=self.scope, snapshot=snapshot)
         self.assertFalse(stale.content['success'])
         self.host.close_worker(other.context)
@@ -67,12 +84,12 @@ class ToolScopeTest(TestCase):
     def test_selection_and_permanent_limit(self) -> None:
         '''只选一步不能改变长期范围。替换定义后也要遵守宿主已收紧的范围。'''
         spec = ToolSpec('remote.echo', echo)
-        self.host.tools.replace_tool_set([], [spec], scope=self.scope)
+        self.worker.replace_tool_set([], [spec])
         selected = self.host.tools.snapshot(scope=self.scope, selection=['echo'])
         self.assertEqual(set(selected.schemas()), {'echo'})
         self.assertIn('skill', self.host.tools.snapshot(scope=self.scope).schemas())
         self.worker.restrict_tools(['skill'])
-        self.host.tools.replace_tool_set([spec], [spec], scope=self.scope)
+        self.worker.replace_tool_set([spec], [spec])
         limited = self.host.tools.snapshot(scope=self.scope, selection=['echo'])
         self.assertEqual(limited.schemas(), {})
 

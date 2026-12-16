@@ -1,10 +1,14 @@
 # Agent-org Worker 接入第三方 MCP 工具
 
-**状态：第一种方案已实现。** Worker 的会话级 MCP 客户端把宿主勾选的远端工具逐个注册到现有 `ToolAdapter`。模型按工具名和业务字段发起调用。内置工具由本地函数执行，远端调用通过对应的 stdio 或 Streamable HTTP 连接发出。
+Worker 的会话级 MCP 客户端通过 `WorkerRuntime.replace_tool_set` 更新宿主勾选的远端工具。
+模型按工具名和业务字段发起调用。内置工具由本地函数执行，远端调用通过对应的 stdio 或 Streamable HTTP 连接发出。
 
 ## 连接范围
 
-Agent-org 仅作为 MCP 客户端。每个 Worker 会话使用一个 `MCPServices` 管理所选服务的连接，获准的工具注册到共享适配器中该 Worker 的私有作用域。每项服务可以单独启停。运行时通过 `attach_mcp` 和 `detach_mcp` 维护连接归属。服务刷新时使用本 Worker 的作用域原子替换工具集合，继续遵守之前收紧的范围。[客户端回归](../tests/test_mcp_client.py)
+Agent-org 仅作为 MCP 客户端。每个 Worker 会话使用一个 `MCPServices` 管理所选服务的连接。
+每项服务可以单独启停。运行时通过 `attach_mcp` 和 `detach_mcp` 维护连接归属。
+服务刷新时，Worker 在自己的作用域内原子替换该服务的工具集合，继续遵守之前收紧的范围。
+关闭服务时用空集合撤下该服务的工具。[客户端回归](../tests/test_mcp_client.py)
 
 ## 给业务设置页的接口
 

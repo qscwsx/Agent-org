@@ -61,7 +61,7 @@ class PluginBindings:
     def register(self, specs: Sequence[ToolSpec | Callable]) -> Callable[[], None]:
         '''将公共或私有定义提交至对应注册表。例如 remove = plugins.register([echo])。'''
         if self.worker is not None:
-            return self.worker.scope.register_tools(specs)
+            return self.worker.register_tools(specs)
         return register_group(self.catalog.registry, specs, self.catalog.extensions)
 
     def install(

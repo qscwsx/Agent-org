@@ -10,7 +10,6 @@ from uuid import uuid4
 from ...context.messages import ToolCall, ToolMessage
 from ...runtime import WorkerRuntime
 from .batch import BatchInput, CallScope
-from .contracts import ToolSpec
 from .dispatcher import dispatch_batch
 from .scope import ToolScope
 from .snapshot import ToolSnapshot
@@ -53,25 +52,6 @@ class ToolAdapter:
         if (scope is None) == (state is None):
             raise TypeError('请仅指定 scope 或 state 中的一项')
         return self.worker_state(scope if scope is not None else state).scope
-
-    def register_tools(
-        self,
-        functions: Sequence[ToolSpec | Callable],
-        *,
-        scope: ToolScope,
-    ) -> Callable[[], None]:
-        '''整组发布。例如 remove = adapter.register_tools([echo], scope=scope)，随后 remove()。'''
-        return self._resolve(scope, None).register_tools(functions)
-
-    def replace_tool_set(
-        self,
-        old: Sequence[ToolSpec],
-        new: Sequence[ToolSpec],
-        *,
-        scope: ToolScope,
-    ) -> None:
-        '''原子更新一个来源。例如 adapter.replace_tool_set(old, new, scope=scope)。'''
-        self._resolve(scope, None).replace_tool_set(old, new)
 
     def snapshot(
         self,

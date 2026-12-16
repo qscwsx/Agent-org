@@ -245,11 +245,11 @@ class SkillManager:
             if isinstance(plugin, SkillSpec):
                 specs = tuple(replace(tool_spec(tool), instructions='') for tool in plugin.tools)
                 self.validate_content(content, specs)
-                remove = self.worker.scope.register_tools(specs)
+                remove = self.worker.register_tools(specs)
             elif not plugin.function_names:
                 specs = ()
                 self.validate_content(content, specs)
-                remove = self.worker.scope.register_tools(specs)
+                remove = self.worker.register_tools(specs)
             elif self.worker.runtime_services is not None:
                 functions = self._sandbox_skill_tools.get(skill_id)
                 if functions is None:
@@ -263,7 +263,7 @@ class SkillManager:
                     raise ValueError('SKILL_TOOL_SERVICE_UNAVAILABLE: ' + skill_id)
                 specs = tuple(replace(tool_spec(tool), instructions='') for tool in functions)
                 self.validate_content(content, specs)
-                remove = self.worker.scope.register_tools(specs)
+                remove = self.worker.register_tools(specs)
             else:
                 remove = self.worker.plugins.install(plugin, skill_content=content)
                 specs = tuple(
