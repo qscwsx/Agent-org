@@ -11,8 +11,9 @@
 ```python
 from threading import Event
 
-# adapter 由宿主启动时的 ToolAdapter() 提供。
-state = adapter.open_worker(session.binding.agent_id)
+# 沿用创建沙箱会话的宿主和共享工具适配器。
+adapter = host.tools
+state = host.open_worker(session.binding.agent_id)
 state.attach_sandbox(manager, auth=session.session_id)
 reply = conversation.run(
     "继续核对报价。",
@@ -23,7 +24,7 @@ reply = conversation.run(
 )
 ```
 
-示例中的 `conversation`、`model` 来自[Worker 会话](Worker运行与恢复.md)，`session` 来自[建立绑定](Windows沙箱接入与验收.md#建立绑定)。宿主复用该 Worker 的状态继续后续回合。结束时用 `adapter.close_worker(state)` 卸载该作用域，宿主负责调用 `manager.close_session(session.session_id)` 销毁绑定。需跨重启保留绑定时按[后端的重启流程](Windows沙箱接入与验收.md#暂停重绑与恢复)处理。
+示例中的 `conversation`、`model` 来自[Worker 会话](Worker运行与恢复.md)，`session` 来自[建立绑定](Windows沙箱接入与验收.md#建立绑定)。宿主复用该 Worker 的状态继续后续回合。结束事项时用 `host.close_worker(state)` 卸载作用域并关闭绑定。需跨重启保留绑定时调用 `host.close()`，按[后端的重启流程](Windows沙箱接入与验收.md#暂停重绑与恢复)处理。
 
 ## 执行名额与等待
 

@@ -11,9 +11,11 @@ Windows 本机后端以一个 `SandboxManager` 管理宿主状态目录，为每
 ```python
 from pathlib import Path
 
-from agent_org.sandbox import PermissionProfile, SandboxManager, SessionBinding
+from agent_org.host import Host
+from agent_org.sandbox import PermissionProfile, SessionBinding
 
-manager = SandboxManager(Path("D:/AgentOrg/host-state"))
+host = Host(sandbox_directory=Path("D:/AgentOrg/host-state"))
+manager = host.sandbox
 backends = manager.list_backends()
 profiles = manager.list_profiles("windows-native")
 binding = SessionBinding(
@@ -28,7 +30,7 @@ session = manager.open_session(binding, request_id="报价复核的派工编号"
 description = manager.describe_session(session.session_id)
 ```
 
-宿主以稳定执行主体 ID 打开 `state = adapter.open_worker(binding.agent_id)`，用 `state.attach_sandbox(manager, auth=session.session_id)` 挂载本代绑定。各 Worker 共用工具定义，沙箱工具逐次取得所属 Worker 的可信凭证。宿主为同一次派工复用 `request_id`。`list_backends()` 返回后端可用状态和原因；`list_profiles("windows-native")` 返回各模式的适用范围和探测状态。实际工作区、目录安全属性、文件事务及所选命令执行器在建立绑定时核实。`describe_session` 返回绑定代次、实际操作权限、状态和原因。[绑定与权限契约](../src/agent_org/sandbox/contracts.py)
+宿主以稳定执行主体 ID 打开 `state = host.open_worker(binding.agent_id)`，用 `state.attach_sandbox(manager, auth=session.session_id)` 挂载本代绑定。各 Worker 共用工具定义，沙箱工具逐次取得所属 Worker 的可信凭证。宿主为同一次派工复用 `request_id`。`list_backends()` 返回后端可用状态和原因；`list_profiles("windows-native")` 返回各模式的适用范围和探测状态。实际工作区、目录安全属性、文件事务及所选命令执行器在建立绑定时核实。`describe_session` 返回绑定代次、实际操作权限、状态和原因。[绑定与权限契约](../src/agent_org/sandbox/contracts.py)
 
 ## 权限与审批
 

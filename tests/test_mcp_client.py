@@ -14,15 +14,15 @@ from mcp.server.fastmcp import FastMCP
 import httpx
 import uvicorn
 
+from agent_org.host import Host
 from agent_org.harness.context.messages import ToolCall, ToolMessage
 from agent_org.harness.session import ConversationSession
 from agent_org.harness.agent_loop.loop import AgentLoop
 from agent_org.harness.model.protocol_model import ProtocolModel
-from agent_org.harness.capabilities import CapabilityManager
 from agent_org.harness.capabilities.mcp.client import (
     HttpEndpoint, MCPServices, ServiceSelection, StdioEndpoint, test_connection as probe,
 )
-from agent_org.harness.capabilities.tools.adapter import ToolAdapter, ToolSnapshot
+from agent_org.harness.capabilities.tools.snapshot import ToolSnapshot
 from agent_org.harness.capabilities.tools.presentation import PurposeExtension
 from agent_org.harness.capabilities.tools.strict_codec import decode_arguments, encode_arguments
 
@@ -32,12 +32,12 @@ class ClientTest(unittest.TestCase):
 
     def setUp(self) -> None:
         '''为每个用例创建隔离宿主及其报价 Worker。示例：self.services.configure(self.config)。'''
-        manager = CapabilityManager()
-        self.addCleanup(manager.close)
-        self.adapter = manager.tools
-        self.state = manager.open_worker("报价员")
+        self.host = Host(sandbox_directory=None)
+        self.addCleanup(self.host.close)
+        self.adapter = self.host.tools
+        self.state = self.host.open_worker("报价员")
         self.state.extensions.add(PurposeExtension())
-        self.services = manager.open_mcp(self.state)
+        self.services = self.host.capabilities.open_mcp(self.state)
         fixture = Path(__file__).parent / "fixtures" / "mcp_quotes.py"
         self.config = ServiceSelection(
             id="quotes", endpoint=StdioEndpoint(command=sys.executable, args=("-s", str(fixture))),
@@ -94,7 +94,7 @@ class ClientTest(unittest.TestCase):
         '''验证远端撤销和会话隔离。示例：旧快照中的 read 被服务端撤销。'''
         selected = self.config.model_copy(update={"tools": frozenset({"retire", "read"})})
         self.services.configure(selected)
-        other = self.adapter.open_worker("纪要")
+        other = self.host.open_worker("纪要")
         other_names = [s.name for s in self.adapter.snapshot(state=other).specs]
         self.assertCountEqual(other_names, ["skill", "view_image"])
         snapshot = self.adapter.snapshot(state=self.state)
@@ -123,14 +123,14 @@ class ClientTest(unittest.TestCase):
 
     def test_shared_worker_service_scopes(self) -> None:
         """两个同名服务使用各自的测试账户和回执。关闭其中一个 Worker 后另一个仍可续读。"""
-        host = ToolAdapter()
+        host = Host(sandbox_directory=None)
         self.addCleanup(host.close)
         first, second = (host.open_worker(key) for key in ('报价-1', '报价-2'))
         with TemporaryDirectory() as temporary:
             for index, state in enumerate((first, second), 1):
                 receipt = Path(temporary) / str(index)
                 receipt.write_text('报价\n' * index, encoding='utf-8')
-                services = MCPServices(host, state=state)
+                services = MCPServices(host.tools, state=state)
                 config = self.config.model_copy(update={
                     'endpoint': self.config.endpoint.model_copy(update={
                         'args': (*self.config.endpoint.args, str(receipt)),
@@ -139,12 +139,12 @@ class ClientTest(unittest.TestCase):
                 })
                 self.assertEqual(services.configure(config).state, 'connected')
             query = ToolCall('同一编号', 'mcp__quotes__receipt', {'record': '报价'})
-            original = host.snapshot(state=second)
+            original = host.tools.snapshot(state=second)
             for expected, state in enumerate((first, second), 1):
-                result, = host.execute_tool_calls([query], state=state)
+                result, = host.tools.execute_tool_calls([query], state=state)
                 self.assertEqual(result.content['structuredContent']['count'], expected)
             host.close_worker(first)
-            result, = host.execute_tool_calls([query], state=second, snapshot=original)
+            result, = host.tools.execute_tool_calls([query], state=second, snapshot=original)
             self.assertEqual(result.content['structuredContent']['count'], 2)
 
     def test_unreachable(self) -> None:
@@ -270,7 +270,7 @@ class ClientTest(unittest.TestCase):
                 loop = AgentLoop(model, "隔离报价测试", self.adapter, state=self.state, console_output=False)
                 result = loop.run("读取报价", output_path=Path(directory) / "fixture.jsonl")
             finally:
-                self.adapter.close()
+                self.host.close()
         self.assertEqual(result.content, "报价已收到")
         self.assertEqual(len(requests), 2)
         functions = [t["function"] for t in requests[0]["tools"]]

@@ -4,6 +4,7 @@ Agent-org 面向多任务协作。首版设计中，Router 理解用户目标、
 
 ## 开发入口
 
+- 从项目根目录将 `src` 加入 `PYTHONPATH` 后运行 `python -m agent_org`。[Host](src/agent_org/host/application.py) 统一启动能力管理器、沙箱和 Router，按需创建和回收 Worker。工具调用使用 `host.tools`。参见[宿主启动与生命周期](documents/宿主启动与生命周期.md)。
 - 项目文档统一存放在根目录的 [documents/](documents/)，包括需求、设计、接入方案、开发文档和工具使用说明。从[文档导航](documents/README.md)查找当前实现和对应设计。引用文档时使用指向该目录的相对路径。
 - 修改用户可见行为时，先找到对应的需求和验收场景，再确定改动属于 Router、宿主还是 Worker。参见[基础用户需求](documents/AgentOrg_基础用户需求.md)和[总体架构建议](documents/AgentOrg_总体架构建议.md)。
 - Python Worker 的执行与恢复代码位于 `src/agent_org/harness/`。[ConversationSession](src/agent_org/harness/session.py) 管理单个 Worker 的回合与恢复，[AgentLoop](src/agent_org/harness/agent_loop/loop.py) 驱动该回合内的模型和工具调用。

@@ -5,48 +5,51 @@ from __future__ import annotations
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
-from threading import Condition, Lock, RLock
+from threading import Lock
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
 from . import configuration
-from .context.history import HistoryBindings
 from .capabilities.plugins.manager import PluginBindings
 from .capabilities.skills.manager import SkillManager
 from .capabilities.tools.batch import BatchHandler
-from .capabilities.tools.builtin import register_builtins
 from .capabilities.tools.contracts import SkillSpec, ToolSpec, tool_spec
 from .capabilities.tools.extensions import ToolExtensions
-from .capabilities.tools.loading import ToolCatalog
-from .capabilities.tools.operation_contracts import operation_schemas
 from .capabilities.tools.plugins import ToolPluginManifest
 from .capabilities.tools.registry import ToolNamespace
-from .capabilities.tools.schema import cache_public_input
 from .capabilities.tools.scope import ToolScope
 from .capabilities.tools.snapshot import ToolNotes, ToolSnapshot
 
 if TYPE_CHECKING:
     from agent_org.sandbox import SandboxManager
+    from .capabilities import CapabilityManager
     from .capabilities.mcp.client import MCPServices
     from .sandbox_tools import SandboxTools
     from .capabilities.tools.adapter import ToolAdapter
 
 
 class WorkerRuntime:
-    '''宿主给单个 Worker 装配的运行环境。例如 state = adapter.open_worker('报价')。'''
+    '''宿主给单个 Worker 装配的运行环境。例如 state = host.open_worker('报价')。'''
 
     def __init__(
         self,
-        host: RuntimeHost,
         worker_id: str,
-        runtime_services: object | None,
-        sandbox_skill_tools: Mapping[str, Sequence[Callable]] | None,
+        capabilities: CapabilityManager,
+        claim_history: Callable[[WorkerRuntime, Path], None],
+        *,
+        skills: Sequence[SkillSpec] = (),
+        plugins: Mapping[str, bool] | None = None,
+        runtime_services: object | None = None,
+        sandbox_skill_tools: Mapping[str, Sequence[Callable]] | None = None,
     ) -> None:
         '''由 host.open_worker('报价') 创建。装配失败只撤销当前 Worker 的私有资源。'''
-        self.host: RuntimeHost = host
-        self.engine: ToolAdapter = host.engine
+        self.capabilities: CapabilityManager = capabilities
+        self.engine: ToolAdapter = capabilities.tools
+        self._claim_history: Callable[[WorkerRuntime, Path], None] = claim_history
         self.worker_id: str = worker_id
-        self.scope: ToolScope = ToolScope(self, host.catalog.registry.fork(), host.max_workers)
+        # 每个 Worker 只派生自己的工具作用域，共享宿主传入的公共定义。
+        catalog = capabilities.catalog
+        self.scope: ToolScope = ToolScope(self, catalog.registry.fork(), capabilities.max_workers)
         self._lock = self.scope._lock
         self._close_lock = Lock()
         self._cleanup: ExitStack = ExitStack()
@@ -59,7 +62,7 @@ class WorkerRuntime:
         self.context_facts: Callable[[], dict[str, object]] | None = None
         self.image_inputs_enabled: bool = False
         self.runtime_services: object | None = runtime_services
-        self.plugins: PluginBindings = PluginBindings(host.catalog, self)
+        self.plugins: PluginBindings = PluginBindings(catalog, self)
         self.skills: SkillManager = SkillManager(self)
         self._cleanup.callback(self.plugins.close)
         self._cleanup.callback(self.skills.close)
@@ -73,8 +76,12 @@ class WorkerRuntime:
                         for key, values in sandbox_skill_tools.items()
                     }
                 )
-            for plugin in host.catalog.session_plugins:
+            for plugin in catalog.session_plugins:
                 self.plugins.install(plugin)
+            if skills:
+                self.add_cleanup(self.register_skills(skills))
+            if plugins is not None:
+                self.configure_plugins(plugins)
         except BaseException:
             self.close()
             raise
@@ -91,9 +98,7 @@ class WorkerRuntime:
 
     def bind_history(self, path: Path) -> None:
         '''向会话层登记唯一的历史路径。例如 state.bind_history(journal)。'''
-        with self.host._lock:
-            self.host.worker_state(self)
-            self.host.history.claim(self.worker_id, path)
+        self._claim_history(self, path)
 
     def attach_mcp(self, services: MCPServices) -> None:
         '''原子保留服务位置。例如初始化时调用 state.attach_mcp(services)。'''
@@ -118,7 +123,7 @@ class WorkerRuntime:
     def turn(self, cancel: Callable[[], None]) -> Iterator[None]:
         """独占同一 Worker 的回合，关闭时通知该回合。例如 with state.turn(session.request_cancel)。"""
         with self._lock:
-            if self.closed or self.engine.closed or self._turn_cancel is not None:
+            if self.closed or self._turn_cancel is not None:
                 raise RuntimeError('WORKER_TURN_UNAVAILABLE')
             self._turn_cancel = cancel
             self.scope.run_id = uuid4().hex
@@ -337,115 +342,3 @@ class WorkerRuntime:
     def on_skill_read(self, skill_id: str) -> None:
         """委派给 skills。示例 state.on_skill_read('tax')。"""
         return self.skills.on_skill_read(skill_id)
-
-
-class RuntimeHost:
-    '''同一运行域的装配与回收入口。例如由 ToolAdapter 启动时创建一个 RuntimeHost。'''
-
-    def __init__(
-        self,
-        engine: ToolAdapter,
-        directory: str | Path | None,
-        functions: Sequence[Callable] | None,
-        max_workers: int,
-    ) -> None:
-        '''准备公共目录和独立历史索引。例如 RuntimeHost(engine, None, None, workers)。'''
-        if type(max_workers) is not int or max_workers < 1:
-            raise ValueError('max_workers must be a positive integer')
-        self.engine: ToolAdapter = engine
-        self.max_workers: int = max_workers
-        self.history: HistoryBindings = HistoryBindings()
-        self.catalog: ToolCatalog = ToolCatalog(directory, functions)
-        try:
-            # 显式函数或旧版目录接管常驻工具，沙箱工具始终从 Harness 自身装配。
-            register_builtins(self.catalog, include_common=directory is None and functions is None)
-            for spec in self.catalog.registry.specs():
-                function = spec.function
-                if not operation_schemas(function) and not hasattr(function, 'mcp_input_schema'):
-                    cache_public_input(function)
-        except BaseException:
-            self.catalog.close()
-            raise
-        self.closed: bool = False
-        self._lock = RLock()
-        self._workers: dict[str, WorkerRuntime] = {}
-        self._opening: set[str] = set()
-        self._opened: Condition = Condition(self._lock)
-
-    def open_worker(
-        self,
-        worker_id: str,
-        *,
-        runtime_services: object | None = None,
-        sandbox_skill_tools: Mapping[str, Sequence[Callable]] | None = None,
-    ) -> WorkerRuntime:
-        """创建稳定身份的会话作用域。例如 state = host.open_worker('quote-1')。"""
-        with self._lock:
-            if (
-                self.closed
-                or not isinstance(worker_id, str)
-                or not worker_id.strip()
-                or worker_id in self._workers
-                or worker_id in self._opening
-            ):
-                raise ValueError('WORKER_SCOPE_UNAVAILABLE')
-            self._opening.add(worker_id)
-        try:
-            # 兼容插件的加载和回调可能较慢，名称保留后在宿主锁外完成装配。
-            state = WorkerRuntime(self, worker_id, runtime_services, sandbox_skill_tools)
-            with self._lock:
-                if not self.closed:
-                    self._workers[worker_id] = state
-                    return state
-            state.close()
-            raise ValueError('TOOL_ADAPTER_CLOSED')
-        finally:
-            with self._opened:
-                self._opening.remove(worker_id)
-                self._opened.notify_all()
-
-    def worker_state(self, state: WorkerRuntime | None) -> WorkerRuntime:
-        """核对状态所属宿主。例如 host.worker_state(state) 返回同一个有效状态。"""
-        if state is None or self._workers.get(state.worker_id) is not state:
-            raise ValueError('WORKER_SCOPE_MISMATCH')
-        return state
-
-    def close_worker(self, state: WorkerRuntime) -> None:
-        """只关闭指定 Worker，等在途批次收尾。例如 host.close_worker(quote)。"""
-        with self._lock:
-            if (
-                state.engine is self.engine
-                and state.closed
-                and self._workers.get(state.worker_id) is not state
-            ):
-                return
-            self.worker_state(state)
-        state.close()
-        with self._lock:
-            if self._workers.get(state.worker_id) is state:
-                self.history.release(state.worker_id)
-                del self._workers[state.worker_id]
-
-    def request_cancel(self) -> None:
-        """宿主停止本运行域的新调用；Worker 单独退出使用 close_worker(state)。"""
-        with self._lock:
-            self.closed = True
-            workers = tuple(self._workers.values())
-        for state in workers:
-            state.request_cancel()
-
-    def close(self) -> None:
-        """宿主停接派发，回收全部作用域。例如所有 Worker 收尾后调用 host.close()。"""
-        self.request_cancel()
-        with self._opened:
-            if not self._opened.wait_for(
-                lambda: not self._opening,
-                configuration.SESSION_DRAIN_TIMEOUT_SECONDS,
-            ):
-                raise TimeoutError('WORKER_STARTUP_PENDING')
-            workers = tuple(self._workers.values())
-        # 逐个回收私有作用域；任何收尾仍待核实，都保留公共注册与依赖供稍后核实。
-        with ExitStack() as remaining:
-            for state in workers:
-                remaining.callback(self.close_worker, state)
-        self.catalog.close()

@@ -17,6 +17,7 @@ from unittest.mock import patch
 
 import httpx
 
+from agent_org.host import Host
 from agent_org.harness import configuration as cfg
 from agent_org.harness.context.history import MessageHistory
 from agent_org.harness.context.messages import (
@@ -29,7 +30,7 @@ from agent_org.harness.model.protocols.receipts import delivery_receipt
 from agent_org.harness.sandbox_notifications import request_view
 from agent_org.harness.sandbox_delivery import DeliveryLedger
 from agent_org.harness.session import ConversationSession
-from agent_org.harness.capabilities.tools.adapter import ToolAdapter, WorkerToolState
+from agent_org.harness.capabilities.tools.adapter import WorkerToolState
 from agent_org.sandbox.contracts import SandboxError
 from agent_org.sandbox.session import TOOL_OPERATIONS
 
@@ -227,8 +228,9 @@ class _Replay:
 def replay_metrics(root: Path) -> dict[str, int | float]:
     '''回放四个确定动作和一次缺参修正，返回实际 HTTP 请求成本。例如 replay_metrics(private_dir)。'''
     session = _Binding(root, '固定报价模型')
-    adapter = ToolAdapter(functions=[])
-    state = adapter.open_worker(session.binding.agent_id)
+    host = Host(sandbox_directory=None, functions=[])
+    adapter = host.tools
+    state = host.open_worker(session.binding.agent_id)
     state.attach_sandbox(session.manager, auth=session.session_id)
     script = [
         ('读取', 'read_file', {'path': '报价.md'}),
@@ -287,7 +289,7 @@ def replay_metrics(root: Path) -> dict[str, int | float]:
         }
     finally:
         model.client.close()
-        adapter.close()
+        host.close()
 
 
 class SandboxHarnessTest(TestCase):
@@ -298,11 +300,11 @@ class SandboxHarnessTest(TestCase):
         directory = TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
-        self.host = ToolAdapter()
+        self.host = Host(sandbox_directory=None)
         self.addCleanup(self.host.close)
 
     def new(
-        self, agent: str, generation: int = 1, *, host: ToolAdapter | None = None,
+        self, agent: str, generation: int = 1, *, host: Host | None = None,
     ) -> tuple[_Binding, WorkerToolState]:
         """建立 Worker 与模拟沙箱。示例：session, state = self.new('纪要')。"""
         session = _Binding(self.root, agent, generation)
@@ -323,7 +325,7 @@ class SandboxHarnessTest(TestCase):
         session.operations['fs.write'] = 'deny'
         session.operations['command.input'] = 'deny'
         with patch.object(cfg, 'JOB_MAX_TIMEOUT_MS', 1234), patch.object(cfg, 'JOB_NO_CHANGE_ENABLED', False):
-            host = ToolAdapter()
+            host = Host(sandbox_directory=None)
             self.addCleanup(host.close)
             state = host.open_worker(session.binding.agent_id)
             state.attach_sandbox(session.manager, auth=session.session_id)
@@ -497,12 +499,25 @@ class SandboxHarnessTest(TestCase):
         model = _Replay([waiter, None])
         conversation = ConversationSession('审价', self.root / '报价.jsonl')
         with ThreadPoolExecutor() as pool:
-            waiting = pool.submit(conversation.run, '等待', model=model, adapter=self.host, state=first, cancel_event=Event())
+            waiting = pool.submit(
+                conversation.run,
+                '等待',
+                model=model,
+                adapter=self.host.tools,
+                state=first,
+                cancel_event=Event(),
+            )
             self.assertTrue(quote.started.wait(5))
             self.assertEqual(first.sandbox_tools.scheduler.state('报价'), 'WAITING_TOOL')
             notes = ConversationSession('整理纪要', self.root / '纪要.jsonl')
-            self.assertEqual(notes.run('整理', model=_Replay([None]), adapter=self.host, state=second,
-                                       cancel_event=Event()).content, '完成')
+            result = notes.run(
+                '整理',
+                model=_Replay([None]),
+                adapter=self.host.tools,
+                state=second,
+                cancel_event=Event(),
+            )
+            self.assertEqual(result.content, '完成')
             conversation.interject('统一含税')
             self.assertEqual(waiting.result(5).content, '完成')
         self.assertEqual(model.requests[-1][-2]['content'], '统一含税')
@@ -511,7 +526,7 @@ class SandboxHarnessTest(TestCase):
     def test_single_owner_and_rebind_historical_receipt(self) -> None:
         '''同一活跃绑定只能交由一个 Worker 接管；重绑后续聊仍可送达原工具结果，旧编号不再用于查询。'''
         old, state = self.new('采购')
-        other = ToolAdapter()
+        other = Host(sandbox_directory=None)
         self.addCleanup(other.close)
         other_state = other.open_worker(old.binding.agent_id)
         with self.assertRaisesRegex(ValueError, 'ALREADY_BOUND'):
@@ -577,7 +592,7 @@ class SandboxHarnessTest(TestCase):
         self.assertEqual(bound.ledger.pending(resume=True), [])
         # 新管理器重用相同会话 ID，旧适配器仍被宿主持有。之后清理旧适配器不能影响新对象。
         session.close()
-        restarted = ToolAdapter()
+        restarted = Host(sandbox_directory=None)
         self.addCleanup(restarted.close)
         reopened, newer = self.new('报价', host=restarted)
         reopened.job = '另一个作业'

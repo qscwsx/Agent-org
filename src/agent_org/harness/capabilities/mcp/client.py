@@ -364,7 +364,7 @@ class MCPServices:
             self._bindings.clear()
 
     def close(self) -> None:
-        '''收回远端工具并释放后台线程。示例：由 adapter.close() 自动调用。'''
+        '''收回远端工具并释放后台线程。示例：由 host.close_worker(state) 自动调用。'''
         with self._close_lock:
             self._resources.close()
             self._adapter.detach_mcp(self)

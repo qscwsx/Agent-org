@@ -7,13 +7,13 @@ from tempfile import TemporaryDirectory
 from threading import Event
 from unittest import TestCase
 
+from agent_org.host import Host
 from agent_org.harness.context.history import MessageHistory
 from agent_org.harness.context.messages import (
     AssistantMessage, SystemMessage, ToolCall, ToolMessage, UserMessage,
 )
 from agent_org.harness.model.protocols.common import Chunk
 from agent_org.harness.session import ConversationSession
-from agent_org.harness.capabilities.tools.adapter import ToolAdapter
 from agent_org.harness.capabilities.tools.contracts import SkillSpec
 from agent_org.harness.capabilities.tools.documentation import PROMPT_MARKER
 from agent_org.harness.capabilities.tools.schema import function_to_tool
@@ -48,9 +48,10 @@ class SkillDeliveryTest(TestCase):
         directory = TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.journal: Path = Path(directory.name) / 'skill.jsonl'
-        self.adapter = ToolAdapter()
-        self.state = self.adapter.open_worker("报价")
-        self.addCleanup(self.adapter.close)
+        self.host = Host(sandbox_directory=None)
+        self.adapter = self.host.tools
+        self.state = self.host.open_worker("报价")
+        self.addCleanup(self.host.close)
 
     def test_pure_skill(self) -> None:
         '''纯文档只进入原工具结果。示例：加载前后比较完整系统消息及工具 Schema。'''
@@ -75,9 +76,10 @@ class SkillDeliveryTest(TestCase):
         receipts = [msg.content for msg in restored.history if isinstance(msg, ToolMessage)]
         self.assertEqual(receipts, [body])
         restored.history.messages = [SystemMessage('工作说明'), UserMessage('摘要：报价待核对')]
-        adapter = ToolAdapter()
-        self.addCleanup(adapter.close)
-        state = adapter.open_worker("报价")
+        host = Host(sandbox_directory=None)
+        adapter = host.tools
+        self.addCleanup(host.close)
+        state = host.open_worker("报价")
         state.register_skills([skill])
         reread = ToolCall('read-2', 'skill', call.arguments)
         model = SkillReplay([reread, None])

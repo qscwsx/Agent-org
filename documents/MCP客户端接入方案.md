@@ -11,12 +11,12 @@ Agent-org 仅作为 MCP 客户端。每个 Worker 会话使用一个 `MCPService
 以下是同步 Python 宿主接口。异步 Web 路由可在线程池中调用它们。每个 Worker 会话持有一个管理器，业务层保存每项服务的配置，重启时逐项恢复。用户提交的 HTTP 地址由宿主按项目的网络访问范围审核；本地启动命令和认证环境变量映射由可信宿主配置。对外提供表单时，只将用户有权选择的端点和凭据绑定到对应项目。
 
 ```python
-from agent_org.harness.capabilities import CapabilityManager
+from agent_org.host import Host
 from agent_org.harness.capabilities.mcp.client import ServiceSelection, test_connection
 
-manager = CapabilityManager()  # 宿主启动一次
-state = manager.open_worker('quote-1')
-services = manager.open_mcp(state)
+host = Host()  # 应用启动时创建一次
+state = host.open_worker('quote-1')
+services = host.capabilities.open_mcp(state)
 draft = {
     "id": "quotes",
     "endpoint": {"transport": "streamable-http", "url": "https://quotes.example/mcp"},
@@ -27,14 +27,14 @@ if probe.state == "connected":
     # 设置页展示 probe.catalog；用勾选的远端原名提交本服务的完整选择。
     saved = {**draft, "enabled": True, "tools": ["get_quote"]}
     status = services.configure(ServiceSelection.model_validate(saved))
-    # 此时将 manager.tools 和所属 state 交给 Worker。可用 statuses() 刷新服务状态与目录。
+    # 此时将 host.tools 和所属 state 交给 Worker。可用 statuses() 刷新服务状态与目录。
     rows = [service.model_dump(mode="json") for service in services.statuses()]
     # 去掉某个工具时提交剩余名称；空列表表示服务保持连接，工具全部关闭。
     services.configure(ServiceSelection.model_validate({**saved, "tools": []}))
     # 关闭整项服务会断开连接；下面的配置保留勾选项供下次启用。
     services.configure(ServiceSelection.model_validate({**saved, "enabled": False}))
-manager.close_worker(state)
-# 宿主整体退出时再调用 manager.close()。
+host.close_worker(state)
+# 宿主整体退出时再调用 host.close()。
 ```
 
 | 接口或字段 | 业务语义 |

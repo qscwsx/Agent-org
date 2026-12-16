@@ -11,9 +11,9 @@ from threading import Event
 from unittest import TestCase
 from unittest.mock import patch
 
+from agent_org.host import Host
 from agent_org.harness.context.messages import ToolCall, ToolMessage, UserMessage
 from agent_org.harness.session import ConversationSession, SessionStateError
-from agent_org.harness.capabilities.tools.adapter import ToolAdapter
 from agent_org.harness.capabilities.tools.batch import BatchInput
 from agent_org.harness.capabilities.tools.contracts import SkillSpec, ToolSpec
 from agent_org.harness.capabilities.tools.plugins import (
@@ -37,43 +37,43 @@ class ToolScopeTest(TestCase):
         directory = TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.path: Path = Path(directory.name) / '会话.jsonl'
-        self.host: ToolAdapter = ToolAdapter()
+        self.host: Host = Host(sandbox_directory=None)
         self.addCleanup(self.host.close)
         self.worker = self.host.open_worker('报价')
         self.scope = self.worker.scope
 
     def test_explicit_scope(self) -> None:
         '''新旧入口共享相同作用域，错用快照或双重指定作用域时应拒绝。'''
-        other = self.host.open_scope('纪要')
-        remove = self.host.register_tools([echo], scope=self.scope)
+        other = self.host.open_worker('纪要').scope
+        remove = self.host.tools.register_tools([echo], scope=self.scope)
         call = ToolCall('相同编号', 'echo', {'value': '含税'})
-        snapshot = self.host.snapshot(scope=self.scope, selection=['echo'])
-        (result,) = self.host.execute_tool_calls([call], state=self.worker, snapshot=snapshot)
+        snapshot = self.host.tools.snapshot(scope=self.scope, selection=['echo'])
+        (result,) = self.host.tools.execute_tool_calls([call], state=self.worker, snapshot=snapshot)
         self.assertEqual(result.content, '含税')
-        self.assertNotIn('echo', self.host.snapshot(scope=other).schemas())
+        self.assertNotIn('echo', self.host.tools.snapshot(scope=other).schemas())
         with self.assertRaisesRegex(ValueError, 'TOOL_SNAPSHOT_OWNER_MISMATCH'):
-            self.host.execute_tool_calls([call], scope=other, snapshot=snapshot)
+            self.host.tools.execute_tool_calls([call], scope=other, snapshot=snapshot)
         with self.assertRaises(TypeError):
-            self.host.snapshot(state=self.worker, scope=other)
+            self.host.tools.snapshot(state=self.worker, scope=other)
         remove()
-        self.host.register_tools([echo], scope=self.scope)
-        (stale,) = self.host.execute_tool_calls([call], scope=self.scope, snapshot=snapshot)
+        self.host.tools.register_tools([echo], scope=self.scope)
+        (stale,) = self.host.tools.execute_tool_calls([call], scope=self.scope, snapshot=snapshot)
         self.assertFalse(stale.content['success'])
-        self.host.close_scope(other)
+        self.host.close_worker(other.context)
         with self.assertRaisesRegex(ValueError, 'WORKER_SCOPE'):
-            self.host.snapshot(scope=other)
-        self.assertIn('echo', self.host.snapshot(scope=self.scope).schemas())
+            self.host.tools.snapshot(scope=other)
+        self.assertIn('echo', self.host.tools.snapshot(scope=self.scope).schemas())
 
     def test_selection_and_permanent_limit(self) -> None:
         '''只选一步不能改变长期范围。替换定义后也要遵守宿主已收紧的范围。'''
         spec = ToolSpec('remote.echo', echo)
-        self.host.replace_tool_set([], [spec], scope=self.scope)
-        selected = self.host.snapshot(scope=self.scope, selection=['echo'])
+        self.host.tools.replace_tool_set([], [spec], scope=self.scope)
+        selected = self.host.tools.snapshot(scope=self.scope, selection=['echo'])
         self.assertEqual(set(selected.schemas()), {'echo'})
-        self.assertIn('skill', self.host.snapshot(scope=self.scope).schemas())
+        self.assertIn('skill', self.host.tools.snapshot(scope=self.scope).schemas())
         self.worker.restrict_tools(['skill'])
-        self.host.replace_tool_set([spec], [spec], scope=self.scope)
-        limited = self.host.snapshot(scope=self.scope, selection=['echo'])
+        self.host.tools.replace_tool_set([spec], [spec], scope=self.scope)
+        limited = self.host.tools.snapshot(scope=self.scope, selection=['echo'])
         self.assertEqual(limited.schemas(), {})
 
     def test_switches_do_not_activate_skills(self) -> None:
@@ -81,26 +81,26 @@ class ToolScopeTest(TestCase):
         self.worker.register_skills([SkillSpec('tax', '报价口径', '核对税率', (echo,))])
         self.worker.configure_plugins({'builtin.view_image': False, 'builtin.skills': False})
         self.assertEqual(self.worker.active_skill_ids, set())
-        self.assertEqual(self.host.snapshot(scope=self.scope).schemas(), {})
+        self.assertEqual(self.host.tools.snapshot(scope=self.scope).schemas(), {})
         self.worker.configure_tools({'echo': False})
-        self.assertEqual(self.host.snapshot(scope=self.scope).schemas(), {})
+        self.assertEqual(self.host.tools.snapshot(scope=self.scope).schemas(), {})
         self.worker.configure_tools({'echo': True})
         self.worker.on_skill_read('tax')
-        self.assertEqual(set(self.host.snapshot(scope=self.scope).schemas()), {'echo'})
+        self.assertEqual(set(self.host.tools.snapshot(scope=self.scope).schemas()), {'echo'})
 
     def test_catalog_preview_and_rollback(self) -> None:
         '''缺依赖时回滚并保留原步骤。合法的目录试算也不能使已发出的快照失效。'''
         spec = ToolSpec('host.echo', echo, requires_tools=('view_image',))
         self.worker.register_tools([spec])
         with self.worker.turn(lambda: None):
-            old = self.host.snapshot(scope=self.scope)
+            old = self.host.tools.snapshot(scope=self.scope)
             with self.assertRaisesRegex(ValueError, 'TOOL_DEPENDENCY_MISSING'):
                 self.worker.configure_plugins({'builtin.view_image': False})
             self.assertIn('view_image', self.worker.validate_catalog().schemas())
             self.assertEqual(old.step_id, self.scope.step_id)
             self.assertEqual(old.revision, self.scope.revision)
             call = ToolCall('原调用', 'echo', {'value': '保留'})
-            (result,) = self.host.execute_tool_calls([call], scope=self.scope, snapshot=old)
+            (result,) = self.host.tools.execute_tool_calls([call], scope=self.scope, snapshot=old)
             self.assertEqual(result.content, '保留')
 
     def test_plugin_session(self) -> None:
@@ -116,12 +116,12 @@ class ToolScopeTest(TestCase):
         plugins = ToolPluginSession(registry)
         self.addCleanup(plugins.close)
         with plugins.mount([{'id': manifest.id}], {}):
-            detach = plugins.attach(self.host, state=self.worker)
-            snapshot = self.host.snapshot(scope=self.scope)
+            detach = plugins.attach(self.host.tools, state=self.worker)
+            snapshot = self.host.tools.snapshot(scope=self.scope)
             self.assertIn('echo', snapshot.schemas())
             detach()
-            self.assertNotIn('echo', self.host.snapshot(scope=self.scope).schemas())
-            (result,) = self.host.execute_tool_calls(
+            self.assertNotIn('echo', self.host.tools.snapshot(scope=self.scope).schemas())
+            (result,) = self.host.tools.execute_tool_calls(
                 [ToolCall('旧', 'echo', {'value': '未执行'})],
                 scope=self.scope,
                 snapshot=snapshot,
@@ -140,7 +140,7 @@ class ToolScopeTest(TestCase):
         }
         (folder / 'plugin.json').write_text(json.dumps(manifest), encoding='utf-8')
         (folder / 'guide.md').write_text('按含税价核对。', encoding='utf-8')
-        host = ToolAdapter(skills_directory=folder.parent)
+        host = Host(sandbox_directory=None, skills_directory=folder.parent)
         self.addCleanup(host.close)
         quote = host.open_worker('报价')
         notes = host.open_worker('纪要')
@@ -170,7 +170,7 @@ class ToolScopeTest(TestCase):
         session = ConversationSession('报价', self.path)
         with patch('agent_org.harness.capabilities.tools.adapter.validate_call', wraps=validate_call) as check:
             session.run(
-                '开始', model=replay, adapter=self.host, state=self.worker, cancel_event=Event()
+                '开始', model=replay, adapter=self.host.tools, state=self.worker, cancel_event=Event()
             )
         self.assertEqual(check.call_count, 2)
         self.assertEqual(prepared, ['纠正'])
@@ -189,20 +189,20 @@ class ToolScopeTest(TestCase):
                 saved = json.loads(checkpoint.read_text(encoding='utf-8'))
                 seen.append(saved['worker_id'])
                 self.assertEqual(saved['status'], 'running')
-                restarted = ToolAdapter()
+                restarted = Host(sandbox_directory=None)
                 self.addCleanup(restarted.close)
                 with self.assertRaises(SessionStateError):
                     ConversationSession.restore(
                         '纪要',
                         self.path,
-                        adapter=restarted,
+                        adapter=restarted.tools,
                         state=restarted.open_worker('纪要'),
                     )
 
         ConversationSession('报价', self.path).run(
             '报价专用',
             model=SkillReplay([None]),
-            adapter=self.host,
+            adapter=self.host.tools,
             state=self.worker,
             cancel_event=Event(),
             on_event=inspect,
@@ -215,15 +215,17 @@ class ToolScopeTest(TestCase):
         session.run(
             '第一轮',
             model=SkillReplay([None]),
-            adapter=self.host,
+            adapter=self.host.tools,
             state=self.worker,
             cancel_event=Event(),
         )
-        old = ConversationSession.restore('报价', self.path, adapter=self.host, state=self.worker)
-        session.run('第二轮', model=SkillReplay([None]), adapter=self.host, cancel_event=Event())
+        old = ConversationSession.restore(
+            '报价', self.path, adapter=self.host.tools, state=self.worker
+        )
+        session.run('第二轮', model=SkillReplay([None]), adapter=self.host.tools, cancel_event=Event())
         replay = SkillReplay([None])
         with self.assertRaises(SessionStateError):
-            old.run('第三轮', model=replay, adapter=self.host, cancel_event=Event())
+            old.run('第三轮', model=replay, adapter=self.host.tools, cancel_event=Event())
         self.assertEqual(replay.requests, [])
         restored = ConversationSession.restore('报价', self.path)
         inputs = [m.content for m in restored.history if isinstance(m, UserMessage)]
@@ -250,7 +252,7 @@ class ToolScopeTest(TestCase):
             ConversationSession('报价', self.path).run(
                 '提交',
                 model=replay,
-                adapter=self.host,
+                adapter=self.host.tools,
                 state=self.worker,
                 cancel_event=Event(),
                 on_event=disconnect,

@@ -2,15 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Sequence
 from contextlib import contextmanager, ExitStack
 from copy import deepcopy
-from pathlib import Path
 from uuid import uuid4
 
-from ... import configuration
 from ...context.messages import ToolCall, ToolMessage
-from ...runtime import RuntimeHost, WorkerRuntime
+from ...runtime import WorkerRuntime
 from .batch import BatchInput, CallScope
 from .contracts import ToolSpec
 from .dispatcher import dispatch_batch
@@ -23,50 +21,13 @@ WorkerToolState = WorkerRuntime
 
 
 class ToolAdapter:
-    '''共享工具调用入口。例如 adapter = ToolAdapter()，scope = adapter.open_scope('报价')。'''
+    '''共享工具调用入口。例如 host.tools.snapshot(state=quote) 取得报价工具快照。'''
 
-    __slots__ = ('_runtime',)
+    __slots__ = ('_owns_scope',)
 
-    def __init__(
-        self,
-        skills_directory: str | Path | None = None,
-        *,
-        max_workers: int = configuration.PLUGIN_TOOL_WORKERS,
-        functions: Sequence[Callable] | None = None,
-    ) -> None:
-        """加载公共目录一次。例如 ToolAdapter(functions=[echo])。"""
-        self._runtime: RuntimeHost = RuntimeHost(self, skills_directory, functions, max_workers)
-
-    @property
-    def closed(self) -> bool:
-        '''查询运行域的关闭状态。例如 if adapter.closed 时不再接受请求。'''
-        return self._runtime.closed
-
-    def open_scope(self, worker_id: str) -> ToolScope:
-        '''打开独立工具作用域。例如 scope = adapter.open_scope('报价')。'''
-        return self._runtime.open_worker(worker_id).scope
-
-    def close_scope(self, scope: ToolScope) -> None:
-        '''停接新批次并等待已准入调用退出。例如 adapter.close_scope(scope)。'''
-        self._runtime.close_worker(scope.context)
-
-    def open_worker(
-        self,
-        worker_id: str,
-        *,
-        runtime_services: object | None = None,
-        sandbox_skill_tools: Mapping[str, Sequence[Callable]] | None = None,
-    ) -> WorkerToolState:
-        """创建稳定身份的会话作用域。例如 state = host.open_worker('quote-1')。"""
-        return self._runtime.open_worker(
-            worker_id,
-            runtime_services=runtime_services,
-            sandbox_skill_tools=sandbox_skill_tools,
-        )
-
-    def close_worker(self, state: WorkerRuntime) -> None:
-        '''兼容会话接入。例如 adapter.close_worker(state) 回收对应运行时。'''
-        self._runtime.close_worker(state)
+    def __init__(self, owns_scope: Callable[[ToolScope], bool]) -> None:
+        '''由能力管理器注入作用域归属检查。例如 ToolAdapter(host.owns_scope)。'''
+        self._owns_scope: Callable[[ToolScope], bool] = owns_scope
 
     def worker_state(self, state: WorkerRuntime | ToolScope | None) -> WorkerRuntime:
         '''核实作用域与当前运行域的一致性。例如 adapter.worker_state(scope)。'''
@@ -74,7 +35,14 @@ class ToolAdapter:
             if state.context.scope is not state:
                 raise ValueError('WORKER_SCOPE_MISMATCH')
             state = state.context
-        return self._runtime.worker_state(state)
+        if (
+            state is None
+            or state.engine is not self
+            or state.scope.context is not state
+            or not self._owns_scope(state.scope)
+        ):
+            raise ValueError('WORKER_SCOPE_MISMATCH')
+        return state
 
     def _resolve(
         self,
@@ -114,14 +82,6 @@ class ToolAdapter:
     ) -> ToolSnapshot:
         '''冻结当前步骤的接口。例如 adapter.snapshot(scope=scope, selection=['skill'])。'''
         return self._resolve(scope, state).snapshot(selection)
-
-    def request_cancel(self) -> None:
-        '''停止整个运行域的派发。例如应用退出前调用 adapter.request_cancel()。'''
-        self._runtime.request_cancel()
-
-    def close(self) -> None:
-        '''回收剩余作用域和公共目录。例如应用退出时调用 adapter.close()。'''
-        self._runtime.close()
 
     @contextmanager
     def before_tool_batch(
@@ -171,7 +131,7 @@ class ToolAdapter:
 
         def stopped() -> bool:
             """准备和逐次准入均观察所属回合的取消状态。"""
-            return self.closed or active.closed or (cancelled is not None and cancelled())
+            return active.closed or (cancelled is not None and cancelled())
 
         def current_step() -> bool:
             """直接宿主批次和模型步骤各自固定所属代次，旧回合结束后停止准入。"""

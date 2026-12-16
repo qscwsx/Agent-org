@@ -1,16 +1,16 @@
 # Worker 运行与恢复
 
-宿主创建一个[能力管理器](../src/agent_org/harness/capabilities/manager.py)，让多个 Worker 共享工具适配器。
+[Host](宿主启动与生命周期.md) 创建一个[能力管理器](../src/agent_org/harness/capabilities/manager.py)，让多个 Worker 共享工具适配器。
 宿主另外提供执行身份、系统指令、会话记录路径和模型。[ConversationSession](../src/agent_org/harness/session.py)
 管理对话历史和恢复。调用 `run` 时，[AgentLoop](../src/agent_org/harness/agent_loop/loop.py)
 驱动本轮模型请求和工具执行，直到返回助手消息、中断或失败。
 
 ## 运行时、工具作用域与历史
 
-`manager.open_worker(worker_id)` 返回一份 [WorkerRuntime](../src/agent_org/harness/runtime.py)，
+`host.open_worker(worker_id)` 返回一份 [WorkerRuntime](../src/agent_org/harness/runtime.py)，
 即当前进程中一个 Worker 的运行状态。打开这份状态不会调用模型或启动任务。
 它持有插件、Skill 和服务的会话状态，`state.scope` 只维护[工具调用约束](../src/agent_org/harness/capabilities/tools/scope.py)。
-工具适配器仍导出 `WorkerToolState` 作为该类型的别名。直接使用工具时也可打开独立作用域，参见[迁移指南](工具适配器职责与迁移.md)。
+工具适配器仍导出 `WorkerToolState` 作为该类型的别名。直接使用工具时可传入 `state.scope`，参见[迁移指南](工具适配器职责与迁移.md)。
 
 同一个运行域内，[历史路径索引](../src/agent_org/harness/context/history.py)为每个活跃 Worker 登记一份独占日志。首次执行前 `ConversationSession` 先保存包含归属的检查点，恢复后在取得执行权时核对日志长度和检查点版本。若提示会话已有更新，应丢弃旧实例并重新恢复。已有的无身份历史由宿主按原路径核实归属后续接。单进程检查不提供跨进程文件锁。
 
@@ -24,13 +24,12 @@
 from threading import Event
 
 from agent_org.harness.session import ConversationSession
-from agent_org.harness.capabilities import CapabilityManager
+from agent_org.host import Host
 
 # 宿主启动时创建一次。不同事项在同一对象上打开各自的作用域。
-manager = CapabilityManager()
-adapter = manager.tools
-state = manager.open_worker('quote-1')
-try:
+with Host() as host:
+    adapter = host.tools
+    state = host.open_worker('quote-1')
     conversation = ConversationSession("核对报价并说明差异。", journal)
     reply = conversation.run(
         "先列出待核对的字段。",
@@ -39,11 +38,8 @@ try:
         state=state,
         cancel_event=Event(),
     )
-finally:
-    manager.close_worker(state)
-
-# 宿主整体退出时统一收尾其余 Worker。
-manager.close()
+    # 示例中的事项已结束。需要跨重启保留沙箱绑定时，仅退出宿主上下文。
+    host.close_worker(state)
 ```
 
 - **续聊与重启。** 同一进程中继续调用同一实例的 `run`。重启后用 `ConversationSession.restore(prompt, journal, adapter=adapter, state=state)` 读取同名的 `.checkpoint.json` 和其后追加的完整 JSONL 记录。宿主用原 Worker ID 打开状态，重新应用工具、MCP 和沙箱授权。检查点保存 Worker ID、消息、已加载 Skill 的 ID、用量及事项身份。旧检查点依据原沙箱归属和宿主提供的记录路径恢复。[记录恢复](../src/agent_org/harness/context/recovery.py)

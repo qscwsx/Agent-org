@@ -9,6 +9,7 @@ from threading import Barrier, Event
 from types import SimpleNamespace
 from unittest import TestCase
 
+from agent_org.host import Host
 from agent_org.harness.context.messages import ToolCall
 from agent_org.harness.model.protocol_model import ProtocolModel
 from agent_org.harness.session import ConversationSession, SessionStateError
@@ -32,7 +33,7 @@ class SharedToolsTest(TestCase):
         directory = TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
-        self.host = ToolAdapter()
+        self.host = Host(sandbox_directory=None)
         self.addCleanup(self.host.close)
         self.quote = self.host.open_worker('报价-1')
         self.notes = self.host.open_worker('纪要-1')
@@ -44,15 +45,15 @@ class SharedToolsTest(TestCase):
         self.assertFalse(hasattr(ToolAdapter, 'from_functions'))
         self.assertFalse(hasattr(self.quote, 'bind_sandbox'))
         with self.assertRaises(AttributeError):
-            self.host.context_directory = self.root
+            self.host.tools.context_directory = self.root
         with self.assertRaises(TypeError):
-            self.host.snapshot()
+            self.host.tools.snapshot()
         with self.assertRaises(TypeError):
-            self.host.execute_tool_calls([])
+            self.host.tools.execute_tool_calls([])
         journal = self.root / '未绑定.jsonl'
         with self.assertRaisesRegex(ValueError, 'WORKER_SCOPE_MISMATCH'):
             ConversationSession('报价', journal).run(
-                '开始', model=SkillReplay([None]), adapter=self.host, cancel_event=Event(),
+                '开始', model=SkillReplay([None]), adapter=self.host.tools, cancel_event=Event(),
             )
         self.assertFalse(journal.exists())
         self.assertFalse(journal.with_suffix('.checkpoint.json').exists())
@@ -60,14 +61,14 @@ class SharedToolsTest(TestCase):
     def test_catalog_visibility_revisions_and_restart(self) -> None:
         '''核对共享定义、不同步骤的模型请求、同名注册撤销和恢复时的 Worker 身份。'''
         third = self.host.open_worker('报价-2')
-        snapshots = [self.host.snapshot(state=w) for w in (self.quote, self.notes, third)]
+        snapshots = [self.host.tools.snapshot(state=w) for w in (self.quote, self.notes, third)]
         self.assertIs(snapshots[0].functions[0], snapshots[1].functions[0])
         self.assertIs(snapshots[0].functions[0], snapshots[2].functions[0])
         self.assertIs(self.quote.engine, third.engine)
         self.assertNotIn('write_file', snapshots[0].schemas())
         self.assertNotIn('state', snapshots[0].schemas()['skill']['properties'])
         with self.assertRaisesRegex(ValueError, 'TOOL_SNAPSHOT_OWNER'):
-            self.host.execute_tool_calls([], state=self.notes, snapshot=snapshots[0])
+            self.host.tools.execute_tool_calls([], state=self.notes, snapshot=snapshots[0])
         with self.assertRaisesRegex(ValueError, 'Duplicate tool name'):
             self.quote.register_tools([snapshots[0].functions[0]])
         def invalid(auth: str) -> str:
@@ -78,17 +79,18 @@ class SharedToolsTest(TestCase):
             self.quote.register_tools([invalid])
         remove = self.quote.register_tools([echo])
         call = ToolCall('同一编号', 'echo', {'value': '含税'})
-        original = self.host.snapshot(state=self.quote)
-        self.assertEqual(self.host.execute_tool_calls([call], state=self.quote)[0].content, '含税')
-        self.assertNotIn('echo', self.host.snapshot(state=self.notes).schemas())
+        original = self.host.tools.snapshot(state=self.quote)
+        result, = self.host.tools.execute_tool_calls([call], state=self.quote)
+        self.assertEqual(result.content, '含税')
+        self.assertNotIn('echo', self.host.tools.snapshot(state=self.notes).schemas())
         self.quote.configure_tools({'echo': False})
         self.quote.configure_tools({'echo': True})
-        rejected, = self.host.execute_tool_calls([call], state=self.quote, snapshot=original)
+        rejected, = self.host.tools.execute_tool_calls([call], state=self.quote, snapshot=original)
         self.assertFalse(rejected.content['success'])
-        original = self.host.snapshot(state=self.quote)
+        original = self.host.tools.snapshot(state=self.quote)
         remove()
         self.quote.register_tools([echo])
-        rejected, = self.host.execute_tool_calls([call], state=self.quote, snapshot=original)
+        rejected, = self.host.tools.execute_tool_calls([call], state=self.quote, snapshot=original)
         self.assertFalse(rejected.content['success'])
 
         skill = SkillSpec('tax', '报价口径', '仅本报价使用含税价。')
@@ -98,40 +100,40 @@ class SharedToolsTest(TestCase):
         read = ToolCall('读流程', 'skill', {'query': 'tax', 'purpose': '查报价口径'})
         model = SkillReplay([read, None], strict=True)
         session.run(
-            '核对报价', model=model, adapter=self.host, state=self.quote, cancel_event=Event(),
+            '核对报价', model=model, adapter=self.host.tools, state=self.quote, cancel_event=Event(),
             select_tools=lambda step: ['skill'] if step == 1 else ['echo'],
         )
         self.assertEqual([set(row) for row in model.schemas], [{'skill'}, {'echo'}])
         self.assertEqual(self.quote.active_skill_ids, {'tax'})
         self.assertFalse(self.notes.active_skill_ids)
         with self.assertRaises(SessionStateError):
-            ConversationSession.restore('报价', path, adapter=self.host, state=self.notes)
+            ConversationSession.restore('报价', path, adapter=self.host.tools, state=self.notes)
         self.host.close_worker(self.quote)
         with self.assertRaisesRegex(ValueError, 'WORKER_SCOPE'):
-            self.host.snapshot(state=self.quote)
-        self.assertIn('skill', self.host.snapshot(state=self.notes).schemas())
+            self.host.tools.snapshot(state=self.quote)
+        self.assertIn('skill', self.host.tools.snapshot(state=self.notes).schemas())
         self.host.close()
         self.host.close()
-        restarted = ToolAdapter()
+        restarted = Host(sandbox_directory=None)
         self.addCleanup(restarted.close)
         scope = restarted.open_worker('报价-1')
         scope.register_skills([skill])
-        restored = ConversationSession.restore('报价', path, adapter=restarted, state=scope)
-        restored.run('继续', model=SkillReplay([None]), adapter=restarted, cancel_event=Event())
+        restored = ConversationSession.restore('报价', path, adapter=restarted.tools, state=scope)
+        restored.run('继续', model=SkillReplay([None]), adapter=restarted.tools, cancel_event=Event())
         self.assertEqual(scope.active_skill_ids, {'tax'})
 
     def test_busy_worker_cannot_replace_checkpoint(self) -> None:
         """另一个会话对象在同一记录上未获准入时，保留原回合的历史和检查点。"""
         journal = self.root / 'owned.jsonl'
         session = ConversationSession('报价', journal)
-        session.run('已确认含税', model=SkillReplay([None]), adapter=self.host,
+        session.run('已确认含税', model=SkillReplay([None]), adapter=self.host.tools,
                     state=self.quote, cancel_event=Event())
         checkpoint = journal.with_suffix('.checkpoint.json')
         previous = (journal.read_bytes(), checkpoint.read_bytes())
         with self.quote.turn(lambda: None):
             duplicate = ConversationSession('报价', journal)
             with self.assertRaisesRegex(RuntimeError, 'WORKER_TURN_UNAVAILABLE'):
-                duplicate.run('并发回合', model=SkillReplay([None]), adapter=self.host,
+                duplicate.run('并发回合', model=SkillReplay([None]), adapter=self.host.tools,
                               state=self.quote, cancel_event=Event())
         self.assertEqual(previous, (journal.read_bytes(), checkpoint.read_bytes()))
 
@@ -174,11 +176,12 @@ class SharedToolsTest(TestCase):
         remove = self.quote.add_batch_hook({'host.send'}, second)
         calls = [ToolCall('合法', 'send', {'value': '草案'}), ToolCall('非法', 'send', {})]
         with ThreadPoolExecutor() as pool:
-            pending = pool.submit(self.host.execute_tool_calls, calls, state=self.quote)
+            pending = pool.submit(self.host.tools.execute_tool_calls, calls, state=self.quote)
             try:
                 self.assertTrue(entered.wait(5))
                 unrelated = ToolCall('合法', 'echo', {'value': '纪要'})
-                self.assertEqual(self.host.execute_tool_calls([unrelated], state=self.notes)[0].content, '纪要')
+                result, = self.host.tools.execute_tool_calls([unrelated], state=self.notes)
+                self.assertEqual(result.content, '纪要')
                 self.quote.configure_tools({'send': False})
             finally:
                 release.set()
@@ -186,7 +189,7 @@ class SharedToolsTest(TestCase):
         self.assertEqual(events, ['准备一', '准备二', '清理二', '清理一'])
         self.quote.configure_tools({'send': True})
         events.clear()
-        result, invalid = self.host.execute_tool_calls(calls, state=self.quote)
+        result, invalid = self.host.tools.execute_tool_calls(calls, state=self.quote)
         self.assertEqual(result.content, '草案')
         self.assertFalse(invalid.content['success'])
         self.assertEqual(events, ['准备一', '准备二', '执行', '清理二', '清理一'])
@@ -201,13 +204,13 @@ class SharedToolsTest(TestCase):
 
         self.quote.add_batch_hook({'host.send'}, fail)
         events.clear()
-        rejected, good = self.host.execute_tool_calls(
+        rejected, good = self.host.tools.execute_tool_calls(
             [calls[0], ToolCall('独立调用', 'echo', {'value': '纪要'})], state=self.quote,
         )
         self.assertEqual(rejected.content['error']['code'], 'BATCH_PREPARATION_FAILED')
         self.assertEqual(good.content, '纪要')
         self.assertEqual(events, ['准备一', '清理一'])
-        self.assertEqual(self.host.execute_tool_calls([], state=self.quote), [])
+        self.assertEqual(self.host.tools.execute_tool_calls([], state=self.quote), [])
 
     def test_shared_sandbox_interleaving(self) -> None:
         '''两个绑定使用相同调用号和作业编号，并发写入时仍逐次使用本代凭证。'''
@@ -222,14 +225,16 @@ class SharedToolsTest(TestCase):
 
         def run(worker: WorkerToolState) -> tuple[dict, dict, dict]:
             '''让两个 Worker 在相同模型调用号下启动互不相关的批次。'''
-            snap = self.host.snapshot(state=worker)
+            snap = self.host.tools.snapshot(state=worker)
             barrier.wait(timeout=5)
             calls = [
                 ToolCall('保存', 'write_file', {'path': '草案.md', 'content': worker.worker_id}),
                 ToolCall('列表', 'list_jobs', {}),
                 ToolCall('伪造', 'read_file', {'path': '草案.md', 'auth': '模型输入'}),
             ]
-            write, jobs, invalid = self.host.execute_tool_calls(calls, state=worker, snapshot=snap)
+            write, jobs, invalid = self.host.tools.execute_tool_calls(
+                calls, state=worker, snapshot=snap
+            )
             return write.content, jobs.content, invalid.content
 
         with ThreadPoolExecutor() as pool:
@@ -242,7 +247,7 @@ class SharedToolsTest(TestCase):
         self.assertFalse(sessions[0].written)
         self.host.close_worker(self.quote)
         self.assertFalse(sessions[0].closed)
-        self.assertIn('read_file', self.host.snapshot(state=self.notes).schemas())
+        self.assertIn('read_file', self.host.tools.snapshot(state=self.notes).schemas())
 
     def test_cancel_during_sandbox_preparation_and_rebind(self) -> None:
         '''准备后撤销本代或取消回合，确认依赖调用零执行且相邻 Worker 继续运行。'''
@@ -254,8 +259,8 @@ class SharedToolsTest(TestCase):
         self.quote.attach_sandbox(manager, auth=original.session_id)
         call = ToolCall('写', 'write_file', {'path': '报价', 'content': '含税'})
         stop = Event()
-        snap = self.host.snapshot(state=self.quote)
-        with self.host.before_tool_batch(
+        snap = self.host.tools.snapshot(state=self.quote)
+        with self.host.tools.before_tool_batch(
             [call], state=self.quote, snapshot=snap, cancelled=stop.is_set,
         ) as dispatch:
             stop.set()
@@ -264,24 +269,24 @@ class SharedToolsTest(TestCase):
         with self.assertRaisesRegex(RuntimeError, 'ALREADY_SETTLED'):
             dispatch()
         self.notes.register_tools([echo])
-        with self.host.before_tool_batch([call], state=self.quote, snapshot=snap) as dispatch:
+        with self.host.tools.before_tool_batch([call], state=self.quote, snapshot=snap) as dispatch:
             original.close()
             self.quote.attach_sandbox(manager, auth=replacement.session_id)
             rejected, = dispatch()
             self.assertFalse(rejected.content['success'])
-            other, = self.host.execute_tool_calls(
+            other, = self.host.tools.execute_tool_calls(
                 [ToolCall('写', 'echo', {'value': '纪要'})], state=self.notes,
             )
             self.assertEqual(other.content, '纪要')
         self.assertFalse(original.written)
         self.assertFalse(replacement.written)
-        accepted, = self.host.execute_tool_calls([call], state=self.quote)
+        accepted, = self.host.tools.execute_tool_calls([call], state=self.quote)
         self.assertTrue(accepted.content['success'])
 
     def test_three_protocols(self) -> None:
         '''逐协议核对实际发布字段、解析模型调用，并按原编号生成下一次模型请求。'''
         self.quote.register_tools([echo])
-        snap = self.host.snapshot(state=self.quote, selection=['echo'])
+        snap = self.host.tools.snapshot(state=self.quote, selection=['echo'])
         args = {'value': '含税'}
         encoded = json.dumps(args, ensure_ascii=False)
         responses = {
@@ -311,7 +316,7 @@ class SharedToolsTest(TestCase):
                 schema = tool.get('parameters', tool.get('input_schema'))
                 self.assertEqual(set(schema['properties']), {'value'})
                 reply = model.codec().parse(response)
-                result, = self.host.execute_tool_calls(
+                result, = self.host.tools.execute_tool_calls(
                     reply.tool_calls, state=self.quote, snapshot=snap,
                 )
                 self.assertEqual(result.tool_call_id, 'cid')
@@ -337,16 +342,16 @@ class SharedToolsTest(TestCase):
         self.notes.register_tools([echo])
         call = ToolCall('报价调用', 'hold', {})
         with ThreadPoolExecutor() as pool:
-            pending = pool.submit(self.host.execute_tool_calls, [call], state=self.quote)
+            pending = pool.submit(self.host.tools.execute_tool_calls, [call], state=self.quote)
             try:
                 self.assertTrue(entered.wait(5))
                 self.quote.configure_tools({'hold': False})
-                denied, = self.host.execute_tool_calls([call], state=self.quote)
+                denied, = self.host.tools.execute_tool_calls([call], state=self.quote)
                 self.assertFalse(denied.content['success'])
                 drained = pool.submit(self.host.close_worker, self.quote)
                 self.assertTrue(closing.wait(5))
                 self.assertFalse(drained.done())
-                other, = self.host.execute_tool_calls(
+                other, = self.host.tools.execute_tool_calls(
                     [ToolCall('纪要调用', 'echo', {'value': '完成'})], state=self.notes,
                 )
                 self.assertEqual(other.content, '完成')
@@ -357,7 +362,7 @@ class SharedToolsTest(TestCase):
 
     def test_cleanup_keeps_original_result(self) -> None:
         '''执行后清理出错时保留成功回执，宿主显式报告该 Worker 收尾待核实。'''
-        host = ToolAdapter(functions=[echo])
+        host = Host(sandbox_directory=None, functions=[echo])
         worker = host.open_worker('清理测试')
 
         @contextmanager
@@ -370,7 +375,7 @@ class SharedToolsTest(TestCase):
 
         worker.add_batch_hook({'host.echo'}, broken_cleanup)
         call = ToolCall('原调用', 'echo', {'value': '已完成'})
-        result, = host.execute_tool_calls([call], state=worker)
+        result, = host.tools.execute_tool_calls([call], state=worker)
         self.assertEqual((result.tool_call_id, result.content), ('原调用', '已完成'))
         self.assertTrue(worker.closed)
         with self.assertRaisesRegex(RuntimeError, 'CLEANUP_UNCONFIRMED'):

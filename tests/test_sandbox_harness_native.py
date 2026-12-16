@@ -10,10 +10,10 @@ from threading import Event
 from unittest import TestCase, skipUnless
 from unittest.mock import patch
 
+from agent_org.host import Host
 from agent_org.harness.context.messages import ToolCall, ToolMessage, UserMessage
 from agent_org.harness.sandbox_tools import SandboxTools
 from agent_org.harness.session import ConversationSession
-from agent_org.harness.capabilities.tools.adapter import ToolAdapter
 from agent_org.sandbox import PermissionProfile, SandboxManager, SessionBinding
 from agent_org.sandbox.processes import ProcessRuntime
 from test_sandbox_harness import _Replay
@@ -45,7 +45,8 @@ class NativeHarnessTest(TestCase):
                     '采购', '报价', '报价员', workspace, PermissionProfile.FULL_ACCESS,
                     operations={'command.run': 'allow'}, powershell='5.1',
                 ))
-                adapter = ToolAdapter()
+                host = Host(sandbox_directory=None)
+                adapter = host.tools
                 notified = Event()
                 receive = SandboxTools.event
 
@@ -56,7 +57,7 @@ class NativeHarnessTest(TestCase):
                         notified.set()
 
                 with patch.object(SandboxTools, 'event', observe):
-                    state = adapter.open_worker(session.binding.agent_id)
+                    state = host.open_worker(session.binding.agent_id)
                     state.attach_sandbox(manager, auth=session.session_id)
                 conversation = ConversationSession('核实报价', root / 'chat.jsonl')
                 start = ToolCall('启动', 'powershell', {
@@ -115,4 +116,4 @@ class NativeHarnessTest(TestCase):
                     self.assertEqual(results['静默再等']['wake_reason'], 'wait_timeout')
                     self.assertTrue(results['最终确认']['jobs'][0]['process_group_exited'])
                 finally:
-                    adapter.close()
+                    host.close()

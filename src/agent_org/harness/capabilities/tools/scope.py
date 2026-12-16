@@ -39,7 +39,7 @@ def register_group(
 
 
 class ToolScope:
-    '''一个有效调用域。例如 scope = adapter.open_scope('报价')，随后传给 snapshot。'''
+    '''一个有效调用域。例如 scope = host.open_worker('报价').scope，随后传给 snapshot。'''
 
     def __init__(
         self,

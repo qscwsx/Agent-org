@@ -9,10 +9,10 @@ from unittest.mock import patch
 from PIL import Image
 from jsonschema import Draft7Validator
 
+from agent_org.host import Host
 from agent_org.harness import configuration as cfg
 from agent_org.harness.context.messages import ToolCall
 from agent_org.harness.model.protocol_model import ProtocolModel
-from agent_org.harness.capabilities.tools.adapter import ToolAdapter
 from agent_org.harness.capabilities.tools.builtin import MANIFEST
 from agent_org.harness.capabilities.tools.catalog import directory_tools
 from agent_org.harness.capabilities.tools.presentation import PurposeExtension
@@ -25,10 +25,11 @@ class BuiltinToolsTest(TestCase):
 
     def setUp(self) -> None:
         '''创建与 Worker 一致的适配器。示例：self.call("view_image", path=path)。'''
-        self.adapter = ToolAdapter()
-        self.state = self.adapter.open_worker("内置工具")
+        self.host = Host(sandbox_directory=None)
+        self.adapter = self.host.tools
+        self.state = self.host.open_worker("内置工具")
         self.state.extensions.add(PurposeExtension())
-        self.addCleanup(self.adapter.close)
+        self.addCleanup(self.host.close)
 
     def call(self, name: str, **fields: object) -> dict[str, object]:
         '''校验并执行一个本地工具。示例：self.call("view_image", path=path) 返回截图引用。'''
@@ -68,7 +69,7 @@ class BuiltinToolsTest(TestCase):
             JOB_MAX_TIMEOUT_MS=cfg.JOB_MAX_TIMEOUT_MS + 1,
             JOB_MAX_WAIT_MS=cfg.JOB_MAX_WAIT_MS + 1,
         ):
-            second = ToolAdapter()
+            second = Host(sandbox_directory=None)
             self.addCleanup(second.close)
 
         # 配置恢复后，两个宿主均应维持创建时的定义。
@@ -81,10 +82,10 @@ class BuiltinToolsTest(TestCase):
     def test_custom_catalog_keeps_sandbox_definitions(self) -> None:
         '''显式旧目录替换常驻项，沙箱定义仍由包提供。例如空目录不发布任何未绑定工具。'''
         with TemporaryDirectory() as directory:
-            host = ToolAdapter(skills_directory=directory)
+            host = Host(sandbox_directory=None, skills_directory=directory)
             try:
                 state = host.open_worker("旧目录")
-                self.assertEqual(host.snapshot(state=state).schemas(), {})
+                self.assertEqual(host.tools.snapshot(state=state).schemas(), {})
                 names = {spec.name for spec in state.scope.registry.specs()}
                 self.assertEqual(names, set(TOOL_OPERATIONS))
             finally:
