@@ -370,7 +370,7 @@ class LineReader:
 
 ```python
 class LineReader:
-    '''按原顺序读取内存中的文本行。
+    """按原顺序读取内存中的文本行。
 
     构造参数
         lines（必填）：按读取顺序排列的字符串元组，每个元素代表一行。
@@ -379,13 +379,13 @@ class LineReader:
         >>> reader = LineReader(("甲", "乙", "丙"))
         >>> reader.read(1, limit=1)
         ('乙',)
-    '''
+    """
 
     def __init__(self, lines: tuple[str, ...]) -> None:
         self._lines: tuple[str, ...] = lines
 
     def read(self, start: int, *, limit: int | None = None) -> tuple[str, ...]:
-        '''从指定下标开始读取，包含起始行。
+        """从指定下标开始读取，包含起始行。
 
         参数
             start（必填）：从 0 开始的行下标，必须为非负整数。
@@ -405,7 +405,7 @@ class LineReader:
             ('乙', '丙')
             >>> reader.read(1, limit=0)
             ()
-        '''
+        """
         if start < 0 or (limit is not None and limit < 0):
             raise ValueError("起始下标和读取行数必须非负")
         end = None if limit is None else start + limit
