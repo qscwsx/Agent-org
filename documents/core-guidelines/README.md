@@ -29,9 +29,11 @@
   - [PY.7：只捕获当前逻辑能够处理的异常](python.md#py7)
   - [PY.8：不得在导入模块时意外执行应用逻辑](python.md#py8)
   - [PY.9：使用明确的导入，不使用通配符导入](python.md#py9)
-  - [PY.10：明确 asyncio 任务的归属、完成和取消行为](python.md#py10)
+  - [PY.10：明确 asyncio 协程和任务的执行、归属及取消行为](python.md#py10)
   - [PY.11：避免在 asyncio 事件循环线程中执行阻塞操作](python.md#py11)
   - [PY.12：不得在 finally 中覆盖原有返回结果或异常](python.md#py12)
+  - [PY.13：避免延迟执行的闭包意外捕获循环变量](python.md#py13)
+  - [PY.14：明确资源的释放责任和释放时机](python.md#py14)
 - [B：后端规范](backend.md)
   - 相关要求见项目指南中的工具注册与运行参数配置。
 - [D：数据交换规范](data-exchange.md)

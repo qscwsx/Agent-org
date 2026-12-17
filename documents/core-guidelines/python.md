@@ -323,7 +323,9 @@ content = read_file(path)
 
 <a id="py10"></a>
 
-## PY.10：明确 asyncio 任务的归属、完成和取消行为
+## PY.10：明确 asyncio 协程和任务的执行、归属及取消行为
+
+创建协程对象后，明确由谁负责执行。当前操作需要等待结果时使用 `await`，需要并发执行时将协程交给有明确归属的任务或任务组。也可以将协程返回或传给负责执行的调用方，不得创建后直接丢弃。
 
 创建 `asyncio.Task` 时，明确由哪个调用方或组件保留引用、等待任务结束并处理结果或异常。长期后台任务由所属组件管理。组件关闭时，按约定向需要停止的任务发出取消请求，并等待所有归属该组件的任务完成清理并结束。协程收到取消信号后应完成必要清理，通常应继续传播 `CancelledError`。
 
@@ -331,9 +333,18 @@ content = read_file(path)
 
 ### 原因
 
+调用协程函数只会创建协程对象。若没有任何一方等待或调度它，协程体中的操作就不会执行。
+
 未保留引用的任务可能在完成前被回收。调用方过早返回还可能导致失败无人处理，或让任务在所属组件关闭后继续使用已经释放的资源。
 
 ### 反例
+
+假设 `Worker.stop()` 是协程函数，`shutdown()` 必须等 Worker 停止后才能正常返回。下面的代码丢弃了协程对象，停止逻辑没有执行。
+
+```python
+async def shutdown(worker: Worker) -> None:
+    worker.stop()
+```
 
 假设 `Worker.run()` 成功时返回 `None`，失败时抛出普通异常。`run_batch()` 必须等待本批任务全部结束。若有子任务抛出普通异常，应取消其余未完成的任务，并将失败传给调用方。单个子任务被取消不触发同组取消。
 
@@ -343,11 +354,18 @@ async def run_batch(workers: Sequence[Worker]) -> None:
         asyncio.create_task(worker.run())
 ```
 
-反例只安排了任务，函数返回时无法保证这一批任务已经结束。
+这里已经调度了任务，但函数返回时无法保证这一批任务已经结束。
 
 ### 示例
 
-以下写法适用于 Python 3.11 及以上版本。
+停止单个 Worker 时直接等待停止操作完成。
+
+```python
+async def shutdown(worker: Worker) -> None:
+    await worker.stop()
+```
+
+批量执行时，由任务组等待本批任务结束。以下写法适用于 Python 3.11 及以上版本。
 
 ```python
 async def run_batch(workers: Sequence[Worker]) -> None:
@@ -356,11 +374,22 @@ async def run_batch(workers: Sequence[Worker]) -> None:
             group.create_task(worker.run())
 ```
 
+### 替代方案
+
+如果接口只负责创建待执行的操作，可以返回可等待对象，由调用方决定何时执行。例如，调用方通过 `await create_job(worker)` 等待这个 Worker 完成工作。
+
+```python
+def create_job(worker: Worker) -> Awaitable[None]:
+    return worker.run()
+```
+
 ### 注解
 
 `TaskGroup` 会等待组内任务结束，并把子任务抛出的普通异常汇总到 `ExceptionGroup` 中。子任务单独以 `CancelledError` 结束或正常返回 `False`，都不会自动触发同组取消。如果业务用返回值表达失败，调用方必须明确处理该结果。
 
 ### 检查方式
+
+沿调用路径确认每个协程最终由谁等待或调度。示例中，`shutdown()` 正常返回时 Worker 应已停止。调用 `create_job()` 后，接收方应接管返回的可等待对象，不能直接丢弃。
 
 分别核对整批成功、子任务抛出普通异常、单个子任务被取消和调用方取消整批任务时的行为。确认失败按约定传播，需要取消的任务完成清理，独立任务仍可推进。组件关闭后不得遗留无人管理的后台任务。
 
@@ -437,6 +466,89 @@ def receive(connection: Connection) -> bytes:
 
 沿正常返回和异常传播两条路径核对清理行为。接收到 `b"ok"` 时应原样返回，接收抛出 `TimeoutError` 时调用方应收到该异常。两种情况下都应恰好关闭一次连接。
 
+<a id="py13"></a>
+
+## PY.13：避免延迟执行的闭包意外捕获循环变量
+
+在循环中创建可能跨越当前迭代执行的函数或回调时，如果它需要使用本次迭代的值，就在创建时绑定该值。可以使用 `functools.partial` 或函数工厂。仅在本次迭代内同步执行的函数，以及按设计需要读取最新状态的回调，无需固定当前值。
+
+### 原因
+
+闭包在调用时读取外层变量。循环的每次迭代都会给同一个变量重新赋值，延迟执行的多个回调因此可能全部操作最后一个对象。用 `def` 定义的内部函数和 `lambda` 都有这种行为。
+
+### 反例
+
+假设每个 Worker 的字符串 ID 唯一，`stop_worker(worker_id)` 是同步函数。注册结束后，调用任一无参数回调，只应停止对应的 Worker。
+
+```python
+def make_callbacks(worker_ids: Sequence[str]) -> dict[str, Callable[[], None]]:
+    callbacks: dict[str, Callable[[], None]] = {}
+    for worker_id in worker_ids:
+        callbacks[worker_id] = lambda: stop_worker(worker_id)
+    return callbacks
+```
+
+字典的键各不相同，但所有回调读取的都是同一个 `worker_id`。
+
+### 示例
+
+```python
+from functools import partial
+
+
+def make_callbacks(worker_ids: Sequence[str]) -> dict[str, Callable[[], None]]:
+    callbacks: dict[str, Callable[[], None]] = {}
+    for worker_id in worker_ids:
+        callbacks[worker_id] = partial(stop_worker, worker_id)
+    return callbacks
+```
+
+### 注解
+
+`partial` 保存传入对象的引用。若回调需要保留可变对象在注册时的内容，应提取所需字段或复制相应数据。
+
+### 检查方式
+
+按 A、B、C 的顺序注册，等循环结束后按 B、A、C 的顺序触发回调。记录传给 `stop_worker` 的 ID，顺序应为 B、A、C。反例会连续三次传入 C。
+
+<a id="py14"></a>
+
+## PY.14：明确资源的释放责任和释放时机
+
+获取文件、连接、锁或进程句柄等需要显式释放的资源时，明确由谁在何时释放。正常完成、提前返回、异常和取消等适用路径都要执行必要清理。初始化中途失败时，也要释放此前已经取得且仍由本次初始化负责的资源。
+
+作用域明确的资源优先使用 `with`、`async with` 或 `try/finally` 管理。跨多次调用持有的资源由所属组件在关闭或卸载时释放。借用资源时遵守持有者的约定，只有明确接管释放责任后才由接收方关闭。清理时的控制流见 [PY.12](#py12)。
+
+不得依赖垃圾回收或 `__del__` 完成必要的释放。即使提供了终结器作为补充，正常路径也应保证按时释放资源。
+
+### 原因
+
+对象不可达后，Python 不保证立即执行清理。等待垃圾回收可能让文件描述符长期占用，或让其他操作一直等不到锁。
+
+### 反例
+
+假设函数负责打开文件、读取第一行并在退出前关闭文件。调用方只接收读取结果，不接管文件。下例假设关闭操作正常完成。
+
+```python
+def read_first_line(path: Path) -> str:
+    file = path.open(encoding="utf-8")
+    return file.readline()
+```
+
+即使某次调用后文件恰好立即关闭，这段代码也没有保证关闭时机。
+
+### 示例
+
+```python
+def read_first_line(path: Path) -> str:
+    with path.open(encoding="utf-8") as file:
+        return file.readline()
+```
+
+### 检查方式
+
+用保留外部引用的模拟文件分别验证读取成功和读取抛出异常的路径。函数退出时文件都应已经关闭，调用方应收到原始首行或读取异常。对于长期持有的资源，核对初始化失败、组件关闭和任务取消时的释放责任，确认不会提前关闭借用的资源。
+
 ---
 
 ## 参考
@@ -454,3 +566,6 @@ def receive(connection: Connection) -> bytes:
 - [Python 语言参考：finally](https://docs.python.org/3/reference/compound_stmts.html#finally-clause)
 - [Python 文档：asyncio 任务](https://docs.python.org/3/library/asyncio-task.html)
 - [Python 文档：asyncio 开发实践](https://docs.python.org/3/library/asyncio-dev.html)
+- [Python 常见问题：循环中定义的函数为何返回相同结果](https://docs.python.org/3/faq/programming.html#why-do-lambdas-defined-in-a-loop-with-different-values-all-return-the-same-result)
+- [Python 文档：functools.partial](https://docs.python.org/3/library/functools.html#functools.partial)
+- [Python 数据模型：对象的生命周期和外部资源](https://docs.python.org/3/reference/datamodel.html#objects-values-and-types)
