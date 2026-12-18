@@ -6,6 +6,10 @@ Agent-org 面向多任务协作。当前 Host 在同一进程内创建和回收 
 
 新增或修改代码前，必须阅读并遵守[编码规范](documents/core-guidelines/README.md)。
 
+## 文档规范
+
+新增、修改、迁移或审查项目文档前，必须阅读并遵守[文档管理规范](documents/AGENTS.md)。
+
 ## 开发入口
 
 - 从项目根目录将 `src` 加入 `PYTHONPATH` 后运行 `python -m agent_org`。[Host](src/agent_org/host/application.py) 统一启动能力管理器、沙箱和 Router，按需创建和回收 Worker。工具调用使用 `host.tools`。参见[宿主启动与生命周期](documents/现有架构_宿主启动与生命周期.md)。
