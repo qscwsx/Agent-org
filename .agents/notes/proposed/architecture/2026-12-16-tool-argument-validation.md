@@ -10,7 +10,7 @@ Status: proposed
 
 ## 已交付范围与待迁移职责
 
-[宿主](../../../../documents/subsystems/host.md)管理 Worker 身份，[WorkerRuntime](../../../../src/agent_org/harness/runtime.py)负责私有工具的注册、撤销和替换。[工具适配器](../../../../documents/subsystems/tool-adapter.md)已按步骤提供快照和路由。运行时从原绑定注入[沙箱凭证](../../../../documents/subsystems/windows-sandbox.md#绑定与调用标识)，业务执行与后端审批独立。以上约束在迁移中保留。
+[宿主](../../../../documents/subsystems/host.md)管理 Worker 身份，[WorkerRuntime](../../../../src/agent_org/harness/runtime.py)负责私有工具的注册、撤销和替换。[工具适配器](../../../../documents/subsystems/tool-adapter.md)已按步骤提供快照和路由。当前运行时从原绑定注入[沙箱凭证](../../../../documents/subsystems/windows-sandbox.md#绑定与调用标识)。上层按次传入凭证的目标见[工具适配器的职责与凭证传递](2026-12-16-tool-adapter-boundary.md)。
 
 [`ToolAdapter.before_tool_batch()`](../../../../src/agent_org/harness/capabilities/tools/adapter.py)集中调用 `validate_call()`，扩展和派发器还会复查部分字段和参数结构。`AgentLoop` 已检查调用 ID 和名称，根据预校验拒绝的 ID 统计错误。[`ToolSpec`](../../../../src/agent_org/harness/capabilities/tools/contracts.py) 尚未提供本方案的工具校验入口。
 
@@ -47,14 +47,15 @@ flowchart TD
     Q -->|已找到| C{目标工具校验自己的参数}
     C -->|不合法| D[目标工具返回字段错误和修正示例]
     D --> R[AgentLoop 关联调用 ID 并记录纠错轮次]
-    C -->|合法| E[ToolAdapter 组织批次准备并路由调用]
+    C -->|合法| T[可信上层随调用按需传入凭证]
+    T --> E[ToolAdapter 组织批次准备并路由调用]
     E --> F{WorkerRuntime 和 ToolScope 复核当前调用资格}
     F -->|已撤权或取消| G[返回未执行结果]
     F -->|仍然有效| H[调用具体工具函数]
     H --> I{工具是否需要沙箱}
     I -->|否| J[工具自行执行或调用远端服务]
-    I -->|是| K[工具通过运行时注入的凭证调用沙箱接口]
-    K --> L{沙箱核验绑定、操作权限及审批结果}
+    I -->|是| K[工具透传本次凭证，缺失时也调用沙箱]
+    K --> L{沙箱核验凭证、绑定、操作权限及审批结果}
     L -->|允许| M[沙箱执行操作]
     L -->|拒绝| N[返回权限拒绝]
     G --> O[ToolAdapter 返回对应调用结果]
@@ -78,7 +79,7 @@ flowchart TD
 | 1 | 按本步 Schema 及工具特有的参数关系校验输入 | 具体工具的校验入口 |
 | 2 | 解析模型调用，检查调用 ID 非空、同批唯一，按本步快照解析工具名 | AgentLoop |
 | 3 | 按本步工具定义检查 `purpose` 等扩展字段，保留 `skill` 的单参数接口 | 各工具复用公共字段检查 |
-| 4 | 拒绝模型伪造 `auth` 等宿主保留字段 | 工具校验入口复用公共保留字段检查，可信运行时负责凭证注入 |
+| 4 | 拒绝模型在业务参数中伪造 `auth` 等宿主保留字段 | 工具校验入口复用公共保留字段检查，可信上层单独传入的凭证由对应后端核验 |
 | 5 | 指出错误字段、期望格式和修正方法，给出适用于该工具的示例 | 具体工具 |
 | 6 | 调用工具校验入口，仅将通过项交给适配器，按原调用 ID 合并结果并记录纠错轮次 | AgentLoop |
 | 7 | 核对 Worker、工具作用域与快照归属 | WorkerRuntime、ToolScope，复用 Host 的身份登记 |

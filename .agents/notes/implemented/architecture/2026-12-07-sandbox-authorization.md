@@ -20,6 +20,8 @@ Status: implemented
 
 ## 影响
 
+[工具适配器的职责与凭证传递](../../proposed/architecture/2026-12-16-tool-adapter-boundary.md)沿用后端独立鉴权，拟调整调用方传入凭证的方式。以下描述已交付的调用链。
+
 v1.5 将凭证固定在专属适配器的包装器中。[进程内共享适配器](2026-12-11-shared-tool-adapter.md)把注入时点移到逐次调用，延续后端独立鉴权和原绑定核验。旧凭证、旧快照及迟到审批不能借用新权限。重绑前须确认旧边界已收回，详见[暂停、重绑与恢复](../../../../documents/subsystems/windows-sandbox.md#暂停重绑与恢复)。
 
 沙箱凭证不经模型或 MCP 参数传递。PowerShell 作业会[继承宿主环境](../../../../documents/subsystems/windows-sandbox.md#命令与作业)，其他服务的秘密仍可能随环境进入子进程。停用文件写工具也无法代替对脚本的 Windows 权限限制。
