@@ -25,6 +25,8 @@ Status: implemented
 
 ## 影响
 
+独立适配器可直接执行普通函数。宿主专用包装器如何脱离 Worker 取得执行入口，另见[沙箱工具直接使用沙箱接口](../../proposed/architecture/2026-12-20-sandbox-tool-dependencies.md)。
+
 [宿主共享入口和批次钩子](2026-12-11-shared-tool-adapter.md)继续复用公共定义和宿主资源。[WorkerTools](../../../../src/agent_org/harness/worker_tools.py) 负责作用域归属、批次准备和结算，[工具适配器](../../../../src/agent_org/harness/capabilities/tools/adapter.py)也能独立用于内存函数。两种入口共用工具定义的校验方法。逐工具纠错提示仍见[校验与纠错提案](../../proposed/architecture/2026-12-16-tool-argument-validation.md)。
 
 [沙箱接入层](../../../../src/agent_org/harness/sandbox_tools.py)用上层逐次传入的凭证准备写入条件及执行操作。宿主直接调用方需要显式传入凭证，模型回合由可信上层提供。[接口和示例](../../../../documents/subsystems/tool-adapter.md#传递调用凭证)说明传参方式。
