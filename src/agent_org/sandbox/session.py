@@ -29,6 +29,17 @@ TOOL_OPERATIONS = {
 _UNSET = object()
 
 
+def unbound_tool(
+    name: str, arguments: dict[str, object], *, auth: str | None,
+) -> dict[str, object]:
+    """接收未挂载目标会话的工具调用，不允许凭传入的凭证选择其他会话。
+
+    name 和 arguments 是目标工具和业务参数，auth 是该次凭证，可为 None。
+    例如 unbound_tool('list_jobs', {}, auth=None) 返回沙箱的权限拒绝回执。
+    """
+    return SandboxError('PERMISSION_DENIED', '当前调用没有绑定沙箱会话').result()
+
+
 def _text(args: Mapping[str, object], field: str, *, empty: bool = False) -> str:
     '''读取已校验的必填字符串。例如 _text(args,'command') 拒绝空脚本。'''
     value = args.get(field)
@@ -348,7 +359,7 @@ class SandboxSession:
         '''兼容宿主持有绑定的读取入口。例如 read_image(..., reader=session.read_screenshot)。'''
         return self.read_image_bytes(path, limit, auth=self.session_id)
 
-    def read_image_bytes(self, path: Path, limit: int, *, auth: str) -> bytes:
+    def read_image_bytes(self, path: Path, limit: int, *, auth: str | None) -> bytes:
         '''按调用凭证读取有界截图。例如 session.read_image_bytes(path, limit, auth=sid)。'''
         try:
             with self.admission(auth):

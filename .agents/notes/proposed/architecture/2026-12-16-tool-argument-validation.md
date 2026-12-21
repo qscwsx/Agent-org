@@ -6,13 +6,13 @@ Status: proposed
 
 字段校验来自工具自身的签名、注解或远端 Schema，但仅靠公共错误提示，模型可能知道字段有误却无法构造可重试的参数。
 
-`84071ce`（2026-12-16）记录了将调用校验移出适配器的方案。`97f3b91` 进一步明确由每个工具维护参数约束和纠错提示，通用规则可共享。目标分工与验收条件如下，尚无逐工具的校验和纠错接口。
+`84071ce`（2026-12-16）记录了将调用校验移出适配器的方案。`97f3b91` 进一步明确由每个工具维护参数约束和纠错提示，通用规则可共享。目标分工与验收条件如下，共享校验已接入工具定义，逐工具的纠错提示尚未完成。
 
 ## 已交付范围与待迁移职责
 
-[宿主](../../../../documents/subsystems/host.md)管理 Worker 身份，[WorkerRuntime](../../../../src/agent_org/harness/runtime.py)负责私有工具的注册、撤销和替换。[工具适配器](../../../../documents/subsystems/tool-adapter.md)已按步骤提供快照和路由。当前运行时从原绑定注入[沙箱凭证](../../../../documents/subsystems/windows-sandbox.md#绑定与调用标识)。上层按次传入凭证的目标见[工具适配器的职责与凭证传递](2026-12-16-tool-adapter-boundary.md)。
+[宿主](../../../../documents/subsystems/host.md)管理 Worker 身份，[WorkerRuntime](../../../../src/agent_org/harness/runtime.py)负责私有工具的注册、撤销和替换。[工具适配器](../../../../documents/subsystems/tool-adapter.md)已按步骤提供快照和路由。可信上层按调用号传入凭证，参见[工具适配器的职责与凭证传递](../../implemented/architecture/2026-12-16-tool-adapter-boundary.md)。
 
-[`ToolAdapter.before_tool_batch()`](../../../../src/agent_org/harness/capabilities/tools/adapter.py)集中调用 `validate_call()`，扩展和派发器还会复查部分字段和参数结构。`AgentLoop` 已检查调用 ID 和名称，根据预校验拒绝的 ID 统计错误。[`ToolSpec`](../../../../src/agent_org/harness/capabilities/tools/contracts.py) 尚未提供本方案的工具校验入口。
+[WorkerTools](../../../../src/agent_org/harness/worker_tools.py) 和独立适配器按快照调用 [ToolSpec.validate](../../../../src/agent_org/harness/capabilities/tools/contracts.py)。输入扩展只取出已校验的字段。Worker 作用域已承接逐工具复核，AgentLoop 按实际格式拒绝计数。工具专有的修正提示、重试示例及其严格模式验收仍待实现。
 
 ## 设计方案
 
@@ -36,7 +36,7 @@ Status: proposed
 
 ### 目标调用流程
 
-`AgentLoop` 解析模型返回的调用，核对调用 ID，按本步快照找到目标工具并调用其校验入口。快照中没有该名称时，AgentLoop 返回未知工具错误。工具拒绝参数时，AgentLoop 将原调用 ID 与工具给出的纠错信息配对，反馈给模型并统计纠错轮次。`ToolAdapter` 负责提供工具列表与 Schema、组织通过校验的调用进入批次准备、路由执行并转交结果。Worker 在执行前复核调用资格，沙箱和外部服务核验具体操作权限。
+`AgentLoop` 解析模型返回的调用，核对调用 ID，按本步快照找到目标工具并调用其校验入口。快照中没有该名称时，AgentLoop 返回未知工具错误。工具拒绝参数时，AgentLoop 将原调用 ID 与工具给出的纠错信息配对，反馈给模型并统计纠错轮次。宿主入口组织通过校验的调用进入批次准备，`ToolAdapter` 负责提供工具列表与 Schema、路由执行并转交结果。Worker 在执行前复核调用资格，沙箱和外部服务核验具体操作权限。
 
 ```mermaid
 flowchart TD
@@ -48,10 +48,10 @@ flowchart TD
     C -->|不合法| D[目标工具返回字段错误和修正示例]
     D --> R[AgentLoop 关联调用 ID 并记录纠错轮次]
     C -->|合法| T[可信上层随调用按需传入凭证]
-    T --> E[ToolAdapter 组织批次准备并路由调用]
+    T --> E[WorkerTools 组织批次准备]
     E --> F{WorkerRuntime 和 ToolScope 复核当前调用资格}
     F -->|已撤权或取消| G[返回未执行结果]
-    F -->|仍然有效| H[调用具体工具函数]
+    F -->|仍然有效| H[ToolAdapter 路由到具体工具]
     H --> I{工具是否需要沙箱}
     I -->|否| J[工具自行执行或调用远端服务]
     I -->|是| K[工具透传本次凭证，缺失时也调用沙箱]
@@ -72,7 +72,7 @@ flowchart TD
 - 校验通过后，输入扩展只提取扩展字段，不再重复校验，业务函数不接收这些字段。派发器仍需查找实际函数，处理工具被撤下的情况。未装用途扩展的直接调用对非字典参数有“工具格式错误”的兼容反馈，迁移时需核对其调用方。
 - 工具校验成功与执行准入分别判断。迁移不能绕开[重复批次、步骤过期、准备期间撤权和重绑检查](../../../../documents/subsystems/tool-adapter.md#批次准备与派发)。错误示例可能泄露敏感参数或引用已撤销的能力，须按本步定义过滤。
 
-## 待迁移清单
+## 原迁移清单与当前进度
 
 | 序号 | 待迁移职责 | 目标位置 |
 | --- | --- | --- |
@@ -85,11 +85,11 @@ flowchart TD
 | 7 | 核对 Worker、工具作用域与快照归属 | WorkerRuntime、ToolScope，复用 Host 的身份登记 |
 | 8 | 复核撤权、取消、绑定换代、步骤过期和重复批次，登记在途调用 | WorkerRuntime、ToolScope、相应执行后端 |
 
-第 7、8 项迁移的是现有检查的职责归属。工具声明的依赖和保留字段冲突仍在[生成快照时](../../../../src/agent_org/harness/capabilities/tools/snapshot.py)检查。
+第 1、3、4、7、8 项的公共检查和准入分工已落实。第 2、6 项的查找与校验由模型和直接调用共用快照入口，未单独搬入 AgentLoop。第 5 项仍待完成。工具声明的依赖和保留字段冲突仍在[生成快照时](../../../../src/agent_org/harness/capabilities/tools/snapshot.py)检查。
 
 ## 验收条件
 
-[现有用例](../../../../tests/README.md#宿主与工具)的计数不覆盖扩展和派发阶段的重复检查。迁移后应监测每个工具的校验入口，确认每次调用只校验一次。
+[现有用例](../../../../tests/README.md#宿主与工具)已监测工具定义使用的公共校验器。实现专有纠错提示时还需覆盖自定义校验入口。
 
 1. 沿用[混合批次和撤权回归](../../../../tests/test_shared_tools.py)。错误调用不会进入准备钩子或执行函数，合法调用仍能执行，所有回执按原编号和顺序配对。补测同名工具同批多次出错只计一轮、纠正后清零，以及达到上限时保留整批回执。
 2. 在现有 [Skill 参数与混合批次回归](../../../../tests/test_internal_tools.py)基础上，分别回放[纠错示例](#预期的纠错示例)中的三个错误。核对每个工具返回的字段路径、原因和修正示例，并用示例重试。普通和严格模式都应通过对应工具的校验。伪造凭证和错误扩展字段必须在执行前被拒绝。

@@ -1,4 +1,4 @@
-'''为应用宿主装配共享能力目录和工具适配器，按需接入已有 Worker 的 MCP 服务。'''
+'''为应用宿主装配共享能力目录和 Worker 工具入口，按需接入已有 Worker 的 MCP 服务。'''
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from .tools.schema import cache_public_input
 if TYPE_CHECKING:
     from ..runtime import WorkerRuntime
     from .mcp.client import MCPServices
-    from .tools.adapter import ToolAdapter
+    from ..worker_tools import WorkerTools
     from .tools.scope import ToolScope
 
 
@@ -35,13 +35,13 @@ class CapabilityManager:
 
         示例：CapabilityManager(host.owns_scope, functions=[echo]) 使用显式常驻函数。
         '''
-        # 仅宿主创建管理器时加载适配器，读取协议和工具契约无需初始化运行时。
-        from .tools.adapter import ToolAdapter
+        # 仅宿主创建管理器时加载 Worker 入口，读取协议和工具契约无需初始化运行时。
+        from ..worker_tools import WorkerTools
 
         if type(max_workers) is not int or max_workers < 1:
             raise ValueError('max_workers must be a positive integer')
         self.max_workers: int = max_workers
-        self.tools: ToolAdapter = ToolAdapter(owns_scope)
+        self.tools: WorkerTools = WorkerTools(owns_scope)
         self.catalog: ToolCatalog = ToolCatalog(skills_directory, functions)
         try:
             # 显式函数或旧目录替换常驻项，沙箱定义始终从包内清单取得。

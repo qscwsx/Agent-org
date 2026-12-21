@@ -1,252 +1,172 @@
-'''按可信作用域发布工具、校验批次并将执行结果定向返回原调用方。'''
-
+"""从工具定义发布目录，按调用名转发并返回原调用号的回执。"""
 from __future__ import annotations
 
-from collections.abc import Callable, Collection, Iterator, Sequence
-from contextlib import contextmanager, ExitStack
+from collections.abc import Callable, Collection, Mapping, Sequence
 from copy import deepcopy
-from uuid import uuid4
+from typing import cast
 
 from ...context.messages import ToolCall, ToolMessage
-from ...runtime import WorkerRuntime
-from .batch import BatchInput, CallScope
-from .dispatcher import dispatch_batch
-from .scope import ToolScope
+from ...log import LogWriteError, observed, record
+from ...log.tool_arguments import diagnostic_arguments
+from .contracts import ToolSpec, invoke_tool
+from .registry import ToolRegistry
 from .snapshot import ToolSnapshot
-from .validation import RUNTIME_FIELDS, validate_call
-
-# 保持已有类型导入可用。运行时负责会话资源，工具作用域只保存调用约束。
-WorkerToolState = WorkerRuntime
+from .validation import copy_calls
 
 
 class ToolAdapter:
-    '''共享工具调用入口。例如 host.tools.snapshot(state=quote) 取得报价工具快照。'''
+    """独立的工具目录和路由。tools 可选，默认空目录，名称和定义 ID 不得冲突。
 
-    __slots__ = ('_owns_scope',)
+    例如给定普通函数 echo(value: str)，adapter = ToolAdapter([echo])，
+    adapter.snapshot().schemas() 包含 echo。调用无需创建会话或连接后端。
+    """
 
-    def __init__(self, owns_scope: Callable[[ToolScope], bool]) -> None:
-        '''由能力管理器注入作用域归属检查。例如 ToolAdapter(host.owns_scope)。'''
-        self._owns_scope: Callable[[ToolScope], bool] = owns_scope
+    __slots__ = ('_specs',)
 
-    def worker_state(self, state: WorkerRuntime | ToolScope | None) -> WorkerRuntime:
-        '''核实作用域与当前运行域的一致性。例如 adapter.worker_state(scope)。'''
-        if isinstance(state, ToolScope):
-            if state.context.scope is not state:
-                raise ValueError('WORKER_SCOPE_MISMATCH')
-            state = state.context
-        if (
-            state is None
-            or state.engine is not self
-            or state.scope.context is not state
-            or not self._owns_scope(state.scope)
-        ):
-            raise ValueError('WORKER_SCOPE_MISMATCH')
-        return state
+    def __init__(self, tools: Sequence[ToolSpec | Callable] = ()) -> None:
+        registry = ToolRegistry()
+        registry.register(tools)
+        self._specs: tuple[ToolSpec, ...] = registry.specs()
 
-    def _resolve(
-        self,
-        scope: ToolScope | None,
-        state: WorkerRuntime | None,
-    ) -> ToolScope:
-        '''只接受一种显式来源。例如 _resolve(scope, None) 返回核实过的作用域。'''
-        if (scope is None) == (state is None):
-            raise TypeError('请仅指定 scope 或 state 中的一项')
-        return self.worker_state(scope if scope is not None else state).scope
+    def snapshot(self, selection: Collection[str] | None = None) -> ToolSnapshot:
+        """返回独立目录的发布定义和本地校验视图。
 
-    def snapshot(
-        self,
-        *,
-        scope: ToolScope | None = None,
-        state: WorkerRuntime | None = None,
-        selection: Collection[str] | None = None,
-    ) -> ToolSnapshot:
-        '''冻结当前步骤的接口。例如 adapter.snapshot(scope=scope, selection=['skill'])。'''
-        return self._resolve(scope, state).snapshot(selection)
-
-    @contextmanager
-    def before_tool_batch(
-        self,
-        tool_calls: Sequence[ToolCall],
-        *,
-        snapshot: ToolSnapshot,
-        scope: ToolScope | None = None,
-        state: WorkerRuntime | None = None,
-        parallel: bool | None = None,
-        cancelled: Callable[[], bool] | None = None,
-        invalid_ids: set[str] | None = None,
-    ) -> Iterator[Callable[[], list[ToolMessage]]]:
-        """按原快照校验并准备批次，在上下文内调用一次派发函数。
-
-        tool_calls 是按输入顺序排列的调用，编号须非空且批内唯一。snapshot 必须属于
-        本次指定的 scope 或 state，两者必选其一。parallel 默认按工具声明调度，
-        False 串行，True 允许跨普通工具并行。cancelled 可选，返回真时停止新准入。
-        若传入 invalid_ids，派发完成后向其中追加实际因格式错误被拒绝的调用编号。
-        未派发、取消、准备失败和后端拒绝均不计入。退出上下文时释放批次资源。
-
-        调用示例，回执列表与输入顺序一致，重复派发会抛出 RuntimeError。
-        with adapter.before_tool_batch(calls, state=worker, snapshot=snap) as dispatch:
-            results = dispatch()
+        selection 默认 None 表示全部，空集合表示不发布。缺少声明依赖时抛出 ValueError。
+        例如 adapter.snapshot(['echo']).model_tools() 只列出 echo。
         """
-        active = self._resolve(scope, state)
-        if snapshot.owner is not active:
-            raise ValueError('TOOL_SNAPSHOT_OWNER_MISMATCH')
-        calls = tuple(deepcopy(call) for call in tool_calls)
-        ids: set[str] = set()
-        for call in calls:
-            if (
-                not isinstance(call, ToolCall)
-                or not isinstance(call.id, str)
-                or not call.id.strip()
-            ):
-                raise ValueError('Each tool call must have a non-empty ID')
-            if call.id in ids:
-                raise ValueError('Duplicate tool call ID: ' + call.id)
-            ids.add(call.id)
-        functions = {spec.name: spec.function for spec in snapshot.specs}
-        schemas = snapshot.schemas()
-        # 同一批次可能既有按名称读取的 Skill，又有必须说明用途的工具。
-        # 按本步实际发布的扩展校验，避免给未声明 purpose 的工具强加必填字段。
-        purpose_tools = {
-            name for name, schema in schemas.items()
-            if 'presentation.purpose' in schema.get('x-input-extensions', {})
-        }
-        failures = {
-            call.id: validate_call(
-                call,
-                schemas.get(call.name),
-                require_purpose=call.name in purpose_tools,
-                reserved=RUNTIME_FIELDS,
-            )
-            for call in calls
-            if isinstance(call.name, str)
-        }
-        # 钩子准备失败也会写入 failures，先单独保留预校验拒绝的编号。
-        format_ids = {key for key, failure in failures.items() if failure is not None}
+        return ToolSnapshot(owner=self, specs=self.select(self._specs, selection))
 
-        def stopped() -> bool:
-            """准备和逐次准入均观察所属回合的取消状态。"""
-            return active.closed or (cancelled is not None and cancelled())
-
-        def current_step() -> bool:
-            """直接宿主批次和模型步骤各自固定所属代次，旧回合结束后停止准入。"""
-            return (
-                active.run_id == snapshot.run_id
-                and (active.run_id is None or active.step_id == snapshot.step_id)
-            )
-
-        scopes: dict[str, list[CallScope]] = {}
-        definition_ids = {spec.name: spec.id for spec in snapshot.specs}
-        batch_id = uuid4().hex
-        with active._lock:
-            if calls and snapshot.run_id is not None and current_step():
-                if active._prepared_step == snapshot.step_id:
-                    raise RuntimeError('TOOL_BATCH_ALREADY_SETTLED')
-                active._prepared_step = snapshot.step_id
-            active._batches += 1
-        try:
-            with ExitStack() as resources:
-                for hook in snapshot.hooks:
-                    if stopped():
-                        break
-                    with active.context.catalog_view() as facts:
-                        if not current_step():
-                            break
-                        if hook not in active.hooks:
-                            continue
-                        eligible = active.eligible(snapshot, facts)
-                        selected = tuple(
-                            call
-                            for call in calls
-                            if isinstance(call.name, str)
-                            and failures.get(call.id) is None
-                            and definition_ids.get(call.name) in hook.tool_ids
-                            and call.name in eligible
-                        )
-                    if not selected:
-                        continue
-                    batch = BatchInput(
-                        active.worker_id,
-                        snapshot.step_id,
-                        batch_id,
-                        deepcopy(selected),
-                        stopped,
-                        snapshot.run_id,
-                        {call.name: deepcopy(schemas[call.name]) for call in selected},
-                    )
-                    try:
-                        prepared = resources.enter_context(
-                            active.batch_resource(hook.prepare(batch))
-                        )
-                    except Exception:
-                        for call in selected:
-                            failures[call.id] = {
-                                'success': False,
-                                'status': 'not_started',
-                                'error': {
-                                    'code': 'BATCH_PREPARATION_FAILED',
-                                    'message': '批次准备失败，调用未执行。',
-                                    'issues': [],
-                                },
-                            }
-                    else:
-                        if prepared is not None:
-                            for call in selected:
-                                scopes.setdefault(call.id, []).append(prepared)
-                available = True
-
-                def run() -> list[ToolMessage]:
-                    """在本次准备资源有效时仅派发一次。"""
-                    nonlocal available
-                    if not available:
-                        raise RuntimeError('TOOL_BATCH_ALREADY_SETTLED')
-                    available = False
-                    results = dispatch_batch(
-                        active,
-                        calls,
-                        snapshot,
-                        parallel,
-                        functions,
-                        failures,
-                        scopes,
-                        stopped,
-                        current_step,
-                    )
-                    # 取消可能发生在同批两项之间，按各自回执结算，保留已交付的格式错误。
-                    if invalid_ids is not None and format_ids:
-                        for result in results:
-                            if result.tool_call_id not in format_ids:
-                                continue
-                            match result.content:
-                                case {'error': {'code': 'TASK_CANCELLED'}}:
-                                    continue
-                            invalid_ids.add(result.tool_call_id)
-                    return results
-
-                try:
-                    yield run
-                finally:
-                    available = False
-        finally:
-            with active._drained:
-                active._batches -= 1
-                active._drained.notify_all()
+    @staticmethod
+    def select(
+        specs: Sequence[ToolSpec], selection: Collection[str] | None,
+    ) -> tuple[ToolSpec, ...]:
+        """从上层提供的有序目录选出名称匹配的定义，None 保留全部。"""
+        return tuple(spec for spec in specs if selection is None or spec.name in selection)
 
     def execute_tool_calls(
         self,
         tool_calls: Sequence[ToolCall],
         *,
-        parallel: bool | None = None,
         snapshot: ToolSnapshot | None = None,
-        state: WorkerRuntime | None = None,
-        scope: ToolScope | None = None,
+        auth: str | Mapping[str, str | None] | None = None,
     ) -> list[ToolMessage]:
-        '''直接调用也经过批次钩子。例如 adapter.execute_tool_calls(calls, scope=scope)。'''
-        selected = self._resolve(scope, state)
-        snapshot = snapshot or self.snapshot(scope=selected)
-        with self.before_tool_batch(
-            tool_calls,
-            snapshot=snapshot,
-            scope=selected,
-            parallel=parallel,
-        ) as run:
-            return run()
+        """在独立目录中按序执行 tool_calls 并返回同序回执。
+
+        snapshot 可指定本实例发布的子集，默认使用完整目录。auth 默认为空，单项可传
+        字符串，多项按调用 ID 提供，只有声明内部凭证参数的工具会收到对应值。
+        快照归属错误或调用 ID 空白、重复会抛出 ValueError。
+        例如 adapter.execute_tool_calls([ToolCall('1', 'echo', {'value': '甲'})])
+        返回一条内容为甲的回执。
+        """
+        view = self.snapshot() if snapshot is None else snapshot
+        if view.owner is not self:
+            raise ValueError('TOOL_SNAPSHOT_OWNER_MISMATCH')
+        calls = copy_calls(tool_calls)
+        functions = {spec.name: spec.function for spec in view.specs}
+        credentials = credentials_for(calls, functions, auth)
+        results: list[ToolMessage] = []
+        for call in calls:
+            failure = view.validate(call)
+            if failure is not None:
+                results.append(ToolMessage(call.id, failure))
+            else:
+                results.append(self.route(call, functions, auth=credentials.get(call.id)))
+        return results
+
+    @staticmethod
+    @observed("tool", "tool.dispatch")
+    def route(
+        call: ToolCall,
+        functions: dict[str, Callable],
+        *,
+        auth: str | None = None,
+        invoke: Callable[[Callable, dict[str, object], str | None], object] = invoke_tool,
+    ) -> ToolMessage:
+        """调用已通过校验的工具，将结果与原调用号配对。
+
+        call 是业务调用，functions 是本次允许的函数表。可选关键字 auth 默认为空。
+        invoke 默认调用独立工具，宿主可传入已关联本次运行环境的执行入口。
+        例如 ToolAdapter.route(call, {'echo': echo}) 返回带 call.id 的业务回执。
+        """
+        record(
+            "tool.input",
+            component="tool",
+            reason="记录工具调用与诊断参数",
+            tool_call_id=call.id,
+            name=call.name,
+            arguments=diagnostic_arguments(call),
+        )
+
+        # 为当前工具调用构造带原始 ID 的结构化失败结果。
+        def failure(code: str, message: str, *, uncertain: bool = False) -> ToolMessage:
+            record(
+                "tool.rejected",
+                component="tool",
+                level="ERROR",
+                reason=message,
+                code=code,
+                tool_call_id=call.id,
+                name=call.name,
+            )
+            return ToolMessage(
+                tool_call_id=call.id,
+                content={
+                    "success": False,
+                    "error": {"code": code, "message": message},
+                    **({"outcome": "unknown"} if uncertain else {}),
+                },
+            )
+
+        function = functions.get(call.name)
+        if function is None:
+            return failure("UNKNOWN_TOOL", f"Unknown tool: {call.name}")
+        try:
+            # 快照的工具校验已拒绝未解析的字符串。复制结果以隔离后续调用。
+            arguments = cast(dict[str, object], call.arguments)
+            content = deepcopy(invoke(function, arguments, auth))
+        except LogWriteError:
+            raise
+        except TimeoutError as error:
+            record(
+                "tool.exception",
+                component="tool",
+                level="ERROR",
+                reason="工具调用超时",
+                exception=error if auth is None else None,
+                tool_call_id=call.id,
+            )
+            message = str(error) if auth is None else "工具调用超时，执行结果待核实。"
+            return failure("TOOL_TIMEOUT", message, uncertain=True)
+        except Exception as error:
+            record(
+                "tool.exception",
+                component="tool",
+                level="ERROR",
+                reason="工具调用抛出异常",
+                exception=error if auth is None else None,
+                tool_call_id=call.id,
+            )
+            # 可信工具的异常文本也可能包含凭证，不能直接回传或记录调用栈。
+            message = str(error) if auth is None else "工具执行异常，执行结果待核实。"
+            return failure("TOOL_EXECUTION_ERROR", message, uncertain=True)
+        # 能力来源是可信注册定义；工具输出中的同名字段不参与判断。
+        capabilities = ('execution',) if getattr(function, 'execution_job', False) else ()
+        return ToolMessage(tool_call_id=call.id, content=content, tool_capabilities=capabilities)
+
+
+def credentials_for(
+    calls: Sequence[ToolCall],
+    functions: Mapping[str, Callable],
+    auth: str | Mapping[str, str | None] | None,
+) -> dict[str, str | None]:
+    """按可信定义挑选本次能接收凭证的目标，复制调用号映射以隔离后续修改。"""
+    if isinstance(auth, str):
+        if len(calls) != 1:
+            raise ValueError('多项调用请按调用 ID 传入凭证')
+        auth = {calls[0].id: auth}
+    if auth is None:
+        return {}
+    return {
+        call.id: auth.get(call.id) for call in calls
+        if isinstance(call.name, str) and getattr(functions.get(call.name), 'accepts_auth', False)
+    }

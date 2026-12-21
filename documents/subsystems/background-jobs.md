@@ -5,9 +5,12 @@
 ```mermaid
 flowchart TD
     C["ConversationSession"] -->|运行回合| L["AgentLoop"]
-    L -->|本步快照与工具批次| A["共享 ToolAdapter"]
+    L -->|本步快照与工具批次| A["WorkerTools"]
     L -->|登记沙箱回合| B["SandboxTools"]
-    A -->|按 Worker 绑定派发沙箱调用| B
+    A -->|按调用号准备| B
+    A -->|通过准入| T["ToolAdapter"]
+    T -->|转交业务参数和本次凭证| U["具体工具"]
+    U -->|访问所属会话| B
     B -->|排队与归还执行名额| Q["AgentScheduler"]
     B -->|带凭证调用| S["SandboxSession"]
     S -->|执行与查询作业| P["ProcessRuntime"]
@@ -55,8 +58,8 @@ reply = conversation.run(
 
 ## 工具快照与短编号
 
-1. **发布与校验。** [共享适配器](tool-adapter.md#一次工具调用如何完成)按本步快照校验调用，仅将通过校验、仍有效且匹配工具定义的调用交给沙箱钩子。
-2. **准备与派发。** [SandboxTools.prepare_batch](../../src/agent_org/harness/sandbox_tools.py) 在派发前固定同批写入的版本条件，并让同批等待共用已出现的静默代次。钩子准备失败时，受影响的调用按原调用号返回 `BATCH_PREPARATION_FAILED`。若仅在冻结某项写入条件时捕获 `SandboxError`，则由 `invoke()` 向该项返回具体错误并跳过后端执行。[派发器](../../src/agent_org/harness/capabilities/tools/dispatcher.py) 在执行前复核工具与绑定。权限为 `deny` 的工具仍可出现在快照中，执行时由沙箱拒绝。隔离边界无法核实时，相关工具从新快照撤下，旧快照也不能继续调用。
+1. **发布与校验。** [宿主入口](tool-adapter.md#一次工具调用如何完成)按本步快照校验调用，仅将通过校验、仍有效且匹配工具定义的调用交给沙箱钩子。
+2. **准备与派发。** [SandboxTools.prepare_batch](../../src/agent_org/harness/sandbox_tools.py) 在派发前用各次写入的凭证固定同批版本条件，并让同批等待共用已出现的静默代次。钩子准备失败时，受影响的调用按原调用号返回 `BATCH_PREPARATION_FAILED`。若仅在冻结某项写入条件时捕获 `SandboxError`，则由 `invoke()` 向该项返回具体错误并跳过后端执行。[工具作用域](../../src/agent_org/harness/capabilities/tools/scope.py)在执行前复核注册身份和步骤。工具可见性不随沙箱权限变化，无法核实隔离边界时由沙箱拒绝操作。
 3. **转换编号。** [DeliveryLedger](../../src/agent_org/harness/sandbox_delivery.py) 按 Agent 和对象类型分别从 1 递增分配 `job_id` 和 `interaction_id`。报价和纪要各自可以有作业 1。解析时核对 Agent、类型、会话、绑定代次和有效标记。编号失效时返回 `UNKNOWN_REFERENCE`。重绑或重启后保留已分配的编号上限，旧编号只用于展示历史。
 
 `read_job_output` 省略 `cursor` 时，以及 `wait_job` 返回各作业的输出时，均使用该作业已确认送达的连续字符位置。stdout 和 stderr 共用这套位置。例如先确认区间 `[2, 4)`，默认游标仍为 0，再确认 `[0, 2)` 后才前进到 4。已经随输出页送达的 `missing_range` 可跨过被缓存淘汰的区间。仅含状态的通知不会推进游标。[输出分页](../../src/agent_org/sandbox/process_output.py) · [工具与权限](windows-sandbox.md#沙箱工具与权限操作)

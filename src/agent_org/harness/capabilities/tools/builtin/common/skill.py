@@ -2,7 +2,7 @@
 
 from typing import Annotated
 
-from agent_org.harness.capabilities.tools.adapter import WorkerToolState
+from agent_org.harness.runtime import WorkerRuntime
 from agent_org.harness.capabilities.tools.contracts import worker_tool
 
 
@@ -14,7 +14,7 @@ def skill(
         "pattern": r"\S",
     }],
     *,
-    state: WorkerToolState,
+    state: WorkerRuntime,
 ) -> str:
     '''加载技能的完整操作指引。任务明确点名或明显匹配当前会话目录中的技能时，先调用此工具，再执行任务。'''
     return state.read_skill(name, include_location=True)

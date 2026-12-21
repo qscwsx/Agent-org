@@ -17,6 +17,6 @@ Reply = dict[str, object]
 class Invoke(Protocol):
     '''具体工具调用的宿主入口。示例：invoke('list_jobs', {}, auth=sid)。'''
 
-    def __call__(self, name: str, arguments: dict[str, object], *, auth: str) -> Reply:
+    def __call__(self, name: str, arguments: dict[str, object], *, auth: str | None) -> Reply:
         '''转交业务参数。例如 invoke('list_jobs', {}, auth=sid) 返回当前作业列表。'''
         ...

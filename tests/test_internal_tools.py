@@ -39,7 +39,7 @@ class BuiltinToolsTest(TestCase):
         return result.content
 
     def test_builtin_manifest(self) -> None:
-        '''检查包内清单、操作映射和可见性。例如未绑定时只能调用两项常驻工具。'''
+        '''检查包内清单、操作映射和可见性。例如未绑定时也完整发布已注册工具。'''
         entries = directory_tools(MANIFEST)
         names = [entry.id for entry in entries]
         self.assertCountEqual(names, ["skill", "view_image", *TOOL_OPERATIONS])
@@ -55,7 +55,7 @@ class BuiltinToolsTest(TestCase):
                 fields = spec.model_schema()["function"]["parameters"]["properties"]
                 self.assertFalse({"state", "invoke", "auth"}.intersection(fields))
         snapshot = self.adapter.snapshot(state=self.state)
-        self.assertEqual(set(snapshot.schemas()), {"skill", "view_image"})
+        self.assertEqual(set(snapshot.schemas()), set(names))
 
     def test_builtin_limits_per_host(self) -> None:
         '''复用同一组 Python 模块时各宿主独立固定上限，例如第二个宿主增加作业等待上限。'''
@@ -81,12 +81,13 @@ class BuiltinToolsTest(TestCase):
                 self.assertEqual(schema["properties"][field]["maximum"], limit + delta)
 
     def test_custom_catalog_keeps_sandbox_definitions(self) -> None:
-        '''显式旧目录替换常驻项，沙箱定义仍由包提供。例如空目录不发布任何未绑定工具。'''
+        '''显式旧目录替换常驻项，沙箱定义仍由包提供。例如空目录仍发布内置沙箱工具。'''
         with TemporaryDirectory() as directory:
             host = Host(sandbox_directory=None, skills_directory=directory)
             try:
                 state = host.open_worker("旧目录")
-                self.assertEqual(host.tools.snapshot(state=state).schemas(), {})
+                snapshot = host.tools.snapshot(state=state)
+                self.assertEqual(set(snapshot.schemas()), set(TOOL_OPERATIONS))
                 names = {spec.name for spec in state.scope.registry.specs()}
                 self.assertEqual(names, set(TOOL_OPERATIONS))
             finally:

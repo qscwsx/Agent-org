@@ -30,7 +30,7 @@ from agent_org.harness.model.protocols.receipts import delivery_receipt
 from agent_org.harness.sandbox_notifications import request_view
 from agent_org.harness.sandbox_delivery import DeliveryLedger
 from agent_org.harness.session import ConversationSession
-from agent_org.harness.capabilities.tools.adapter import WorkerToolState
+from agent_org.harness.runtime import WorkerRuntime
 from agent_org.sandbox.contracts import SandboxError
 from agent_org.sandbox.session import TOOL_OPERATIONS
 
@@ -163,6 +163,8 @@ class _Binding:
     ) -> dict[str, object]:
         '''记录真实入参并返回可控制的进程页。示例：invoke('read_job_output', args, call)。'''
         with self.admission(auth):
+            if self.operations[TOOL_OPERATIONS[name]] == 'unavailable':
+                return SandboxError('BACKEND_UNAVAILABLE', '模拟后端不可用').result()
             if self.operations[TOOL_OPERATIONS[name]] == 'deny':
                 return SandboxError('PERMISSION_DENIED', '绑定禁止此操作').result()
         self.calls.append((name, args))
@@ -305,7 +307,7 @@ class SandboxHarnessTest(TestCase):
 
     def new(
         self, agent: str, generation: int = 1, *, host: Host | None = None,
-    ) -> tuple[_Binding, WorkerToolState]:
+    ) -> tuple[_Binding, WorkerRuntime]:
         """建立 Worker 与模拟沙箱。示例：session, state = self.new('纪要')。"""
         session = _Binding(self.root, agent, generation)
         state = (host or self.host).open_worker(agent)
@@ -313,9 +315,12 @@ class SandboxHarnessTest(TestCase):
         return session, state
 
     @staticmethod
-    def call(state: WorkerToolState, call_id: str, name: str, **args: object) -> dict[str, object]:
+    def call(state: WorkerRuntime, call_id: str, name: str, **args: object) -> dict[str, object]:
         """经共享入口派发。示例：self.call(state, '查', 'list_jobs')。"""
-        message, = state.engine.execute_tool_calls([ToolCall(call_id, name, args)], state=state)
+        message, = state.engine.execute_tool_calls(
+            [ToolCall(call_id, name, args)], state=state,
+            auth=state.sandbox_tools.session.session_id,
+        )
         return message.content
 
     def test_schema_permissions_and_limits(self) -> None:
@@ -348,23 +353,106 @@ class SandboxHarnessTest(TestCase):
                 self.assertFalse(rejected['success'])
             self.assertEqual(session.calls, [])
 
+    def test_explicit_credentials_and_unbound_catalog(self) -> None:
+        """缺少绑定也发布工具，不能借传入的凭证切换到另一会话。"""
+        session, state = self.new('已挂载')
+        unbound = self.host.open_worker('无绑定')
+        tools = self.host.tools
+        self.assertEqual(
+            tools.snapshot(state=state).schemas(), tools.snapshot(state=unbound).schemas(),
+        )
+        call = ToolCall('读', 'read_file', {'path': '报价'})
+        result, = tools.execute_tool_calls([call], state=unbound, auth=session.session_id)
+        self.assertEqual(result.content['error']['code'], 'PERMISSION_DENIED')
+        self.assertEqual(session.calls, [])
+        for value in (None, '', '已失效'):
+            with self.subTest(auth=value):
+                result, = tools.execute_tool_calls([call], state=state, auth=value)
+                self.assertEqual(result.content, SandboxError(
+                    'PERMISSION_DENIED', '测试凭证不匹配',
+                ).result())
+        self.assertEqual(session.calls, [])
+        self.assertIsNone(state.sandbox_tools.ledger.find_call('读'))
+
+    def test_batch_credentials_are_per_call(self) -> None:
+        """准备和执行共用按调用号固定的凭证，缺失或串用时不冻结版本、不写入。"""
+        session, state = self.new('报价甲')
+        other, _ = self.new('报价乙')
+        tools = self.host.tools
+        args = {'path': '报价.md', 'content': '草案'}
+        calls = [ToolCall(key, 'write_file', args) for key in ('通过', '缺失', '错代')]
+        supplied = {'通过': session.session_id, '错代': other.session_id}
+        snap = tools.snapshot(state=state)
+        with patch.object(session, 'freeze_write', wraps=session.freeze_write) as freeze:
+            with tools.before_tool_batch(
+                calls, state=state, snapshot=snap, auth=supplied,
+            ) as dispatch:
+                supplied.clear()
+                good, missing, stale = dispatch()
+            freeze.assert_called_once_with('报价.md')
+        self.assertTrue(good.content['success'])
+        for denied in (missing, stale):
+            self.assertEqual(denied.content['error']['code'], 'PERMISSION_DENIED')
+            self.assertEqual(denied.content['error']['message'], '测试凭证不匹配')
+        self.assertEqual(len(session.written), 1)
+        self.assertEqual(other.written, [])
+
+    def test_credentials_do_not_reach_hooks_or_unrelated_tools(self) -> None:
+        """同批普通钩子只拿到业务参数，自定义凭证工具不自动获得沙箱身份。"""
+        from agent_org.harness.capabilities.tools.batch import BatchInput
+        from agent_org.harness.capabilities.tools.contracts import credential_tool
+
+        session, state = self.new('报价')
+        received: list[str | None] = []
+        observed: list[BatchInput] = []
+
+        @credential_tool
+        def custom(*, auth: str | None) -> str:
+            """模拟独立后端。"""
+            received.append(auth)
+            return '已查询'
+
+        @contextmanager
+        def inspect_batch(batch: BatchInput) -> Iterator[None]:
+            """只记录通用准备输入。"""
+            observed.append(batch)
+            yield None
+
+        state.register_tools([custom])
+        state.add_batch_hook({'sandbox.read', 'host.custom'}, inspect_batch)
+        snap = self.host.tools.snapshot(state=state)
+        calls = [ToolCall('读', 'read_file', {'path': '报价'}), ToolCall('查', 'custom', {})]
+        credentials = state.sandbox_tools.credentials(calls, snap)
+        self.assertEqual(credentials, {'读': session.session_id})
+        read, other = self.host.tools.execute_tool_calls(
+            calls, state=state, snapshot=snap, auth=credentials,
+        )
+        self.assertTrue(read.content['success'])
+        self.assertEqual(other.content, '已查询')
+        self.assertEqual(received, [None])
+        self.assertEqual(len(observed), 1)
+        self.assertNotIn(session.session_id, repr(observed))
+        self.assertNotIn(session.session_id, repr(snap.model_tools()))
+
     def test_live_quarantine_and_plugin_selection(self) -> None:
-        '''同一份快照只查一次授权；从已发布到派发之间发生隔离时拒绝旧工具和截图。'''
+        """发布和路由不按沙箱权限缩减目录，后端实时决定操作能否执行。"""
         session, state = self.new('范围')
         with patch.object(session, 'describe', wraps=session.describe) as observed:
             before = state.engine.snapshot(state=state)
-            self.assertEqual(observed.call_count, 1)
-        self.assertIn('view_image', before.schemas())
-        state.configure_plugins({'sandbox.powershell': False})
-        environment = state.engine.snapshot(state=state).environment
+            self.assertIn('view_image', before.schemas())
+            state.configure_plugins({'sandbox.powershell': False})
+            selected = state.engine.snapshot(state=state)
+            observed.assert_not_called()
+        environment = state.environment_for(selected)
         self.assertIn('read_file', environment)
         self.assertNotIn('powershell', environment)
         session.operations = dict.fromkeys(session.operations, 'unavailable')
-        self.assertEqual(set(state.engine.snapshot(state=state).schemas()), {'skill'})
-        for name, args in [('read_file', {'path': '报价'}), ('write_file', {'path': '报价', 'content': 'x'}),
-                           ('view_image', {'path': '图.png'})]:
-            rejected, = state.engine.execute_tool_calls([ToolCall(name, name, args)], snapshot=before, state=state)
-            self.assertFalse(rejected.content['success'])
+        self.assertEqual(state.engine.snapshot(state=state).schemas(), selected.schemas())
+        call = ToolCall('读', 'read_file', {'path': '报价'})
+        rejected, = state.engine.execute_tool_calls(
+            [call], snapshot=before, state=state, auth=session.session_id,
+        )
+        self.assertEqual(rejected.content['error']['code'], 'BACKEND_UNAVAILABLE')
         self.assertEqual(session.calls, [])
 
     def test_fixed_protocol_replay(self) -> None:
@@ -419,7 +507,7 @@ class SandboxHarnessTest(TestCase):
         state.engine.execute_tool_calls([
             ToolCall('改一', 'write_file', {'path': '报价.md', 'content': '统一含税'}),
             ToolCall('改二', 'write_file', {'path': '报价.md', 'content': '比较两家'}),
-        ], state=state)
+        ], state=state, auth={'改一': session.session_id, '改二': session.session_id})
         self.assertEqual(session.written, ['已读版本', '已读版本'])
 
     def test_interactions_and_quiet_delivery(self) -> None:

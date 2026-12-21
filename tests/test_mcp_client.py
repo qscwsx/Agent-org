@@ -9,12 +9,14 @@ from threading import Event, Thread
 from tempfile import TemporaryDirectory
 from time import monotonic, sleep
 import unittest
+from unittest.mock import patch
 
 from mcp.server.fastmcp import FastMCP
 import httpx
 import uvicorn
 
 from agent_org.host import Host
+from agent_org.sandbox.session import TOOL_OPERATIONS
 from agent_org.harness.context.messages import ToolCall, ToolMessage
 from agent_org.harness.session import ConversationSession
 from agent_org.harness.agent_loop.loop import AgentLoop
@@ -22,7 +24,7 @@ from agent_org.harness.model.protocol_model import ProtocolModel
 from agent_org.harness.capabilities.mcp.client import (
     HttpEndpoint, MCPServices, ServiceSelection, StdioEndpoint, test_connection as probe,
 )
-from agent_org.harness.capabilities.tools.snapshot import ToolSnapshot
+from agent_org.harness.capabilities.tools.scope import WorkerSnapshot
 from agent_org.harness.capabilities.tools.presentation import PurposeExtension
 from agent_org.harness.capabilities.tools.strict_codec import decode_arguments, encode_arguments
 
@@ -45,7 +47,7 @@ class ClientTest(unittest.TestCase):
         )
 
     def call(
-        self, name: str, fields: dict[str, object], snapshot: ToolSnapshot | None = None,
+        self, name: str, fields: dict[str, object], snapshot: WorkerSnapshot | None = None,
     ) -> dict:
         '''通过实际快照分派。示例：self.call("read", {"currency": "CNY"})。'''
         call = ToolCall("one", "mcp__quotes__" + name, {**fields, "purpose": "核对报价"})
@@ -95,9 +97,18 @@ class ClientTest(unittest.TestCase):
         both = self.config.model_copy(update={"tools": frozenset({"read", "retire"})})
         self.services.configure(both)
         original = self.adapter.snapshot(state=self.state)
-        self.services.configure(self.config)
-        self.assertTrue(self.call("read", {"currency": "CNY"}, original)["success"])
-        self.services.configure(both)
+        with patch.object(
+            self.state, "replace_tool_set", wraps=self.state.replace_tool_set,
+        ) as apply:
+            self.services.configure(self.config)
+            self.assertTrue(self.call("read", {"currency": "CNY"}, original)["success"])
+            self.services.configure(both)
+        changes = [
+            ([tool.name for tool in old], [tool.name for tool in new])
+            for (old, new), _ in apply.call_args_list
+        ]
+        name = "mcp__quotes__retire"
+        self.assertEqual(changes, [([name], []), ([], [name])])
         self.assertTrue(self.call("read", {"currency": "USD"}, original)["success"])
         self.assertEqual(self.call("retire", {}, original)["error"]["code"], "TOOL_REVOKED")
 
@@ -107,7 +118,7 @@ class ClientTest(unittest.TestCase):
         self.services.configure(selected)
         other = self.host.open_worker("纪要")
         other_names = [s.name for s in self.adapter.snapshot(state=other).specs]
-        self.assertCountEqual(other_names, ["skill", "view_image"])
+        self.assertCountEqual(other_names, ["skill", "view_image", *TOOL_OPERATIONS])
         snapshot = self.adapter.snapshot(state=self.state)
         self.assertTrue(self.call("retire", {})["success"])
         deadline = monotonic() + 5
@@ -165,7 +176,7 @@ class ClientTest(unittest.TestCase):
         self.assertEqual(probe(bad).state, "failed")
         self.assertIn("connect", self.services.configure(bad).error)
         names = [s.name for s in self.adapter.snapshot(state=self.state).specs]
-        self.assertCountEqual(names, ["skill", "view_image"])
+        self.assertCountEqual(names, ["skill", "view_image", *TOOL_OPERATIONS])
 
     def test_interrupt_and_uncertain_outcome(self) -> None:
         '''验证本地取消和发送后断线。示例：临时回执中每个动作恰好出现一次。'''

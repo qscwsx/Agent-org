@@ -1,7 +1,7 @@
 '''为宿主注册公共沙箱工具并挂载 Worker 绑定，转换短编号并保留真实调用归属。'''
 from __future__ import annotations
 
-from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 import json
@@ -11,20 +11,21 @@ from typing import TYPE_CHECKING
 from weakref import WeakValueDictionary
 
 from agent_org.sandbox.contracts import SandboxError
-from agent_org.sandbox.session import TOOL_OPERATIONS as OPERATIONS
+from agent_org.sandbox.session import TOOL_OPERATIONS as OPERATIONS, unbound_tool
 
 from . import configuration as cfg
 from .context.messages import ToolCall, ToolMessage
 from .sandbox_delivery import DeliveryLedger, quiet_generation, result_digest, result_pages
 from .sandbox_scheduler import scheduler_for
-from .capabilities.tools.batch import BatchInput
+from .capabilities.tools.batch import BatchInput, CredentialHook
 from .capabilities.tools.contracts import runtime_tool
 from .capabilities.tools.schema import function_to_tool
 
 if TYPE_CHECKING:
     from agent_org.sandbox import SandboxSession, SandboxManager
     from .agent_loop.loop import AgentLoop
-    from .capabilities.tools.adapter import WorkerToolState
+    from .capabilities.tools.scope import WorkerSnapshot
+    from .runtime import WorkerRuntime
 
 
 # 公开端按字段投影。后端增加进程句柄、私有目录等诊断字段时不会自动泄露。
@@ -47,13 +48,14 @@ _owners: WeakValueDictionary[tuple[Path, str], SandboxTools] = WeakValueDictiona
 _owner_lock = Lock()
 
 
-def sandbox_arguments(state: WorkerToolState, binding: SandboxTools) -> dict[str, object]:
-    """从已准入调用的原绑定取得工具入口与凭证。例如重绑不会替换旧调用的凭证。"""
-    return {'invoke': binding.invoke, 'auth': binding.session.session_id}
+def sandbox_arguments(state: WorkerRuntime, auth: str | None) -> dict[str, object]:
+    """只提供目标入口和上层传入的凭证，不从挂载中补取默认值。"""
+    bound = state.sandbox_tools
+    return {'invoke': bound.invoke if bound is not None else unbound_tool, 'auth': auth}
 
 
 def bind_sandbox_tool(entry: Callable) -> Callable:
-    '''包装公共定义，调用时由原 Worker 注入凭证。例如 bind_sandbox_tool(read_file)。'''
+    '''包装公共定义，调用时透传本次凭证。例如 bind_sandbox_tool(read_file)。'''
     function = runtime_tool(entry, ('invoke', 'auth'), sandbox_arguments)
     function.requires_sandbox = True
     if entry.__name__ == 'powershell' and not cfg.JOB_NO_CHANGE_ENABLED:
@@ -66,7 +68,7 @@ def bind_sandbox_tool(entry: Callable) -> Callable:
 
 
 def mount_sandbox(
-    worker: WorkerToolState, manager: SandboxManager, *, auth: str,
+    worker: WorkerRuntime, manager: SandboxManager, *, auth: str,
 ) -> SandboxTools:
     '''按可信绑定挂载一代沙箱。例如 mount_sandbox(state, manager, auth=sid)。
     先验证归属与在途读取，再安装批次钩子。关闭工具作用域仅解绑，沙箱会话由宿主关闭。
@@ -81,9 +83,10 @@ def mount_sandbox(
         readers = {
             spec.name for spec in scope.registry.specs()
             if getattr(spec.function, 'uses_binding_reader', False)
+            or getattr(spec.function, 'requires_sandbox', False)
         }
         if scope.busy(readers):
-            raise ValueError('PLUGIN_BUSY: 请在截图读取完成后更换沙箱绑定。')
+            raise ValueError('PLUGIN_BUSY: 请在沙箱调用完成后更换绑定。')
         task = (session.binding.project_id, session.binding.task_id)
         if worker._task_key is not None and worker._task_key != task:
             raise ValueError('SANDBOX_TASK_MISMATCH')
@@ -95,7 +98,6 @@ def mount_sandbox(
         bound = SandboxTools(session)
         bound.install(worker)
         worker.sandbox_tools = bound
-        scope.binding = bound
         worker._task_key = task
         if previous is None:
             # 只登记一次，重绑后通过当前引用发出中断，避免保留旧绑定。
@@ -119,7 +121,6 @@ class SandboxTools:
     def __init__(self, session: SandboxSession) -> None:
         '''连接既有绑定的持久短编号表和调度队列。示例：SandboxTools(session)。'''
         self.session = session
-        self._auth: str = session.session_id
         self.agent_id = session.binding.agent_id
         self.ledger = DeliveryLedger(
             session.manager.state_directory, self.agent_id, session.session_id, session.generation,
@@ -148,7 +149,7 @@ class SandboxTools:
                 self.session.interrupt_agent = lambda: None
                 self.session.approval_wait = nullcontext
 
-    def install(self, state: WorkerToolState) -> None:
+    def install(self, state: WorkerRuntime) -> None:
         """为本会话挂载批次与中断回调。例如在 state.attach_sandbox 时接管该代等待。"""
         if self.session.closed:
             raise ValueError('SANDBOX_SESSION_CLOSED')
@@ -165,7 +166,9 @@ class SandboxTools:
                 if getattr(spec.function, 'requires_sandbox', False)
                 or getattr(spec.function, 'uses_binding_reader', False)
             )
-            self._remove_hook = state.add_batch_hook(tool_ids, self.before_tool_batch)
+            self._remove_hook = state.scope.install_hook(
+                CredentialHook(tool_ids, self.before_tool_batch),
+            )
             preparing.callback(self._detach_hook)
             if operations['command.control'] == 'allow':
                 preparing.callback(self.session.subscribe_events(self.event))
@@ -179,25 +182,33 @@ class SandboxTools:
             return {'operations': {}, 'model_description': '本次 Windows 沙箱工具挂载已关闭。'}
         return self.session.describe()
 
-    @staticmethod
-    def allowed(name: str, description: dict[str, object]) -> bool:
-        '''按本次描述筛选工具。例如工作区待清理时不再发布旧快照中的写入入口。'''
-        operation = 'fs.read' if name == 'view_image' else OPERATIONS.get(name)
-        if operation is None:
-            return True
-        return description['operations'].get(operation) in ('allow', 'ask', 'deny')
+    def credentials(
+        self, calls: Sequence[ToolCall], snapshot: WorkerSnapshot,
+    ) -> dict[str, str]:
+        """由可信回合入口为本次沙箱调用提供凭证。例如 bound.credentials(calls, snap)。
+
+        calls 为已解析的调用序列，snapshot 是原发布定义。仅依赖可信标记，不能仅凭
+        同名函数取得内部凭证。返回值按调用 ID 索引，严禁写入模型参数或历史。
+        """
+        targets = {
+            spec.name for spec in snapshot.specs
+            if getattr(spec.function, 'requires_sandbox', False)
+            or getattr(spec.function, 'uses_binding_reader', False)
+        }
+        return {call.id: self.session.session_id for call in calls if call.name in targets}
 
     def model_description(self, description: dict[str, object], visible: set[str]) -> str:
         '''同时反映权限绑定与本轮发布目录。例如只勾选读取时显示实际可调用工具。'''
-        expected = {name for name in OPERATIONS if self.allowed(name, description)}
+        expected = set(OPERATIONS)
         if expected <= visible:
             return description['model_description']
         labels = {'allow': '允许', 'ask': '需审批', 'deny': '禁止'}
         enabled: list[str] = []
         for name in sorted(visible & (set(OPERATIONS) | {'view_image'})):
             operation = 'fs.read' if name == 'view_image' else OPERATIONS[name]
-            decision = description['operations'][operation]
-            enabled.append(f'{name}（{labels[decision]}）')
+            decision = description['operations'].get(operation)
+            if decision in labels:
+                enabled.append(f'{name}（{labels[decision]}）')
         scope = description.get('model_scope') or description.get('scope') or 'Windows 本机沙箱'
         text = f'{str(scope).rstrip("。")}。本轮发布的本机工具为{"、".join(enabled) or "无"}。'
         if 'powershell' in visible:
@@ -307,28 +318,26 @@ class SandboxTools:
         self.detached = True
 
     def freeze(
-        self, calls: Sequence[ToolCall], available: Collection[str],
+        self, calls: Sequence[ToolCall], auth: Mapping[str, str | None],
     ) -> dict[str, str | None | SandboxError]:
         '''在批次派发前固定修改条件。示例：两次覆盖同一文件均使用同一份旧版本。'''
         fixed: dict[str, str | None | SandboxError] = {}
-        if 'write_file' not in available:
-            return fixed
         for call in calls:
             if (call.name != 'write_file' or not isinstance(call.arguments, dict)
                     or not isinstance(call.arguments.get('path'), str)):
                 continue
             try:
-                with self.session.admission(self._auth):
+                with self.session.admission(auth.get(call.id)):
                     fixed[call.id] = self.session.freeze_write(call.arguments['path'])
             except SandboxError as exc:
                 fixed[call.id] = exc
         return fixed
 
     def prepare_batch(
-        self, calls: Sequence[ToolCall], available: Collection[str],
+        self, calls: Sequence[ToolCall], auth: Mapping[str, str | None],
     ) -> Callable[[ToolCall], AbstractContextManager[None]]:
-        '''固定批次内的写条件并共享静默事件进度。例如 scope = bound.prepare_batch(calls, names)。'''
-        fixed = self.freeze(calls, available)
+        '''固定批次内的写条件并共享静默事件进度。例如 scope = bound.prepare_batch(calls, auth)。'''
+        fixed = self.freeze(calls, auth)
         quiet: dict[str, int] = {}
         def scope(call: ToolCall) -> AbstractContextManager[None]:
             '''仅为本地受保护工具提供调用元数据，例如第三方 MCP 继续独立派发。'''
@@ -340,17 +349,24 @@ class SandboxTools:
 
     @contextmanager
     def before_tool_batch(
-        self, batch: BatchInput,
+        self, batch: BatchInput, auth: Mapping[str, str | None],
     ) -> Iterator[Callable[[ToolCall], AbstractContextManager[None]]]:
         """固定本代本批的写入条件。示例：宿主按沙箱定义 ID 注册此处理器。"""
         with self._using_binding():
-            yield self.prepare_batch(batch.calls, {call.name for call in batch.calls})
+            yield self.prepare_batch(batch.calls, auth)
 
-    def read_screenshot(self, path: Path, limit: int) -> bytes:
-        '''以本代凭证读取实际图片。例如模型投影时传 reader=bound.read_screenshot。'''
+    def model_screenshot(self, path: Path, limit: int) -> bytes:
+        """投递已确认的截图引用时，宿主以本代身份重新申请读取。"""
+        return self.read_screenshot(path, limit, auth=self.session.session_id)
+
+    def read_screenshot(self, path: Path, limit: int, *, auth: str | None) -> bytes:
+        """用本次 auth 读取 path，最多 limit 字节。无权限时抛出 PermissionError。
+
+        例如 bound.read_screenshot(path, 4096, auth=sid) 返回已获准的小图字节。
+        """
         try:
             with self._using_binding():
-                return self.session.read_image_bytes(path, limit, auth=self._auth)
+                return self.session.read_image_bytes(path, limit, auth=auth)
         except SandboxError as exc:
             raise PermissionError('截图读取未获授权') from exc
 
@@ -386,7 +402,9 @@ class SandboxTools:
             result['jobs'] = jobs
         return result
 
-    def invoke(self, name: str, arguments: dict[str, object], *, auth: str) -> dict[str, object]:
+    def invoke(
+        self, name: str, arguments: dict[str, object], *, auth: str | None,
+    ) -> dict[str, object]:
         '''校验短编号，调用绑定会话并记录有限回执。示例：由 read_job_output(1) 转入此处。'''
         context = self._dispatch.get()
         if context is None or context[0].name != name:
@@ -394,6 +412,18 @@ class SandboxTools:
         call, condition, quiet_in_batch = context
         if isinstance(condition, SandboxError):
             return condition.result()
+        try:
+            # 作业编号和回执属于本代会话，使用前由沙箱核对本次凭证。
+            with self.session.admission(auth):
+                return self._invoke(name, arguments, auth, call, condition, quiet_in_batch)
+        except SandboxError as error:
+            return error.result()
+
+    def _invoke(
+        self, name: str, arguments: dict[str, object], auth: str | None, call: ToolCall,
+        condition: str | None, quiet_in_batch: dict[str, int],
+    ) -> dict[str, object]:
+        """在原会话内转换作业编号，保留调用号与后端回执。"""
         params = {key: value for key, value in arguments.items() if value is not None}
         if isinstance(call.arguments, dict) and 'purpose' in call.arguments:
             params['purpose'] = call.arguments['purpose']

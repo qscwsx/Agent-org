@@ -22,7 +22,7 @@ def wait_job(
     }] = None,
     *,
     invoke: Invoke,
-    auth: str,
+    auth: str | None,
 ) -> Reply:
     '''有限等待已有作业并释放 Agent 执行名额。返回解除原因及各作业的当前结果。'''
     return invoke('wait_job', {

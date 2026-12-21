@@ -45,15 +45,17 @@ snapshot = host.tools.snapshot(state=state)
 
 ### 绑定与调用标识
 
-[挂载入口](../../src/agent_org/harness/sandbox_tools.py)按工具定义 ID 注册批次钩子，登记中断和清理回调。构造目录时，运行时读取能力事实后重新核对绑定。没有绑定时，依赖沙箱的工具不可见。已绑定时，`allow`、`ask` 和 `deny` 的工具均可进入候选集，`unavailable` 会撤下对应入口。插件开关、作用域和单步选择还会缩小范围。卸载时先撤下钩子，最后一个使用者退出后释放订阅和回调。
+[挂载入口](../../src/agent_org/harness/sandbox_tools.py)按工具定义 ID 注册批次钩子，登记中断和清理回调。工具目录取决于注册、开关、作用域和本步选择。查询目录不访问沙箱。模型回合单独取得环境说明，实际操作仍由沙箱按本次凭证核验。卸载时先撤下钩子，最后一个使用者退出后释放订阅和回调。
 
 | 标识 | 核验方式 |
 | --- | --- |
 | `worker_id` | 挂载时与工作区绑定的 `agent_id` 匹配，恢复时还要核对[历史归属](worker.md#运行时工具作用域与历史)。 |
 | `call.id` | 在所属 Worker 和绑定内配对结果、查找回执。不同 Worker 可使用相同的调用号。 |
-| `session_id` | 运行时从原快照的绑定中取出，作为内部凭证 `auth` 传递。模型不能提交凭证或用调用号代替凭证。 |
+| `session_id` | 沙箱为每代绑定生成，在同一状态库内以主键约束唯一。可信上层以内部字段 `auth` 逐次传入。模型不能提交凭证或用调用号代替凭证。 |
 
-例如 [`read_file`](../../src/agent_org/harness/capabilities/tools/builtin/filesystem/read_file.py) 只向模型公开业务参数和适用的扩展字段。准入后，[`sandbox_arguments()`](../../src/agent_org/harness/sandbox_tools.py) 从原绑定提供 `invoke` 和 `auth`。工具透传凭证，接入层从调用上下文取出原调用号和用途，交给 [`SandboxSession.execute()`](../../src/agent_org/sandbox/session.py)。[`require_session()`](../../src/agent_org/sandbox/manager.py) 核实凭证指向预期会话对象，后端再检查状态、资源边界和具体操作权限。
+例如 [`read_file`](../../src/agent_org/harness/capabilities/tools/builtin/filesystem/read_file.py) 只向模型公开业务参数和适用的扩展字段。准入后，[`sandbox_arguments()`](../../src/agent_org/harness/sandbox_tools.py) 提供所属会话的 `invoke` 和上层传入的 `auth`。工具透传凭证，接入层从调用上下文取出原调用号和用途，交给 [`SandboxSession.execute()`](../../src/agent_org/sandbox/session.py)。[`require_session()`](../../src/agent_org/sandbox/manager.py) 核实凭证指向预期会话对象，后端再检查状态、资源边界和具体操作权限。
+
+通过 [WorkerTools](tool-adapter.md#传递调用凭证) 直接调用时，挂载凭证不自动补入请求。未挂载会话时由 [unbound_tool](../../src/agent_org/sandbox/session.py) 返回 `PERMISSION_DENIED`，不能凭另一个会话的 ID 选择后端。已挂载时缺失、失效和跨会话的凭证也由沙箱拒绝。准备写入条件、访问作业编号和执行工具均使用对应调用的凭证。
 
 ## 权限与审批
 
@@ -85,7 +87,7 @@ snapshot = host.tools.snapshot(state=state)
 
 ## 沙箱工具与权限操作
 
-下表列出八个依赖绑定的内置工具。Worker 未挂载沙箱时不发布它们。挂载后仍按插件开关、本步工具选择和绑定状态生成快照。`deny` 的工具可见，执行时会被拒绝，例如只读 Worker 调用 `write_file` 返回 `PERMISSION_DENIED`。边界无法核实时，对应权限变为 `unavailable`，新快照撤下相关工具。另一个常驻工具 [`view_image`](../../src/agent_org/harness/capabilities/tools/builtin/common/view_image.py) 挂载后也按 `fs.read` 读取截图，不建立文本文件的写入版本。
+下表列出八个依赖绑定的内置工具。未挂载、只读、可写及操作暂不可用时都能列出已启用的定义。只读 Worker 调用 `write_file` 时沙箱返回 `PERMISSION_DENIED`。另一个常驻工具 [`view_image`](../../src/agent_org/harness/capabilities/tools/builtin/common/view_image.py) 挂载后也按 `fs.read` 读取截图，不建立文本文件的写入版本。
 
 表中仅列业务参数。经 `AgentLoop` 发布给模型时，这八个工具都还需要非空的 `purpose`。直接使用宿主适配器时以本次[工具快照](tool-usage.md#worker-的本地工具)为准。模型看到的作业和交互编号是各 Agent 分别分配的正整数，后端使用内部字符串标识。转换与送达见 [Harness 调度说明](background-jobs.md#工具快照与短编号)。
 

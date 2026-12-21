@@ -28,7 +28,7 @@ def powershell(
     }] = None,
     *,
     invoke: Invoke,
-    auth: str,
+    auth: str | None,
 ) -> Reply:
     '''启动一次独立的 PowerShell 作业，返回短编号、状态、有界输出与返回原因。可通过编号续读或输入。'''
     return invoke('powershell', {

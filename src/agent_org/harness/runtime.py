@@ -17,15 +17,14 @@ from .capabilities.tools.contracts import SkillSpec, ToolSpec, tool_spec
 from .capabilities.tools.extensions import ToolExtensions
 from .capabilities.tools.plugins import ToolPluginManifest
 from .capabilities.tools.registry import ToolNamespace
-from .capabilities.tools.scope import ToolScope
-from .capabilities.tools.snapshot import ToolNotes, ToolSnapshot
+from .capabilities.tools.scope import ToolNotes, ToolScope, WorkerSnapshot
 
 if TYPE_CHECKING:
     from agent_org.sandbox import SandboxManager
     from .capabilities import CapabilityManager
     from .capabilities.mcp.client import MCPServices
     from .sandbox_tools import SandboxTools
-    from .capabilities.tools.adapter import ToolAdapter
+    from .worker_tools import WorkerTools
 
 
 class WorkerRuntime:
@@ -44,7 +43,7 @@ class WorkerRuntime:
     ) -> None:
         '''由 host.open_worker('报价') 创建。装配失败只撤销当前 Worker 的私有资源。'''
         self.capabilities: CapabilityManager = capabilities
-        self.engine: ToolAdapter = capabilities.tools
+        self.engine: WorkerTools = capabilities.tools
         self._claim_history: Callable[[WorkerRuntime, Path], None] = claim_history
         self.worker_id: str = worker_id
         # 每个 Worker 只派生自己的工具作用域，共享宿主传入的公共定义。
@@ -158,7 +157,7 @@ class WorkerRuntime:
         *,
         interrupt: Callable[[], None] | None = None,
     ) -> None:
-        '''登记适配器资源与可选中断入口。示例：state.add_cleanup(close, interrupt=cancel)。'''
+        '''登记运行时资源与可选中断入口。示例：state.add_cleanup(close, interrupt=cancel)。'''
         with self._lock:
             if self.closed:
                 raise ValueError('TOOL_ADAPTER_CLOSED')
@@ -183,67 +182,50 @@ class WorkerRuntime:
             with self._lock:
                 self.scope.registry.release()
                 self.scope.hooks = ()
-                self.scope.binding = None
                 self.sandbox_tools = None
                 if self.scope._cleanup_error is not None:
                     raise RuntimeError('WORKER_CLEANUP_UNCONFIRMED') from self.scope._cleanup_error
 
-    @contextmanager
-    def catalog_view(self) -> Iterator[dict[str, object] | None]:
-        """从原绑定取得环境事实，再持短锁检查是否换代。例如构造或复核快照。"""
-        while True:
-            binding = self.sandbox_tools
-            facts = binding.description() if binding is not None else None
-            with self._lock:
-                if self.sandbox_tools is binding:
-                    yield facts
-                    return
-
     def get_tools(self) -> list[Callable]:
-        """返回本次可用函数，例如 Worker 初始化时按会话选择绑定模型。"""
-        with self.catalog_view() as facts:
-            return self.available_tools(facts)
+        """取得全部已登记和启用的函数。例如 state.get_tools() 不查询沙箱。"""
+        with self._lock:
+            return self.available_tools()
 
-    def available_tools(self, facts: dict[str, object] | None) -> list[Callable]:
-        '''使用同一份能力事实筛选目录。例如 snapshot 同步构建模型说明和函数清单。'''
+    def available_tools(self) -> list[Callable]:
+        """在作用域锁内应用开关、上层策略和输入扩展。"""
         functions = [
-            spec.function
-            for spec in self.scope.registry.specs()
+            spec.function for spec in self.scope.registry.specs()
             if spec.name not in self.scope.disabled
-            and (facts is not None or not getattr(spec.function, 'requires_sandbox', False))
-            and (facts is None or self.sandbox_tools.allowed(spec.name, facts))
         ]
         policy = getattr(self, 'execution_policy', None)
         if policy is not None and getattr(policy, 'id', None) not in self.extensions:
             functions = policy.tools(functions)
         return self.scope.extensions.tools(functions)
 
-    def describe_tools(
-        self,
-        facts: dict[str, object] | None,
-        visible: set[str],
-    ) -> ToolNotes:
-        """用本次可见工具生成介绍数据。例如 describe_tools(facts, {'skill'})。"""
+    def describe_tools(self) -> ToolNotes:
+        """核对插件成员并提取说明。工具目录不依赖环境查询。"""
         self.plugins.validate_members()
         return ToolNotes(
             skills=self.skills.loaded(),
             catalog=tuple(
                 (i['id'], i['description']) for i in self.skills.get_skill_descriptions()
             ),
-            environment=(
-                self.sandbox_tools.model_description(facts, visible)
-                if facts is not None and self.sandbox_tools is not None
-                else ''
-            ),
         )
 
-    def validate_catalog(self) -> ToolSnapshot:
+    def environment_for(self, snapshot: WorkerSnapshot) -> str:
+        """单独生成本步的环境说明。例如 state.environment_for(snapshot)，未挂载返回空串。"""
+        bound = self.sandbox_tools
+        if bound is None:
+            return ''
+        return bound.model_description(bound.description(), {spec.name for spec in snapshot.specs})
+
+    def validate_catalog(self) -> WorkerSnapshot:
         '''只试算配置和说明，不切换模型步骤。例如插件装配后调用 state.validate_catalog()。'''
         snapshot = self.scope.snapshot(publish=False)
         snapshot.instructions()
         return snapshot
 
-    # 保留现有宿主调用方式。各入口显式委派，避免把任意字段转发给共享适配器。
+    # 由运行时负责工具配置，调用方不必直接访问各个会话服务。
     @property
     def active_skill_ids(self) -> frozenset[str]:
         '''保存检查点时读取 state.active_skill_ids。'''

@@ -1,6 +1,6 @@
 # Worker 运行与恢复
 
-[Host](host.md) 通过[能力管理器](../../src/agent_org/harness/capabilities/manager.py) 为同一宿主内的 Worker 提供公共工具目录和共享适配器 `host.tools`。调用方指定 Worker ID、系统指令、会话记录路径和模型，显式创建或恢复[ConversationSession](../../src/agent_org/harness/session.py)。只有调用 `run` 才会进入[AgentLoop](../../src/agent_org/harness/agent_loop/loop.py)，由它在本回合中交替请求模型和执行工具。恢复一份记录不会自动继续任务。
+[Host](host.md) 通过[能力管理器](../../src/agent_org/harness/capabilities/manager.py) 为同一宿主内的 Worker 提供公共工具目录和共享调用入口 `host.tools`（[WorkerTools](../../src/agent_org/harness/worker_tools.py)）。调用方指定 Worker ID、系统指令、会话记录路径和模型，显式创建或恢复[ConversationSession](../../src/agent_org/harness/session.py)。只有调用 `run` 才会进入[AgentLoop](../../src/agent_org/harness/agent_loop/loop.py)，由它在本回合中交替请求模型和执行工具。恢复一份记录不会自动继续任务。
 
 ## 运行时、工具作用域与历史
 
@@ -34,7 +34,7 @@ with Host(sandbox_directory=None) as host:
         cancel_event=Event(),
     )
 
-# 重启后，用原 ID 和原路径恢复。传入新宿主的适配器和状态后，续聊可省略 state。
+# 重启后，用原 ID 和原路径恢复。传入新宿主的工具入口和状态后，续聊可省略 state。
 with Host(sandbox_directory=None) as host:
     state = host.open_worker("quote-1")
     restored = ConversationSession.restore(prompt, journal, adapter=host.tools, state=state)
@@ -46,7 +46,7 @@ with Host(sandbox_directory=None) as host:
     )
 ```
 
-同一会话续聊可以继续调用原实例的 `run`。每个回合都要传入模型、适配器和取消事件。首次运行尚未关联 Worker 的会话时必须显式传入 `state`。`run(..., on_event=callback)` 可观察流状态、文本、用量和工具起止。`conversation.request_cancel()` 请求中断当前回合或维护操作。`state.request_cancel()` 还会关闭该 Worker 的工具作用域，阻止后续派发。
+同一会话续聊可以继续调用原实例的 `run`。每个回合都要传入模型、宿主工具入口和取消事件。首次运行尚未关联 Worker 的会话时必须显式传入 `state`。`run(..., on_event=callback)` 可观察流状态、文本、用量和工具起止。`conversation.request_cancel()` 请求中断当前回合或维护操作。`state.request_cancel()` 还会关闭该 Worker 的工具作用域，阻止后续派发。
 
 ### 运行终止与异常结算
 

@@ -13,6 +13,7 @@ from unittest import TestCase
 from unittest.mock import patch
 
 from agent_org.host import Host
+from agent_org.sandbox.session import TOOL_OPERATIONS
 from agent_org.harness.context.messages import ToolCall, ToolMessage, UserMessage
 from agent_org.harness.session import ConversationSession, SessionStateError
 from agent_org.harness.capabilities.tools.batch import BatchInput
@@ -102,12 +103,15 @@ class ToolScopeTest(TestCase):
         self.worker.register_skills([SkillSpec('tax', '报价口径', '核对税率', (echo,))])
         self.worker.configure_plugins({'builtin.view_image': False, 'builtin.skills': False})
         self.assertEqual(self.worker.active_skill_ids, set())
-        self.assertEqual(self.host.tools.snapshot(scope=self.scope).schemas(), {})
+        self.assertEqual(set(self.host.tools.snapshot(scope=self.scope).schemas()),
+                         set(TOOL_OPERATIONS))
         self.worker.configure_tools({'echo': False})
-        self.assertEqual(self.host.tools.snapshot(scope=self.scope).schemas(), {})
+        self.assertEqual(set(self.host.tools.snapshot(scope=self.scope).schemas()),
+                         set(TOOL_OPERATIONS))
         self.worker.configure_tools({'echo': True})
         self.worker.on_skill_read('tax')
-        self.assertEqual(set(self.host.tools.snapshot(scope=self.scope).schemas()), {'echo'})
+        self.assertEqual(set(self.host.tools.snapshot(scope=self.scope).schemas()),
+                         {'echo', *TOOL_OPERATIONS})
 
     def test_catalog_preview_and_rollback(self) -> None:
         '''缺依赖时回滚并保留原步骤。合法的目录试算也不能使已发出的快照失效。'''
@@ -258,7 +262,8 @@ class ToolScopeTest(TestCase):
             ]
         )
         session = ConversationSession('报价', self.path)
-        with patch('agent_org.harness.capabilities.tools.adapter.validate_call', wraps=validate_call) as check:
+        target = 'agent_org.harness.capabilities.tools.contracts.validate_call'
+        with patch(target, wraps=validate_call) as check:
             session.run(
                 '开始', model=replay, adapter=self.host.tools, state=self.worker, cancel_event=Event()
             )

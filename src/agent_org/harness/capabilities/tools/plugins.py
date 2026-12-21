@@ -15,7 +15,8 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from .adapter import ToolAdapter, WorkerToolState
+    from ...worker_tools import WorkerTools
+    from ...runtime import WorkerRuntime
 
 from jsonschema import Draft7Validator
 
@@ -291,7 +292,7 @@ class ToolPluginSession:
                 for key, specs in mounted.contribution.skill_tools.items()}
 
     def attach(
-        self, adapter: "ToolAdapter", *, state: "WorkerToolState",
+        self, adapter: "WorkerTools", *, state: "WorkerRuntime",
     ) -> Callable[[], None]:
         '''按适配器增量装配，失败只撤销新内容；示例：新插件启用后再次 attach(adapter, state=state)。'''
         worker = adapter.worker_state(state)

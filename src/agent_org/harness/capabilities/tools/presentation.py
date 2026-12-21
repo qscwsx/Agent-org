@@ -2,7 +2,7 @@
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from .snapshot import ToolSnapshot
+    from .scope import WorkerSnapshot
 
 from .extensions import InputExtension
 
@@ -35,7 +35,9 @@ def call_purpose(call):
     raise ValueError('工具未执行：必须由你在调用参数对象内生成非空字符串 purpose，结合当前任务说明本次调用的具体目的；请补充说明后重新调用。')
 
 
-def tool_instructions(snapshot: 'ToolSnapshot', *, strict: bool = False) -> str:
+def tool_instructions(
+    snapshot: 'WorkerSnapshot', *, strict: bool = False, environment: str = '',
+) -> str:
     '''以冻结的声明生成模型说明。例如 tool_instructions(snapshot, strict=True)。'''
     from .documentation import render_documentation
 
@@ -43,8 +45,8 @@ def tool_instructions(snapshot: 'ToolSnapshot', *, strict: bool = False) -> str:
         item['function']['name']: item['function']['parameters'] for item in snapshot.model_tools()
     }
     sections = ['## 本轮已启用的工具与 Skill']
-    if snapshot.environment:
-        sections.append(snapshot.environment)
+    if environment:
+        sections.append(environment)
     if strict:
         sections.append('当前为严格参数模式：声明字段须列全；未使用的可选字段用 null。下列示例已转换为本轮格式。')
     for spec in snapshot.specs:

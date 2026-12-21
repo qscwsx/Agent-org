@@ -18,7 +18,7 @@ def read_file(
     }] = None,
     *,
     invoke: Invoke,
-    auth: str,
+    auth: str | None,
 ) -> Reply:
     '''按页读取 UTF-8 文件。返回内容、完整标记及下一字节偏移。覆盖前须完整读取。'''
     arguments = {'path': path, 'offset': offset, 'max_bytes': max_bytes}

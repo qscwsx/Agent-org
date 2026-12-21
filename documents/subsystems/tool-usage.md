@@ -4,13 +4,13 @@
 
 ## 模型如何收到工具说明
 
-每次请求前，[AgentLoop](../../src/agent_org/harness/agent_loop/loop.py) 取得本步的[ToolSnapshot](../../src/agent_org/harness/capabilities/tools/snapshot.py)。`snapshot.model_tools()` 给出模型接口的工具定义，`snapshot.schemas()` 给出本地校验用的 Schema。`strict_tools` 控制说明和示例的严格格式。使用[严格参数编解码](../../src/agent_org/harness/capabilities/tools/strict_codec.py)时须列全声明字段，未使用的可选字段填 `null`。[通用 ProtocolModel](../../src/agent_org/harness/model/protocol_model.py) 不会自动启用严格传输。核对参数时要使用发起请求时的快照和协议模式。
+每次请求前，[AgentLoop](../../src/agent_org/harness/agent_loop/loop.py) 取得本步的[WorkerSnapshot](../../src/agent_org/harness/capabilities/tools/scope.py)。`snapshot.model_tools()` 给出模型接口的工具定义，`snapshot.schemas()` 给出本地校验用的 Schema。`strict_tools` 控制说明和示例的严格格式。使用[严格参数编解码](../../src/agent_org/harness/capabilities/tools/strict_codec.py)时须列全声明字段，未使用的可选字段填 `null`。[通用 ProtocolModel](../../src/agent_org/harness/model/protocol_model.py) 不会自动启用严格传输。核对参数时要使用发起请求时的快照和协议模式。
 
 工具定义随 API 的 `tools` 字段发送。工具的 `description` 说明用途、适用时机、限制和返回值，参数的 `description` 说明格式、单位和默认值。系统提示词按会话配置列出沙箱环境与权限、严格参数模式说明，以及可加载 Skill 的 ID 和简介。Skill 目录独立于本步工具名筛选，沙箱权限说明则根据本步可见工具生成。工具确需补充说明时，可填写 `ToolSpec.instructions`，该工具可见时其说明和渲染后的 `tool-example` 示例会进入系统提示词。仓库自带的常驻工具和沙箱工具均未填写此字段。例如，PowerShell 的审批要求来自沙箱，命令和超时参数的用法随工具定义发送。[Schema 生成](../../src/agent_org/harness/capabilities/tools/schema.py) · [提示词组装](../../src/agent_org/harness/capabilities/tools/presentation.py) · [沙箱环境说明](../../src/agent_org/sandbox/manager.py)
 
 ## Worker 的本地工具
 
-使用默认[内置清单](../../src/agent_org/harness/capabilities/tools/builtin/manifest.json)时，未绑定沙箱的 Worker 有两个常驻工具 `skill` 和 `view_image`，无需配置 MCP 服务。宿主可用 `state.configure_plugins` 单独启停 `builtin.skills` 或 `builtin.view_image`。
+使用默认[内置清单](../../src/agent_org/harness/capabilities/tools/builtin/manifest.json)时，Worker 默认发布 `skill`、`view_image` 和八个沙箱工具，无需配置 MCP 服务。宿主可用 `state.configure_plugins` 单独启停 `builtin.skills` 或 `builtin.view_image`。
 
 `AgentLoop` 初始化时为当前 Worker 安装 `PurposeExtension` 并冻结扩展列表。它跳过带 `loads_skills` 标记的内置 `skill`，给其他工具（包括 MCP 代理）添加必填顶层字段 `purpose`。用一句简短中文说明本次调用目的，避免预先声称结果。校验要求字符串至少包含一个非空白字符，缺失或空白会返回 `INVALID_TOOL_PURPOSE`。同批调用依照同一快照中各自的 Schema 校验。宿主直接使用刚创建的 Worker 时，默认尚未安装该扩展，传参以本步快照为准。[用途字段](../../src/agent_org/harness/capabilities/tools/presentation.py) · [混合批次用例](../../tests/test_internal_tools.py)
 
@@ -24,7 +24,7 @@
 
 ### Windows 沙箱工具
 
-[建立工作区绑定](windows-sandbox.md#建立绑定)后，Worker 才能发布[八个沙箱工具](windows-sandbox.md#沙箱工具与权限操作)。可见工具仍可能被后端拒绝，例如只读绑定的 `write_file` 返回 `PERMISSION_DENIED`。文件工具与脚本权限分别受[操作策略和 Windows 权限](windows-sandbox.md#权限与审批)约束。
+[八个沙箱工具](windows-sandbox.md#沙箱工具与权限操作)按开关和本步选择发布。执行时需要[工作区绑定](windows-sandbox.md#建立绑定)和[本次调用的凭证](tool-adapter.md#传递调用凭证)。可见工具仍可能被后端拒绝，例如只读绑定的 `write_file` 返回 `PERMISSION_DENIED`。文件工具与脚本权限分别受[操作策略和 Windows 权限](windows-sandbox.md#权限与审批)约束。
 
 `read_file` 用字节偏移 `next_offset` 续读，`read_job_output` 用字符游标 `next_cursor` 续读。省略作业游标时，Harness 从[已确认连续送达的位置](background-jobs.md#工具快照与短编号)继续。
 
@@ -57,15 +57,15 @@
 
 **公共目录。** 按[加载方式](skills-and-plugins.md#加载方式)选择包内清单、显式函数列表或旧版可信目录。三种方式都保留需要沙箱的内置定义。
 
-**Worker 私有定义。** 调用 `remove = state.register_tools([echo])` 注册私有工具，`remove()` 只撤销本次注册，不能删除后来注册的同名工具。支持函数或 `ToolSpec`，整组检查公开字段、名称和定义 ID 冲突。更新同一来源的工具组时，用 `state.replace_tool_set(old, new)` 原子替换，`old` 传上次注册的 `ToolSpec` 实例，按对象身份匹配，失败时恢复原表。替换时仍应用累计的范围限制和包装。共享适配器不提供这两个注册接口。内存 Skill 可用 `state.register_skills([guide])` 登记，`guide` 是可附带工具的 `SkillSpec`。[Worker 注册入口](../../src/agent_org/harness/runtime.py) · [定义与撤销](../../src/agent_org/harness/capabilities/tools/registry.py)
+**Worker 私有定义。** 调用 `remove = state.register_tools([echo])` 注册私有工具，`remove()` 只撤销本次注册，不能删除后来注册的同名工具。支持函数或 `ToolSpec`，整组检查公开字段、名称和定义 ID 冲突。更新同一来源的工具组时，用 `state.replace_tool_set(old, new)` 原子替换，`old` 传上次注册的 `ToolSpec` 实例，按对象身份匹配，失败时恢复原表。替换时仍应用累计的范围限制和包装。注册和替换由 Worker 管理。内存 Skill 可用 `state.register_skills([guide])` 登记，`guide` 是可附带工具的 `SkillSpec`。[Worker 注册入口](../../src/agent_org/harness/runtime.py) · [定义与撤销](../../src/agent_org/harness/capabilities/tools/registry.py)
 
 **字段与说明。** 本地工具按函数签名、文档字符串和 `Annotated` 约束生成 Schema。[运行时包装器](../../src/agent_org/harness/capabilities/tools/contracts.py)从发布签名移除内部参数，调用时由可信代码补齐，包装受保护工具时要保留注入路径。旧版常驻插件可在 `tool_instructions` 中将函数名映射到说明文件，直接注册时可用 `with_instructions(function, path)`。Skill 的说明写入正文。`tool-example` 块包含 `tool`、`intent`、`arguments`，按可见工具的 Schema 校验后渲染。旧版 WSL 操作契约只在注册对应函数后生效，内置清单没有 `wsl` 工具。[说明与示例渲染](../../src/agent_org/harness/capabilities/tools/documentation.py) · [兼容契约](../../src/agent_org/harness/capabilities/tools/operation_contracts.py)
 
 ## 宿主批次前置处理器
 
-[适配器](tool-adapter.md#批次准备与派发)按 `ToolSpec.id` 选择处理器。每个处理器接收自己的 [`BatchInput`](../../src/agent_org/harness/capabilities/tools/batch.py)，其中包括 Worker、回合、步骤、批次标识，筛选后的调用和 Schema 副本，以及 `cancelled()`。处理器返回上下文管理器，进入后提供单次调用的上下文工厂或 `None`。输入不含完整快照或沙箱凭证。
+[宿主工具入口](tool-adapter.md#批次准备与派发)按 `ToolSpec.id` 选择处理器。每个处理器接收自己的 [`BatchInput`](../../src/agent_org/harness/capabilities/tools/batch.py)，其中包括 Worker、回合、步骤、批次标识，筛选后的调用和 Schema 副本，以及 `cancelled()`。处理器返回上下文管理器，进入后提供单次调用的上下文工厂或 `None`。输入不含完整快照或沙箱凭证。
 
-下面的接入片段假设宿主已通过 `state.register_tools([echo])` 注册普通函数，并准备好 `calls`。注册处理器时使用定义 ID `host.echo`。先注册处理器，再生成包含该处理器的快照。
+下面的接入片段假设宿主已通过 `state.register_tools([echo])` 注册普通函数，并准备好 `calls`。注册处理器时使用定义 ID `host.echo`。先注册处理器，再生成用于此次调用的快照。
 
 ```python
 from collections.abc import Iterator

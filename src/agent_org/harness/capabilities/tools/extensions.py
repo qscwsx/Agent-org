@@ -172,20 +172,10 @@ call; it can validate business state, record results, or reject before execution
         definition = definitions.get(self.id)
         if definition is None:
             return execute(call, functions)
-        if not isinstance(call.arguments, dict):
-            return ToolMessage(call.id, {'success': False, 'error': {'code': 'INVALID_TOOL_ARGUMENTS'}})
+        # 工具已按发布时的扩展约束校验。这里只提取元数据，避免再次验证同一字段。
         arguments = deepcopy(call.arguments)
-        from .validation import ArgumentValidator
-        selected = definition['operations']
-        applicable = selected is None or (isinstance(arguments.get('operation'), str) and arguments['operation'] in selected)
         present = self.field in arguments
         value = arguments.pop(self.field, None)
-        invalid = (present and not applicable or applicable and (
-            self.required and not present or present and not ArgumentValidator(self.schema).is_valid(value)))
-        if invalid:
-            return ToolMessage(call.id, {'success': False, 'error': {
-                'code': self.error_code, 'message': '工具扩展参数无效，工具未执行。',
-                'issues': [{'path': '$.' + self.field, 'rule': 'extension_field'}]}})
         target = without_extension(function, self.id)
         next_call = lambda: execute(ToolCall(call.id, call.name, arguments), {**functions, call.name: target})
         context = CallContext(call.id, call.name, {self.id: {self.field: value}} if present else {}, deepcopy(arguments))

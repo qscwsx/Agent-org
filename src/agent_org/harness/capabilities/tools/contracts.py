@@ -6,8 +6,37 @@ from functools import wraps
 import re
 from typing import Callable
 
+from ...context.messages import ToolCall
 from ...plugin_metadata import validate_plugin_metadata
+from .validation import RUNTIME_FIELDS, validate_call
+from .operation_contracts import internal_arguments, operation_schemas
 from .schema import function_to_tool, validation_schema
+
+
+def invoke_tool(
+    function: Callable,
+    arguments: dict[str, object],
+    auth: str | None,
+    *,
+    context: object | None = None,
+) -> object:
+    """按已发布的 function 调用约定传递校验后的 arguments 和单项 auth。
+
+    context 是可信调用方提供的运行环境，默认无。只向显式包装的工具提供内部参数。
+    例如 invoke_tool(echo, {'value': '甲'}, None) 向 echo 传入 value 并返回甲。
+    """
+    if operation_schemas(function):
+        # 兼容操作分支，业务参数归入内层，包装器显式声明的参数仍在外层。
+        wrapped = internal_arguments(arguments)
+        payload = wrapped['arguments']
+        for name in inspect.signature(function).parameters:
+            if name not in {'operation', 'arguments'} and name in payload:
+                wrapped[name] = payload.pop(name)
+        arguments = wrapped
+    runtime = getattr(function, 'runtime_invoke', None)
+    if runtime is None:
+        return function(**arguments)
+    return runtime(context, auth, arguments)
 
 
 def runtime_tool(
@@ -26,8 +55,9 @@ def runtime_tool(
         raise RuntimeError('TOOL_RUNTIME_REQUIRED')
 
     published.__signature__ = signature.replace(parameters=public)
-    published.runtime_invoke = lambda state, binding, args: function(
-        **args, **supply(state, binding),
+    published.accepts_auth = 'auth' in fields
+    published.runtime_invoke = lambda context, auth, args: function(
+        **args, **supply(context, auth),
     )
     return published
 
@@ -39,15 +69,18 @@ def transform_tool(function: Callable, transform: Callable[[Callable], Callable]
     if runtime is None or published is function:
         return published
 
-    def invoke(state: object, binding: object, arguments: dict[str, object]) -> object:
+    def invoke(context: object, auth: str | None, arguments: dict[str, object]) -> object:
         """受保护工具仅向包装器交付无凭证的业务签名，包装器可以拒绝或继续执行。"""
         @wraps(function)
         def admitted(**fields: object) -> object:
-            return runtime(state, binding, fields)
+            return runtime(context, auth, fields)
         return transform(admitted)(**arguments)
 
     published.runtime_invoke = invoke
-    for name in ('requires_sandbox', 'uses_binding_reader', 'scheduling_barrier', 'loads_skills'):
+    for name in (
+        'accepts_auth', 'requires_sandbox', 'uses_binding_reader', 'scheduling_barrier',
+        'loads_skills',
+    ):
         if getattr(function, name, False):
             setattr(published, name, True)
     return published
@@ -55,7 +88,20 @@ def transform_tool(function: Callable, transform: Callable[[Callable], Callable]
 
 def worker_tool(function: Callable) -> Callable:
     """仅向声明需要会话的内置工具注入状态。例如用 @worker_tool 修饰 skill。"""
-    return runtime_tool(function, ('state',), lambda state, binding: {'state': state})
+    if 'auth' in inspect.signature(function).parameters:
+        return runtime_tool(
+            function, ('state', 'auth'), lambda state, auth: {'state': state, 'auth': auth},
+        )
+    return runtime_tool(function, ('state',), lambda state, auth: {'state': state})
+
+
+def credential_tool(function: Callable) -> Callable:
+    """为可信工具隐藏内部关键字参数 auth，缺省时仍把 None 交给工具。
+
+    例如用 @credential_tool 装饰 lookup(key: str, *, auth: str | None)，
+    调用方在业务参数之外传入 auth，模型只看到 key。
+    """
+    return runtime_tool(function, ('auth',), lambda context, auth: {'auth': auth})
 
 
 @dataclass(frozen=True)
@@ -106,6 +152,13 @@ class ToolSpec:
     @property
     def name(self):
         return self.function.__name__
+
+    def validate(self, call: ToolCall, schema: dict) -> dict | None:
+        """依据发布时的字段检查一次业务参数。成功返回 None，失败返回结构化反馈。"""
+        return validate_call(
+            call, schema, reserved=RUNTIME_FIELDS,
+            require_purpose='presentation.purpose' in schema.get('x-input-extensions', {}),
+        )
 
     def model_schema(self):
         return function_to_tool(self.function)

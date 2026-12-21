@@ -7,7 +7,7 @@
 ## 启动顺序
 
 1. Host 建立空的 Worker 名册和历史路径索引。Worker 调用 `bind_history(path)` 时才登记路径，同一宿主内每个 Worker 与其历史路径一一对应。
-2. [CapabilityManager](../../src/agent_org/harness/capabilities/manager.py) 创建共享适配器 `host.tools`，通过 `host.owns_scope` 核对作用域归属。默认索引 Harness 内的 Skill 和插件清单，注册内置工具。
+2. [CapabilityManager](../../src/agent_org/harness/capabilities/manager.py) 创建共享的 [WorkerTools](../../src/agent_org/harness/worker_tools.py) 入口 `host.tools`，通过 `host.owns_scope` 核对作用域归属。默认索引 Harness 内的 Skill 和插件清单，注册内置工具。
 3. [SandboxManager](../../src/agent_org/sandbox/manager.py) 打开私有状态目录。Windows 后端可用时，管理器核实未完成的绑定，成功恢复的会话保持暂停。`Host(sandbox_directory=None)` 跳过管理器的创建。
 4. [Router](../../src/agent_org/router/runtime.py) 启动。`start()` 和 `close()` 只切换 `running` 状态。若 Router 启动失败，Host 依次关闭 Router、已创建的沙箱管理器和共享能力。
 
@@ -17,7 +17,7 @@
 
 ## 使用与关闭
 
-按[开发入口](../development.md#启动项目)准备 Python 环境后运行下例，核对共享适配器和独立开关。
+按[开发入口](../development.md#启动项目)准备 Python 环境后运行下例，核对共享工具入口和独立开关。
 
 ```python
 from agent_org.host import Host

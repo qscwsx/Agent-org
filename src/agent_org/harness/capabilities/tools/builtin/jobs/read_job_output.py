@@ -13,7 +13,7 @@ def read_job_output(
     }] = None,
     *,
     invoke: Invoke,
-    auth: str,
+    auth: str | None,
 ) -> Reply:
     '''读取原作业的增量输出、状态和交互。返回下一游标；缓存已淘汰的部分会标出缺失范围。'''
     return invoke('read_job_output', {'job_id': job_id, 'cursor': cursor}, auth=auth)

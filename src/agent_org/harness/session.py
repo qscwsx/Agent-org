@@ -20,7 +20,8 @@ from .capabilities.mcp import TOOL_PREFIX, unknown_result
 
 if TYPE_CHECKING:
     from .model.base import ModelAdapter
-    from .capabilities.tools.adapter import ToolAdapter, WorkerToolState
+    from .worker_tools import WorkerTools
+    from .runtime import WorkerRuntime
 
 T = TypeVar('T')
 
@@ -55,7 +56,7 @@ class ConversationSession:
         self.context_binding: ContextBinding | None = None
         self.context_facts: Callable[[], dict[str, object]] | None = None
         self._maintenance_cancel: Event | None = None
-        self._tool_state: WorkerToolState | None = None
+        self._tool_state: WorkerRuntime | None = None
         self._worker_id: str | None = None
         # 新实例只能写空记录。恢复实例必须先核对自己读到的日志尾和检查点版本。
         self._loaded_version: tuple[int, int, int] = (0, 0, 0)
@@ -65,8 +66,8 @@ class ConversationSession:
 
     @classmethod
     def restore(
-        cls, system_prompt: str, output_path: Path, *, adapter: ToolAdapter | None = None,
-        state: WorkerToolState | None = None,
+        cls, system_prompt: str, output_path: Path, *, adapter: WorkerTools | None = None,
+        state: WorkerRuntime | None = None,
     ) -> ConversationSession:
         '''从检查点恢复，可显式关联已核实的沙箱。示例：restore(prompt, path, adapter=adapter, state=state)。'''
         session = cls(system_prompt, output_path)
@@ -114,8 +115,8 @@ class ConversationSession:
         return session
 
     def _select_worker(
-        self, adapter: ToolAdapter, state: WorkerToolState | None,
-    ) -> WorkerToolState:
+        self, adapter: WorkerTools, state: WorkerRuntime | None,
+    ) -> WorkerRuntime:
         """将历史与宿主分配的 Worker 核对，例如恢复报价时拒绝纪要的状态。"""
         selected = adapter.worker_state(state or self._tool_state)
         if self._worker_id is not None and self._worker_id != selected.worker_id:
@@ -125,12 +126,12 @@ class ConversationSession:
         self._worker_id = selected.worker_id
         return selected
 
-    def _sandbox_adapter(self, adapter: ToolAdapter | None) -> WorkerToolState:
+    def _sandbox_adapter(self, adapter: WorkerTools | None) -> WorkerRuntime:
         '''核对可信控制操作的对象。示例：pause() 默认访问本会话上次使用的适配器。'''
         selected = self._select_worker(adapter, None) if adapter else self._tool_state
         return self._require_binding(selected)
 
-    def _require_binding(self, selected: WorkerToolState | None) -> WorkerToolState:
+    def _require_binding(self, selected: WorkerRuntime | None) -> WorkerRuntime:
         """先核实历史身份再声明记录路径；失败的恢复操作不会占用另一 Worker 的记录。"""
         if selected is None or selected.sandbox_tools is None:
             raise SessionStateError('会话尚未绑定沙箱')
@@ -141,15 +142,15 @@ class ConversationSession:
             raise SessionStateError('沙箱绑定属于另一事项')
         return selected
 
-    def pause(self, *, adapter: ToolAdapter | None = None) -> str:
+    def pause(self, *, adapter: WorkerTools | None = None) -> str:
         '''请求用户主动暂停，已启动作业保留在后台。示例：conversation.pause()。'''
         return self._sandbox_adapter(adapter).sandbox_tools.session.pause()
 
-    def resume(self, *, adapter: ToolAdapter | None = None) -> None:
+    def resume(self, *, adapter: WorkerTools | None = None) -> None:
         '''用户主动恢复当前已确认绑定。示例：conversation.resume(adapter=rebound_adapter)。'''
         self._sandbox_adapter(adapter).sandbox_tools.session.resume()
 
-    def interject(self, text: str, *, adapter: ToolAdapter | None = None) -> None:
+    def interject(self, text: str, *, adapter: WorkerTools | None = None) -> None:
         '''保存一条用户提示并解除前台等待。示例：conversation.interject('报价统一按含税口径')。'''
         bound = self._sandbox_adapter(adapter).sandbox_tools
         bound.ledger.enqueue_user(text)
@@ -203,7 +204,7 @@ class ConversationSession:
             self._turn_lock.release()
 
     def _settle_tool_results(
-        self, adapter: WorkerToolState | None = None, *, defer_sandbox: bool = False,
+        self, adapter: WorkerRuntime | None = None, *, defer_sandbox: bool = False,
     ) -> None:
         '''在原生协议要求的位置补齐未配对回执。示例：重启后依据原调用记录，不重放启动。'''
         # 普通工具保留原有中断语义。沙箱工具只能根据可信意图或原作业回执判断。
@@ -282,8 +283,8 @@ class ConversationSession:
         prompt: str | UserMessage,
         *,
         model: ModelAdapter,
-        adapter: ToolAdapter,
-        state: WorkerToolState | None = None,
+        adapter: WorkerTools,
+        state: WorkerRuntime | None = None,
         select_tools: Callable[[int], Collection[str] | None] | None = None,
         cancel_event: Event,
         on_event: Callable[[dict[str, object]], None] | None = None,

@@ -1,6 +1,7 @@
 '''在执行前验证模型参数，并返回字段路径和修正提示。'''
 from collections import defaultdict
-from collections.abc import Collection
+from collections.abc import Collection, Sequence
+from copy import deepcopy
 import json
 
 from jsonschema import Draft7Validator, validators
@@ -47,6 +48,19 @@ def _invalid_arguments(args):
 
 
 RUNTIME_FIELDS = frozenset({'auth', 'worker_id', 'conversation_id', 'run_id', 'batch_id', 'snapshot'})
+
+
+def copy_calls(calls: Sequence[ToolCall]) -> tuple[ToolCall, ...]:
+    """固定一批调用及其关联号，在任何准备或执行前拒绝空号和重复号。"""
+    result = tuple(deepcopy(call) for call in calls)
+    ids: set[str] = set()
+    for call in result:
+        if not isinstance(call, ToolCall) or not isinstance(call.id, str) or not call.id.strip():
+            raise ValueError('Each tool call must have a non-empty ID')
+        if call.id in ids:
+            raise ValueError('Duplicate tool call ID: ' + call.id)
+        ids.add(call.id)
+    return result
 
 
 def validate_call(

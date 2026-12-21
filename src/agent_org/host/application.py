@@ -10,7 +10,7 @@ from threading import Condition, Lock, RLock
 from agent_org.harness import configuration
 from agent_org.harness.capabilities import CapabilityManager
 from agent_org.harness.capabilities.tools import SkillSpec
-from agent_org.harness.capabilities.tools.adapter import ToolAdapter
+from agent_org.harness.worker_tools import WorkerTools
 from agent_org.harness.capabilities.tools.scope import ToolScope
 from agent_org.harness.context.history import HistoryBindings
 from agent_org.harness.runtime import WorkerRuntime
@@ -69,7 +69,7 @@ class Host:
             rollback.pop_all()
 
     @property
-    def tools(self) -> ToolAdapter:
+    def tools(self) -> WorkerTools:
         '''取得本宿主的共享工具适配器。例如会话使用 adapter=host.tools。'''
         return self.capabilities.tools
 

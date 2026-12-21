@@ -20,7 +20,8 @@ from mcp.shared.exceptions import McpError
 from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field
 
 from ... import configuration
-from ..tools.adapter import ToolAdapter, WorkerToolState
+from ...worker_tools import WorkerTools
+from ...runtime import WorkerRuntime
 from ..tools.contracts import ToolSpec
 from . import unknown_result
 from .remote_tools import RemoteTool, describe_remote, remote_spec
@@ -170,10 +171,10 @@ class _Binding:
     '''一个会话内某个服务的连接及已发布定义。示例：binding.apply(catalog) 更新选择。'''
 
     def __init__(
-        self, worker: WorkerToolState, portal: BlockingPortal, config: ServiceSelection,
+        self, worker: WorkerRuntime, portal: BlockingPortal, config: ServiceSelection,
     ) -> None:
         '''在宿主后台事件循环中构造。例如 _Binding(worker, portal, config)。'''
-        self.worker: WorkerToolState = worker
+        self.worker: WorkerRuntime = worker
         self.portal = portal
         self.config = config
         self.changed = asyncio.Event()
@@ -204,7 +205,12 @@ class _Binding:
             if tool.name in self.config.tools and tool.issue is None
         )
         if specs != self.specs:
-            self.worker.replace_tool_set(self.specs, specs)
+            # 只把实际增删或替换的定义交给注册表，未变项无需重做包装和校验。
+            before = {spec.name: spec for spec in self.specs}
+            after = {spec.name: spec for spec in specs}
+            removed = [spec for spec in self.specs if after.get(spec.name) is not spec]
+            added = [spec for spec in specs if before.get(spec.name) is not spec]
+            self.worker.replace_tool_set(removed, added)
         self.catalog, self.specs = catalog, specs
 
     def invoke(self, tool: RemoteTool, args: dict[str, object]) -> dict[str, object]:
@@ -295,9 +301,9 @@ class _Binding:
 class MCPServices:
     '''宿主会话的出站服务管理入口。示例：services = MCPServices(adapter, state=state)，再调用 services.configure(saved)。'''
 
-    def __init__(self, adapter: ToolAdapter, *, state: WorkerToolState) -> None:
+    def __init__(self, adapter: WorkerTools, *, state: WorkerRuntime) -> None:
         '''创建专用事件循环并登记会话清理。示例：MCPServices(adapter, state=state)。'''
-        self._worker: WorkerToolState = adapter.worker_state(state)
+        self._worker: WorkerRuntime = adapter.worker_state(state)
         self._resources = ExitStack()
         self._close_lock = Lock()
         self._worker.attach_mcp(self)

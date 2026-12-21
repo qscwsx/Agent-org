@@ -13,7 +13,8 @@ from agent_org.host import Host
 from agent_org.harness.context.messages import ToolCall
 from agent_org.harness.model.protocol_model import ProtocolModel
 from agent_org.harness.session import ConversationSession, SessionStateError
-from agent_org.harness.capabilities.tools.adapter import ToolAdapter, WorkerToolState
+from agent_org.harness.capabilities.tools.adapter import ToolAdapter
+from agent_org.harness.runtime import WorkerRuntime
 from agent_org.harness.capabilities.tools.batch import BatchInput
 from agent_org.harness.capabilities.tools.contracts import SkillSpec
 from test_sandbox_harness import _Binding
@@ -65,7 +66,7 @@ class SharedToolsTest(TestCase):
         self.assertIs(snapshots[0].functions[0], snapshots[1].functions[0])
         self.assertIs(snapshots[0].functions[0], snapshots[2].functions[0])
         self.assertIs(self.quote.engine, third.engine)
-        self.assertNotIn('write_file', snapshots[0].schemas())
+        self.assertIn('write_file', snapshots[0].schemas())
         self.assertNotIn('state', snapshots[0].schemas()['skill']['properties'])
         with self.assertRaisesRegex(ValueError, 'TOOL_SNAPSHOT_OWNER'):
             self.host.tools.execute_tool_calls([], state=self.notes, snapshot=snapshots[0])
@@ -223,7 +224,7 @@ class SharedToolsTest(TestCase):
         sessions[0].operations['fs.write'] = 'deny'
         barrier = Barrier(2)
 
-        def run(worker: WorkerToolState) -> tuple[dict, dict, dict]:
+        def run(worker: WorkerRuntime) -> tuple[dict, dict, dict]:
             '''让两个 Worker 在相同模型调用号下启动互不相关的批次。'''
             snap = self.host.tools.snapshot(state=worker)
             barrier.wait(timeout=5)
@@ -233,7 +234,8 @@ class SharedToolsTest(TestCase):
                 ToolCall('伪造', 'read_file', {'path': '草案.md', 'auth': '模型输入'}),
             ]
             write, jobs, invalid = self.host.tools.execute_tool_calls(
-                calls, state=worker, snapshot=snap
+                calls, state=worker, snapshot=snap,
+                auth=worker.sandbox_tools.credentials(calls, snap),
             )
             return write.content, jobs.content, invalid.content
 
@@ -257,11 +259,13 @@ class SharedToolsTest(TestCase):
             original.session_id: original, replacement.session_id: replacement,
         }.__getitem__)
         self.quote.attach_sandbox(manager, auth=original.session_id)
+        self.quote.register_tools([echo])
         call = ToolCall('写', 'write_file', {'path': '报价', 'content': '含税'})
         stop = Event()
         snap = self.host.tools.snapshot(state=self.quote)
         with self.host.tools.before_tool_batch(
             [call], state=self.quote, snapshot=snap, cancelled=stop.is_set,
+            auth=original.session_id,
         ) as dispatch:
             stop.set()
             cancelled, = dispatch()
@@ -269,18 +273,24 @@ class SharedToolsTest(TestCase):
         with self.assertRaisesRegex(RuntimeError, 'ALREADY_SETTLED'):
             dispatch()
         self.notes.register_tools([echo])
-        with self.host.tools.before_tool_batch([call], state=self.quote, snapshot=snap) as dispatch:
+        local = ToolCall('同批普通项', 'echo', {'value': '继续执行'})
+        with self.host.tools.before_tool_batch(
+            [call, local], state=self.quote, snapshot=snap, auth={call.id: original.session_id},
+        ) as dispatch:
             original.close()
             self.quote.attach_sandbox(manager, auth=replacement.session_id)
-            rejected, = dispatch()
-            self.assertFalse(rejected.content['success'])
+            rejected, independent = dispatch()
+            self.assertEqual(rejected.content['error']['code'], 'TOOL_REVOKED')
+            self.assertEqual(independent.content, '继续执行')
             other, = self.host.tools.execute_tool_calls(
                 [ToolCall('写', 'echo', {'value': '纪要'})], state=self.notes,
             )
             self.assertEqual(other.content, '纪要')
         self.assertFalse(original.written)
         self.assertFalse(replacement.written)
-        accepted, = self.host.tools.execute_tool_calls([call], state=self.quote)
+        accepted, = self.host.tools.execute_tool_calls(
+            [call], state=self.quote, auth=replacement.session_id,
+        )
         self.assertTrue(accepted.content['success'])
 
     def test_three_protocols(self) -> None:

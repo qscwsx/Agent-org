@@ -1,18 +1,22 @@
-'''管理每个 Worker 独立的工具定义、有效绑定与在途调用。'''
+'''管理每个 Worker 的工具定义、调用资格与在途登记。'''
 
 from __future__ import annotations
 
-from collections.abc import Callable, Collection, Iterator, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager
+from dataclasses import dataclass, field
 from threading import Condition, RLock
 from types import MappingProxyType
 from typing import TYPE_CHECKING, TypeVar
+from uuid import uuid4
 import sys
 
 from ...log import record
-from .batch import BatchHandler, BatchHook
-from .contracts import ToolSpec, tool_spec
+from .adapter import ToolAdapter
+from .batch import BatchHandler, BatchHook, CredentialHook
+from .contracts import SkillSpec, ToolSpec, tool_spec
 from .extensions import ToolExtensions
+from .presentation import tool_instructions
 from .registry import ToolNamespace
 from .schema import function_to_tool
 from .snapshot import ToolSnapshot
@@ -39,6 +43,32 @@ def register_group(
     return registry.register(specs)
 
 
+@dataclass(frozen=True)
+class ToolNotes:
+    """运行时已加载的技能和可见目录。"""
+
+    skills: tuple[SkillSpec, ...]
+    catalog: tuple[tuple[str, str], ...]
+
+
+@dataclass(frozen=True)
+class WorkerSnapshot(ToolSnapshot):
+    """在通用工具定义之外保留本步的登记身份和说明，不持有绑定或凭证。"""
+
+    skills: tuple[SkillSpec, ...]
+    catalog: tuple[tuple[str, str], ...]
+    registrations: Mapping[str, object] = field(repr=False)
+    run_id: str | None
+    step_id: str = field(default_factory=lambda: uuid4().hex)
+
+    def instructions(self, *, strict: bool = False, environment: str = '') -> str:
+        """按发布字段渲染说明。strict 默认关闭，environment 默认为空。
+
+        例如 snapshot.instructions(strict=True) 返回按严格格式渲染的工具示例。
+        """
+        return tool_instructions(self, strict=strict, environment=environment)
+
+
 class ToolScope:
     '''一个有效调用域。例如 scope = host.open_worker('报价').scope，随后传给 snapshot。'''
 
@@ -54,8 +84,8 @@ class ToolScope:
         self.worker_id: str = context.worker_id
         self.max_workers: int = max_workers
         self.extensions: ToolExtensions = ToolExtensions()
-        self.binding: object | None = None
-        self.hooks: tuple[BatchHook, ...] = ()
+        self.owner: object = object()
+        self.hooks: tuple[BatchHook | CredentialHook, ...] = ()
         self.run_id: str | None = None
         self.step_id: str | None = None
         self._prepared_step: str | None = None
@@ -74,40 +104,104 @@ class ToolScope:
         selection: Collection[str] | None = None,
         *,
         publish: bool = True,
-    ) -> ToolSnapshot:
-        '''在同一份后端事实下固定工具与说明。例如 scope.snapshot(['skill'])。'''
-        source = self.context
-        with source.catalog_view() as facts:
+    ) -> WorkerSnapshot:
+        """选取已启用的工具，使用本次注册身份和当前回合生成 Worker 快照。
+
+        selection 默认为全部，传入空集合表示不发布。关键字 publish 默认为 True，
+        回合内会切换步骤。已关闭的作用域拒绝发布。试算示例 scope.snapshot(publish=False)
+        返回候选目录，不占用当前步骤。
+        """
+        with self._lock:
             if self.closed:
                 raise ValueError('WORKER_SCOPE_UNAVAILABLE')
-            functions = source.available_tools(facts)
-            if selection is not None:
-                functions = [f for f in functions if f.__name__ in selection]
             specs = {spec.name: spec for spec in self.registry.specs()}
-            published = tuple(
-                specs[f.__name__].with_function(f) if f.__name__ in specs else tool_spec(f)
-                for f in functions
-            )
-            visible = {spec.name for spec in published}
-            notes = source.describe_tools(facts, visible)
-            snapshot = ToolSnapshot(
-                owner=self,
+            enabled = [
+                specs[fn.__name__].with_function(fn) if fn.__name__ in specs else tool_spec(fn)
+                for fn in self.context.available_tools()
+            ]
+            published = ToolAdapter.select(enabled, selection)
+            notes = self.context.describe_tools()
+            names = {spec.name for spec in published}
+            snapshot = WorkerSnapshot(
+                owner=self.owner,
                 specs=published,
                 skills=notes.skills,
                 catalog=notes.catalog,
-                binding=self.binding,
-                environment=notes.environment,
-                hooks=self.hooks,
-                registrations=MappingProxyType(self.registry.identities(visible)),
+                registrations=MappingProxyType(self.registry.identities(names)),
                 run_id=self.run_id,
             )
             if publish and self.run_id is not None:
                 self.step_id = snapshot.step_id
             return snapshot
 
-    def eligible(self, snapshot: ToolSnapshot, facts: dict[str, object] | None) -> set[str]:
+    def current_step(self, snapshot: WorkerSnapshot) -> bool:
+        """回合内只接受当前步骤，直接调用必须保持在回合外。"""
+        return (
+            self.run_id == snapshot.run_id
+            and (self.run_id is None or self.step_id == snapshot.step_id)
+        )
+
+    @contextmanager
+    def batch(
+        self, snapshot: WorkerSnapshot, nonempty: bool,
+    ) -> Iterator[tuple[BatchHook | CredentialHook, ...]]:
+        """登记在途批次，同一步骤只允许准备一次非空批次，退出后唤醒回收方。
+
+        snapshot 为调用来源，nonempty 指明是否占用本步机会。
+        例如 with scope.batch(snapshot, bool(calls)) as hooks 可取得候选处理器。
+        """
+        with self._lock:
+            if nonempty and self.run_id is not None and self.current_step(snapshot):
+                if self._prepared_step == snapshot.step_id:
+                    raise RuntimeError('TOOL_BATCH_ALREADY_SETTLED')
+                self._prepared_step = snapshot.step_id
+            self._batches += 1
+            hooks = self.hooks
+        try:
+            yield hooks
+        finally:
+            with self._drained:
+                self._batches -= 1
+                self._drained.notify_all()
+
+    @contextmanager
+    def admit(
+        self, snapshot: WorkerSnapshot, name: str, stopped: Callable[[], bool],
+    ) -> Iterator[bool]:
+        """在锁内复核并登记，锁外执行，退出时归还登记。
+
+        snapshot 是原快照，name 是目标名称，stopped 查询取消状态。
+        例如 with scope.admit(snapshot, name, stopped) as ok，仅在 ok 时调用工具。
+        """
+        with self._lock:
+            allowed = not stopped() and name in self._eligible(snapshot)
+            if allowed:
+                self._inflight_tools[name] = self._inflight_tools.get(name, 0) + 1
+        try:
+            yield allowed
+        finally:
+            if allowed:
+                with self._lock:
+                    self._inflight_tools[name] -= 1
+
+    def hook_targets(
+        self, snapshot: WorkerSnapshot, hook: BatchHook | CredentialHook,
+    ) -> set[str]:
+        """在锁内按定义 ID 和当前资格选取处理器的目标，返回值只用于本次准备。"""
+        with self._lock:
+            if hook not in self.hooks:
+                return set()
+            valid = self._eligible(snapshot)
+            return {
+                spec.name for spec in snapshot.specs
+                if spec.id in hook.tool_ids and spec.name in valid
+            }
+
+    def _eligible(self, snapshot: WorkerSnapshot) -> set[str]:
         """在目录锁内按原定义和注册身份复核，依赖失效只向使用它的工具传播。"""
-        current = {fn.__name__: fn for fn in self.context.available_tools(facts)}
+        if self.closed or not self.current_step(snapshot):
+            return set()
+        current = {fn.__name__: fn for fn in self.context.available_tools()}
         identities = self.registry.identities(current.keys())
         valid = {
             spec.name for spec in snapshot.specs
@@ -175,7 +269,10 @@ class ToolScope:
         prepare: BatchHandler,
     ) -> Callable[[], None]:
         """按可信定义 ID 注册处理器。例如 add_batch_hook({'host.echo'}, prepare)。"""
-        hook = BatchHook(frozenset(tool_ids), prepare)
+        return self.install_hook(BatchHook(frozenset(tool_ids), prepare))
+
+    def install_hook(self, hook: BatchHook | CredentialHook) -> Callable[[], None]:
+        """安装可信的 hook 并返回撤销函数。例如 remove = scope.install_hook(hook)。"""
 
         def renew_targets() -> None:
             """准备条件有变，旧调用不能绕过新处理器，也不能借用已撤下的处理器。"""

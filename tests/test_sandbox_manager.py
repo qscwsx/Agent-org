@@ -85,9 +85,12 @@ class ManagerTests(TestCase):
         state.attach_sandbox(self.manager, auth=reader.session_id)
         snapshot = adapter.snapshot(state=state)
         args = {'path': '决定.txt', 'content': '统一含税'}
-        denied, = adapter.execute_tool_calls([ToolCall('原请求', 'write_file', args)], state=state, snapshot=snapshot)
+        denied, = adapter.execute_tool_calls(
+            [ToolCall('原请求', 'write_file', args)], state=state,
+            snapshot=snapshot, auth=reader.session_id,
+        )
         self.assertEqual(denied.content['error']['code'], 'PERMISSION_DENIED')
-        self.assertIn('只读', snapshot.environment)
+        self.assertIn('只读', state.environment_for(snapshot))
         self.assertNotIn(reader.session_id, snapshot.instructions())
         for auth in (None, '', '不存在', other.session_id):
             result = reader.execute('read_file', {'path': '决定.txt'}, '读', auth=auth)
@@ -108,7 +111,9 @@ class ManagerTests(TestCase):
             'PERMISSION_DENIED',
         )
         self.assertFalse((self.root / '决定.txt').exists())
-        written, = adapter.execute_tool_calls([ToolCall('新请求', 'write_file', args)], state=state)
+        written, = adapter.execute_tool_calls(
+            [ToolCall('新请求', 'write_file', args)], state=state, auth=writer.session_id,
+        )
         self.assertEqual(written.content['status'], 'written')
         self.assertEqual((self.root / '决定.txt').read_text(encoding='utf-8'), '统一含税')
         host.close()
@@ -130,7 +135,7 @@ class ManagerTests(TestCase):
         with ThreadPoolExecutor() as pool:
             pending = pool.submit(
                 first.tools.execute_tool_calls, [ToolCall('读取', 'read_file', {'path': '草稿'})],
-                state=first_state,
+                state=first_state, auth=session.session_id,
             )
             self.assertTrue(self.gate.entered.wait(5))
             try:
@@ -160,7 +165,7 @@ class ManagerTests(TestCase):
         state.attach_sandbox(self.manager, auth=session.session_id)
         start, = adapter.execute_tool_calls([ToolCall('启动', 'powershell', {
             'command': 'Start-Sleep -Seconds 15', 'timeout_ms': 20000, 'yield_time_ms': 0,
-        })], state=state)
+        })], state=state, auth=session.session_id)
         args = {'job_id': start.content['job_id'], 'purpose': '核对当前进度'}
         state.extensions.add(PurposeExtension())
 
@@ -172,7 +177,7 @@ class ManagerTests(TestCase):
         with patch.object(self.gate, 'decide', side_effect=decide):
             page, denied = adapter.execute_tool_calls([
                 ToolCall('读输出', 'read_job_output', args), ToolCall('终止', 'cancel_job', args),
-            ], state=state)
+            ], state=state, auth={'读输出': session.session_id, '终止': session.session_id})
         self.assertEqual(page.content['status'], 'running')
         self.assertEqual(denied.content['error']['code'], 'APPROVAL_REJECTED')
         read, cancel = self.gate.requests
@@ -338,12 +343,12 @@ os._exit(0)
             decision = pool.submit(
                 host.tools.execute_tool_calls,
                 [ToolCall('接受采购口径', 'write_file', tax)],
-                state=quote_state,
+                state=quote_state, auth=quotes.session_id,
             )
             self.assertTrue(self.gate.entered.wait(5))
             result, = host.tools.execute_tool_calls([ToolCall(
                 '完成草稿', 'write_file', {'path': '纪要草稿.txt', 'content': '待审核'},
-            )], state=note_state)
+            )], state=note_state, auth=notes.session_id)
             self.assertTrue(result.content['success'])
             self.gate.release.set()
             self.assertTrue(decision.result(timeout=5)[0].content['success'])
@@ -363,6 +368,7 @@ os._exit(0)
             quote.resume()
             confirmed, = recovered.tools.execute_tool_calls(
                 [ToolCall('接受采购口径', 'write_file', tax)], state=restored_quote,
+                auth=quote.session_id,
             )
             self.assertTrue(confirmed.content['success'])
             self.assertEqual(1, len(self.gate.requests))
@@ -372,7 +378,7 @@ os._exit(0)
             note.resume()
             denied, = recovered.tools.execute_tool_calls([ToolCall(
                 '模拟发送', 'write_file', {'path': '模拟已发送.txt', 'content': '发送'},
-            )], state=restored_note)
+            )], state=restored_note, auth=note.session_id)
             self.assertEqual('APPROVAL_REJECTED', denied.content['error']['code'])
             recovered.close_worker(restored_quote)
             self.assertTrue(quote.closed)

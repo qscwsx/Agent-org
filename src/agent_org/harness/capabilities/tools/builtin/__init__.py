@@ -6,7 +6,6 @@ from importlib import import_module
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from agent_org.sandbox.session import TOOL_OPERATIONS
 from ..catalog import manifest_from_document, plugin_documents
 
 if TYPE_CHECKING:
@@ -22,6 +21,7 @@ def register_builtins(catalog: ToolCatalog, *, include_common: bool) -> None:
     例如 register_builtins(catalog, include_common=True) 装配全部内置定义。
     宿主显式提供函数或旧目录时只补充受沙箱约束的定义，仍需 Worker 绑定后才能使用。
     '''
+    from agent_org.sandbox.session import TOOL_OPERATIONS
     from ....sandbox_tools import bind_sandbox_tool
 
     for row in plugin_documents(MANIFEST):

@@ -1,10 +1,11 @@
 '''读取当前 Worker 已保存的截图，返回模型可用的图片引用。'''
 
+from functools import partial
 from typing import Annotated
 
 from agent_org.harness.model.browser_paths import resolve_screenshot_reference
 from agent_org.harness.model.image_base64 import read_image
-from agent_org.harness.capabilities.tools.adapter import WorkerToolState
+from agent_org.harness.runtime import WorkerRuntime
 from agent_org.harness.capabilities.tools.contracts import worker_tool
 
 
@@ -16,7 +17,8 @@ def view_image(
         "minLength": 1,
     }],
     *,
-    state: WorkerToolState,
+    state: WorkerRuntime,
+    auth: str | None,
 ) -> dict[str, object]:
     '''查看本次运行的 PNG/JPEG 截图，成功时将图片随下一次请求交给支持图像输入的模型。'''
     if state.context_directory is None:
@@ -30,8 +32,8 @@ def view_image(
         return {"success": False, "error": {"code": "INVALID_IMAGE_PATH"}}
     try:
         bound = state.sandbox_tools
-        read_image(local_path, allowed_directory=directory,
-                   reader=bound.read_screenshot if bound is not None else None)
+        reader = partial(bound.read_screenshot, auth=auth) if bound is not None else None
+        read_image(local_path, allowed_directory=directory, reader=reader)
     except FileNotFoundError:
         return {"success": False, "error": {"code": "IMAGE_NOT_FOUND"}}
     except PermissionError:

@@ -12,7 +12,7 @@ def write_stdin(
     interaction_id: InteractionNumber = None,
     *,
     invoke: Invoke,
-    auth: str,
+    auth: str | None,
 ) -> Reply:
     '''向仍在运行的作业写入一次输入。可限定明确交互编号。提交结果待确认时请先核对作业状态。'''
     return invoke('write_stdin', {

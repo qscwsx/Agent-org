@@ -33,8 +33,9 @@ from ..model.base import ModelAdapter
 from ..model import stream_policy
 from ..model.stream_policy import IncompleteModelResponse, StreamRetriesExhausted
 from ..model.context_usage import usage_snapshot, ContextWindowFull
-from ..capabilities.tools.adapter import ToolAdapter, WorkerToolState
-from ..capabilities.tools.dispatcher import diagnostic_arguments
+from ..worker_tools import WorkerTools
+from ..runtime import WorkerRuntime
+from ..log.tool_arguments import diagnostic_arguments
 from .lifecycle import AgentLifecycle, lifecycle_scope
 
 
@@ -73,10 +74,10 @@ class AgentLoop:
         self,
         model: ModelAdapter,
         system_prompt: str,
-        tool_adapter: ToolAdapter,
+        tool_adapter: WorkerTools,
         output_directory: str | Path = OUTPUT_DIRECTORY,
         *,
-        state: WorkerToolState,
+        state: WorkerRuntime,
         select_tools: Callable[[int], Collection[str] | None] | None = None,
         on_event: Callable[[dict], None] | None = None,
         console_output: bool = True,
@@ -201,7 +202,7 @@ class AgentLoop:
         sandbox = getattr(self.tool_state, 'sandbox_tools', None)
         bind_reader = getattr(self.model, 'bind_screenshot_reader', None)
         if bind_reader is not None:
-            bind_reader(sandbox.read_screenshot if sandbox is not None else None)
+            bind_reader(sandbox.model_screenshot if sandbox is not None else None)
 
         bind_attachments = getattr(self.model, 'bind_attachment_directory', None)
         if bind_attachments is not None:
@@ -245,7 +246,9 @@ class AgentLoop:
                 self.model.bind_tools(tool_snapshot.functions)
             self.lifecycle.before_request(history, self.output_path, self.model)
             strict = bool(getattr(self.model, 'strict_tools', False))
-            instructions = tool_snapshot.instructions(strict=strict)
+            instructions = tool_snapshot.instructions(
+                strict=strict, environment=self.tool_state.environment_for(tool_snapshot),
+            )
             # 只更新本轮请求视图；每次从基础提示重新组装，不累积旧插件说明。
             for message in history:
                 if isinstance(message, SystemMessage):
@@ -547,12 +550,14 @@ class AgentLoop:
                     'tool_start', id=call.id, name=call.name,
                     arguments=diagnostic_arguments(call), purpose=purpose,
                 )
+            credentials = sandbox.credentials(calls, tool_snapshot) if sandbox is not None else None
             invalid_ids: set[str] = set()
             token = strict_tool_examples.set(strict)
             try:
                 with self.tool_adapter.before_tool_batch(
                     calls, state=self.tool_state, snapshot=tool_snapshot,
                     cancelled=self._is_cancelled, invalid_ids=invalid_ids,
+                    auth=credentials,
                 ) as dispatch:
                     tool_messages = dispatch()
             finally:

@@ -4,7 +4,7 @@ Agent-org 作为 MCP 客户端，通过 stdio 或 Streamable HTTP 连接第三�
 
 ## 初始化和连接归属
 
-1. [Host](../../src/agent_org/host/application.py) 创建共享能力目录和适配器。`state = host.open_worker("报价")` 建立独立的 `WorkerRuntime`，此时尚未连接 MCP。
+1. [Host](../../src/agent_org/host/application.py) 创建共享能力目录和 Worker 工具入口。`state = host.open_worker("报价")` 建立独立的 `WorkerRuntime`，此时尚未连接 MCP。
 2. [能力管理器](../../src/agent_org/harness/capabilities/manager.py) 的 `services = host.capabilities.open_mcp(state)` 创建一个[MCPServices](../../src/agent_org/harness/capabilities/mcp/client.py)。`host.tools.worker_state(state)` 核对归属，跨宿主传入状态会抛出 `WORKER_SCOPE_MISMATCH`。[WorkerRuntime](../../src/agent_org/harness/runtime.py) 通过 `attach_mcp` 限制同时只能挂载一个管理器，重复挂载会抛出 `MCP_SERVICE_SCOPE_UNAVAILABLE`。
 3. 管理器通过 AnyIO 的 `BlockingPortal` 运行后台事件循环，向 Worker 登记中断与清理回调。每个启用的服务由一个 `_Binding` 管理连接、工具目录和在途请求。同一异步任务进入和退出传输及 SDK 会话，宿主通过同步 Python 接口管理服务。
 4. `state.interrupt_calls()` 通知管理器取消在途请求，保留连接供后续调用。`host.close_worker(state)` 先停止新调用并等待回合和批次结束，再清理管理器。也可用 `services.close()` 单独停止该 Worker 的全部 MCP 服务，释放后台资源并 `detach_mcp`。其他 Worker 的同名服务使用各自的连接。
@@ -50,7 +50,7 @@ Agent-org 作为 MCP 客户端，通过 stdio 或 Streamable HTTP 连接第三�
 
 ### 用隔离报价服务接入 Worker
 
-从项目根目录运行，先按 [Harness 依赖](../../src/agent_org/harness/requirements.txt) 准备 Python 环境并将 `src` 加入 `PYTHONPATH`。示例只启动[本地报价夹具](../../tests/fixtures/mcp_quotes.py)，直接通过共享适配器调用，无需模型或真实服务。
+从项目根目录运行，先按 [Harness 依赖](../../src/agent_org/harness/requirements.txt) 准备 Python 环境并将 `src` 加入 `PYTHONPATH`。示例只启动[本地报价夹具](../../tests/fixtures/mcp_quotes.py)，直接通过宿主工具入口调用，无需模型或真实服务。
 
 ```python
 from pathlib import Path
@@ -111,14 +111,14 @@ with Host(sandbox_directory=None) as host:
 - 输入 Schema 先经 Draft 7 检查。顶层必须明确为 `object` 且不含顶层 `anyOf`。支持嵌套字段、数组、枚举、必填项、额外属性规则、数值和长度等约束。客户端展开 `#/$defs/名称` 和 `#/definitions/名称` 形式的本地非递归类型引用。不支持的关键字、外部引用、循环或缺失的引用会产生 `issue`。
 - 顶层 `properties` 或 `required` 中的 `purpose` 与用途扩展冲突。顶层 `properties` 也不能声明 `auth`、`worker_id`、`conversation_id`、`run_id`、`batch_id` 或 `snapshot`。调用时这些宿主保留字段同样会被拒绝。
 
-`_Binding.apply` 选出已勾选且无问题的目录项，生成带显式 Schema 的同步代理 `ToolSpec`，并通过 `state.replace_tool_set(old, new)` 原子更新本 Worker 的私有定义。[ToolScope](../../src/agent_org/harness/capabilities/tools/scope.py)沿用 `state.restrict_tools(...)` 按公开名收紧的范围和包装规则。重新配置服务不能恢复被排除的工具。[注册表](../../src/agent_org/harness/capabilities/tools/registry.py)还会检查与其他来源的名称及工具 ID 冲突，替换失败时回滚该次注册表改动。
+`_Binding.apply` 选出已勾选且无问题的目录项，生成带显式 Schema 的同步代理 `ToolSpec`，并通过 `state.replace_tool_set(removed, added)` 仅提交增删及发生替换的定义，原子更新本 Worker 的私有定义。[ToolScope](../../src/agent_org/harness/capabilities/tools/scope.py)沿用 `state.restrict_tools(...)` 按公开名收紧的范围和包装规则。重新配置服务不能恢复被排除的工具。[注册表](../../src/agent_org/harness/capabilities/tools/registry.py)还会检查与其他来源的名称及工具 ID 冲突，替换失败时回滚该次注册表改动。
 
 ## 目录刷新和调用准入
 
 - **服务端通知。** 收到 `ToolListChangedNotification` 后，连接任务撤下本服务旧工具，重新读完所有页再发布。读目录期间再次收到通知就丢弃这次结果并重读。刷新期间连接可以仍显示 `connected`，目录暂时为空。新出现的工具只有原名已经在选择中且符合授权才会发布。
 - **宿主改选。** 同一连接只改勾选时，只增删发生变化的条目。保留项沿用原代理、包装及注册身份，旧快照仍能调用它们。取消后重新勾选的工具须取得新快照。重复提交相同选择不会重新建连。取消勾选不会追溯撤销已发出的远端操作。
-- **模型请求。** [AgentLoop](../../src/agent_org/harness/agent_loop/loop.py) 初始化时补装 `PurposeExtension` 并冻结扩展，每个模型步骤重新获取[工具快照](../../src/agent_org/harness/capabilities/tools/snapshot.py)。模型调用 MCP 工具须提供含非空白字符的字符串 `purpose`。直接使用宿主适配器时，是否要求该字段取决于快照实际安装的扩展。
-- **执行。** [适配器](../../src/agent_org/harness/capabilities/tools/adapter.py)按本步[Schema](../../src/agent_org/harness/capabilities/tools/schema.py)校验参数，[分派器](../../src/agent_org/harness/capabilities/tools/dispatcher.py)复核步骤、绑定及当前函数。[输入扩展](../../src/agent_org/harness/capabilities/tools/extensions.py)取走 `purpose`。客户端在发送前再检查 Worker、会话、目录变化标志、原名选择和目录项身份。示例中的实际调用为 `session.call_tool("read", {"currency": "CNY"})`。
+- **模型请求。** [AgentLoop](../../src/agent_org/harness/agent_loop/loop.py) 初始化时补装 `PurposeExtension` 并冻结扩展，每个模型步骤重新获取[工具快照](../../src/agent_org/harness/capabilities/tools/snapshot.py)。模型调用 MCP 工具须提供含非空白字符的字符串 `purpose`。直接使用宿主入口时，是否要求该字段取决于快照实际安装的扩展。
+- **执行。** [工具定义](../../src/agent_org/harness/capabilities/tools/contracts.py)按本步[Schema](../../src/agent_org/harness/capabilities/tools/schema.py)校验参数，[作用域](../../src/agent_org/harness/capabilities/tools/scope.py)复核步骤、注册身份及当前函数。[输入扩展](../../src/agent_org/harness/capabilities/tools/extensions.py)取走 `purpose`。客户端在发送前再检查 Worker、会话、目录变化标志、原名选择和目录项身份。示例中的实际调用为 `session.call_tool("read", {"currency": "CNY"})`。
 
 ## 故障处理与恢复
 
