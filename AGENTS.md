@@ -8,7 +8,7 @@ Agent-org 面向多任务协作。当前 Host 在同一进程内创建和回收 
 
 ## 文档规范
 
-新增、修改、迁移或审查项目文档前，必须阅读并遵守[文档管理规范](documents/AGENTS.md)。
+新增、修改、重构、迁移或审查项目文档前，必须阅读并遵守[文档管理规范](documents/AGENTS.md)。日常文档工作使用 [`doc-writing`](.agents/skills/doc-writing/SKILL.md) Skill。
 
 ## 开发入口
 
