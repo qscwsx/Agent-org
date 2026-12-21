@@ -13,8 +13,8 @@ Agent-org 面向多任务协作。当前 Host 在同一进程内创建和回收 
 ## 开发入口
 
 - 从项目根目录将 `src` 加入 `PYTHONPATH` 后运行 `python -m agent_org`。[Host](src/agent_org/host/application.py) 统一启动能力管理器、沙箱和 Router，按需创建和回收 Worker。工具调用使用 `host.tools`。参见[宿主启动与生命周期](documents/现有架构_宿主启动与生命周期.md)。
-- 项目文档统一存放在根目录的 [documents/](documents/)，包括需求、设计、接入方案、开发文档和工具使用说明。从[文档导航](documents/README.md)查找当前实现和对应设计。引用文档时使用指向该目录的相对路径。
-- 修改用户可见行为时，先找到对应的需求和验收场景，再确定改动属于 Router、宿主还是 Worker。本机需求与待实现方案见[基础用户需求](documents/需求与验收_基础用户需求.md)和[多任务协作与项目管理](documents/待实现架构_多任务协作与项目管理.md)。
+- 从[文档导航](documents/README.md)查找需求、现行架构、接入方案和开发说明。从[设计记录](.agents/notes/README.md)查找提案、决定和取舍。仓库内引用使用相对 Markdown 链接。
+- 修改用户可见行为时，先找到对应的需求和验收场景，再确定改动属于 Router、宿主还是 Worker。基础用户需求和多任务协作方案的位置见[本地需求与设计](documents/README.md#本地需求与设计)。
 - Python Worker 的执行与恢复代码位于 `src/agent_org/harness/`。[ConversationSession](src/agent_org/harness/session.py) 管理单个 Worker 的回合与恢复，[AgentLoop](src/agent_org/harness/agent_loop/loop.py) 驱动该回合内的模型和工具调用。
 
 ### 工具说明与验证
@@ -45,7 +45,7 @@ Agent-org 面向多任务协作。当前 Host 在同一进程内创建和回收 
 
 ## 架构讨论与设计记录
 
-- 讨论涉及长期维护的架构、模块职责、关键接口及设计决定时，先查阅相关现行文档和 `.agents/notes/` 中的相关记录，使用 `architecture-discussion` Skill；尚无设计记录时以现有代码和权威文档为依据，不凭空补写历史。
-- 区分当前实现、用户已确认的设计决定、待实施方案和备选建议。未经确认不得扩大本次设计范围或改变既有决定。
-- 需要创建、更新、实施核对或归档设计记录时，使用 `manage-agent-notes` Skill，并遵守 `documents/AGENTS.md` 及已建立的 `.agents/notes/` 维护规范。
+- 讨论架构、模块职责或关键接口时，使用 `architecture-discussion` Skill，先查阅相关现行文档和设计记录。没有记录时以代码和权威文档为依据，不凭空补写历史。
+- 区分当前实现、已确认的决定、提案和备选建议。用户明确确认有长期价值的阶段性结论后，主动创建或更新对应记录。未经授权不得实施方案、扩大范围、改变既有决定或公开私有资料。
+- 创建、更新、核对或归档记录时，使用 [`manage-agent-notes`](.agents/skills/manage-agent-notes/SKILL.md) Skill，遵守[设计记录维护规则](.agents/notes/AGENTS.md)。删除已有记录须经用户明确同意。
 - 按实际实现及验证结果，在同一次变更中同步更新受影响的现行架构和子系统文档。尚未实施的设计不得写成当前行为。
