@@ -71,14 +71,12 @@ def dispatch_batch(
             return ToolMessage(call.id, '工具格式错误')
         failure = failures[call.id]
         with state.context.catalog_view() as facts:
-            current = {f.__name__: f for f in state.context.available_tools(facts)}
             if failure is None:
                 # 此时只复核仍可调用。原快照上的参数检查已经在进入钩子之前完成。
                 if (
                     stopped()
                     or not current_step()
-                    or snapshot.binding is not state.binding
-                    or current.get(call.name) is not registry.get(call.name)
+                    or call.name not in state.eligible(snapshot, facts)
                 ):
                     return ToolMessage(
                         call.id,

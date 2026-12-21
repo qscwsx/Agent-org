@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from copy import deepcopy
 from dataclasses import dataclass, field
 from uuid import uuid4
@@ -35,7 +35,7 @@ class ToolSnapshot:
     binding: object | None = field(default=None, repr=False, compare=False)
 
     step_id: str = field(default_factory=lambda: uuid4().hex)
-    revision: int = 0
+    registrations: Mapping[str, object] = field(default_factory=dict, repr=False)
     run_id: str | None = None
     hooks: tuple[BatchHook, ...] = field(default=(), repr=False)
 

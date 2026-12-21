@@ -6,7 +6,7 @@ from collections.abc import Callable, Collection, Sequence
 from .contracts import ToolSpec, tool_spec, transform_tool
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class _Entry:
     """保留定义所有者和本次注册身份，宿主包装不改变撤销句柄。"""
 
@@ -37,6 +37,20 @@ class ToolNamespace:
                 entry.spec for name, entry in entries.items()
                 if self._permitted is None or name in self._permitted
             )
+
+    def identities(self, names: Collection[str]) -> dict[str, object]:
+        """取得本次发布的登记对象，重复注册同一函数也会生成新对象。"""
+        with self._lock:
+            entries = {**self._common, **self._entries}
+            return {name: entries[name] for name in names if name in entries}
+
+    def renew(self, names: Collection[str]) -> None:
+        """轮换受影响的发布身份，保留原注册者的撤销凭据。"""
+        with self._lock:
+            for name in names:
+                entry = self._entries.get(name, self._common.get(name))
+                if entry is not None:
+                    self._entries[name] = replace(entry)
 
     def register(self, values: Sequence[ToolSpec | Callable]) -> Callable[[], None]:
         """原子注册一组工具，返回按注册身份撤销的句柄。例如 remove = scope.register([echo])。"""
@@ -75,12 +89,19 @@ class ToolNamespace:
             original = self._entries
             self._entries = original.copy()
             try:
+                # 同一远端目录只调整选择时，保留仍由同一对象拥有的条目和包装。
+                retained: set[str] = set()
+                replacements = {spec.name: spec for spec in current}
                 for spec in previous:
                     entry = self._entries.get(spec.name)
                     if entry is not None and entry.owner is spec:
-                        del self._entries[spec.name]
-                self.register(current)
-                for spec in current:
+                        if replacements.get(spec.name) is spec:
+                            retained.add(spec.name)
+                        else:
+                            del self._entries[spec.name]
+                added = [spec for spec in current if spec.name not in retained]
+                self.register(added)
+                for spec in added:
                     for transform in transforms:
                         entry = self._entries[spec.name]
                         self._entries[spec.name] = entry.transformed(transform)

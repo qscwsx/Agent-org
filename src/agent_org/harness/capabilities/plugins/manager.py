@@ -280,8 +280,8 @@ class PluginBindings:
                 scope.disabled = previous
                 self._plugin_enabled = previous_plugins
                 raise
-            if previous != disabled or previous_plugins != self._plugin_enabled:
-                scope.revision += 1
+            # 只有提交成功才换代，先禁用再启用也不能恢复旧请求。
+            scope.registry.renew(previous ^ disabled)
             self._legacy_enabled = legacy
 
     def configure_tools(self, enabled: Mapping[str, bool]) -> None:

@@ -17,9 +17,15 @@ Status: proposed
 
 调用方的运行环境负责工具启停、取消及快照有效性检查。工具已发布不代表沙箱允许执行。沿用[后端独立鉴权](../../implemented/architecture/2026-12-07-sandbox-authorization.md)，沙箱凭证不得进入模型上下文、日志或无关工具的参数。
 
+## 逐工具复核
+
+采用 DSH 按定义和注册身份逐项复核的做法。参照 `deepseek-ai/deepseek-harness` 的 [fcc0ad4](https://github.com/deepseek-ai/deepseek-harness/blob/fcc0ad462172522aaf5c93a7b2e01f6b9f0b0159/packages/core/tools/src/index.ts#L264-L297)，同名重挂即使复用函数也不接管旧请求。整份快照失效会误拒无关工具，只按最新名称派发又可能调用替换后的实现。
+
+[作用域](../../../../src/agent_org/harness/capabilities/tools/scope.py)已逐项复核登记对象、函数和依赖，回合和步骤仍独立核对。[目录回归](../../../../tests/test_tool_scope.py)覆盖重挂和间接依赖，[MCP 回归](../../../../tests/test_mcp_client.py)覆盖保留勾选项的旧调用。
+
 ## 现有实现与迁移范围
 
-- [共享适配器与批次钩子](../../implemented/architecture/2026-12-11-shared-tool-adapter.md)已支持宿主直接调用。[适配器](../../../../src/agent_org/harness/capabilities/tools/adapter.py)仍从 `ToolScope.context` 取回 `WorkerRuntime`，[派发器](../../../../src/agent_org/harness/capabilities/tools/dispatcher.py)还直接复核绑定并登记在途调用。迁移时保留调用隔离和撤权保障，具体工具的参数规则见[校验与纠错提案](2026-12-16-tool-argument-validation.md)。
+- [共享适配器与批次钩子](../../implemented/architecture/2026-12-11-shared-tool-adapter.md)已支持宿主直接调用。[适配器](../../../../src/agent_org/harness/capabilities/tools/adapter.py)仍从 `ToolScope.context` 取回 `WorkerRuntime`，[派发器](../../../../src/agent_org/harness/capabilities/tools/dispatcher.py)仍直接操作作用域并登记在途调用。迁移时保留调用隔离和撤权保障，具体工具的参数规则见[校验与纠错提案](2026-12-16-tool-argument-validation.md)。
 - [沙箱接入层](../../../../src/agent_org/harness/sandbox_tools.py)在调用时从原绑定提取凭证，批次准备还使用挂载时保存的凭证固定写入条件。两处都要遵守同一次调用的凭证约束，避免准备阶段借用其他权限。
 
 ## 已确定的工具发现规则

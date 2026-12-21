@@ -119,10 +119,75 @@ class ToolScopeTest(TestCase):
                 self.worker.configure_plugins({'builtin.view_image': False})
             self.assertIn('view_image', self.worker.validate_catalog().schemas())
             self.assertEqual(old.step_id, self.scope.step_id)
-            self.assertEqual(old.revision, self.scope.revision)
+            self.assertEqual(old.registrations, self.worker.validate_catalog().registrations)
             call = ToolCall('原调用', 'echo', {'value': '保留'})
             (result,) = self.host.tools.execute_tool_calls([call], scope=self.scope, snapshot=old)
             self.assertEqual(result.content, '保留')
+
+    def test_independent_calls_survive_registration_changes(self) -> None:
+        """同一函数重挂后拒绝旧请求及其间接依赖，独立调用仍可执行。"""
+        def source() -> str:
+            """提供数据源。"""
+            return 'source'
+
+        def subtotal() -> int:
+            """模拟依赖数据源的小计。"""
+            return 1
+
+        def total() -> int:
+            """模拟依赖小计的总计。"""
+            return 2
+
+        remove = self.worker.register_tools([source])
+        self.worker.register_tools([
+            ToolSpec('host.subtotal', subtotal, requires_tools=('source',)),
+            ToolSpec('host.total', total, requires_tools=('subtotal',)),
+            echo,
+        ])
+        calls = [
+            ToolCall('1', 'source', {}),
+            ToolCall('2', 'total', {}),
+            ToolCall('3', 'echo', {'value': '不变'}),
+        ]
+        tools = self.host.tools
+        with self.worker.turn(lambda: None):
+            snap = tools.snapshot(scope=self.scope)
+            with tools.before_tool_batch(calls, scope=self.scope, snapshot=snap) as dispatch:
+                remove()
+                self.worker.register_tools([source])
+                first, dependent, other = dispatch()
+            for message in (first, dependent):
+                self.assertEqual(message.content['error']['code'], 'TOOL_REVOKED')
+            self.assertEqual(other.content, '不变')
+            fresh = tools.snapshot(scope=self.scope)
+            result = tools.execute_tool_calls(calls, scope=self.scope, snapshot=fresh)
+            self.assertEqual([message.content for message in result], ['source', 2, '不变'])
+
+    def test_retained_entry_and_unrelated_hook(self) -> None:
+        """切换远端选择、移除无关钩子及禁用其他工具均不撤销保留项。"""
+        def extra() -> int:
+            """独立工具。"""
+            return 1
+
+        @contextmanager
+        def prepare(batch: BatchInput) -> Iterator[None]:
+            """卸载的处理器不应执行。"""
+            self.fail('过期的处理器不应进入准备')
+            yield None
+
+        retained = ToolSpec('remote.echo', echo)
+        removed = ToolSpec('remote.extra', extra)
+        self.worker.replace_tool_set([], [removed, retained])
+        detach = self.worker.add_batch_hook({'remote.extra'}, prepare)
+        tools = self.host.tools
+        snap = tools.snapshot(scope=self.scope)
+        detach()
+        self.worker.replace_tool_set([removed, retained], [retained])
+        self.worker.configure_plugins({'builtin.view_image': False})
+        calls = [ToolCall('1', 'extra', {}), ToolCall('2', 'echo', {'value': '保留'})]
+        first, second = tools.execute_tool_calls(calls, scope=self.scope, snapshot=snap)
+        self.assertEqual(first.content['error']['code'], 'TOOL_REVOKED')
+        self.assertEqual(second.content, '保留')
 
     def test_plugin_session(self) -> None:
         '''插件会话负责装配和撤销。示例，卸载后已发出的快照不能调用已卸载的函数。'''

@@ -49,7 +49,7 @@
 | `host.tools.snapshot(state=state, selection=names)` | 仅在本步选择可见工具。回合中发布新快照会切换当前步骤。 |
 | `state.validate_catalog()` | 试算目录、依赖和说明，保留已发出的模型步骤。配置开关时试算失败会回滚。 |
 
-配置时先检查成员完整性并试算目录和说明。插件开关或禁用集合变化时推进作用域版本。配置停用会调用相关的 `before_disable`，已准入调用可以结算。显式卸载或收紧范围还会检查在途调用，繁忙时可能报 `PLUGIN_BUSY`。长期范围须保留常驻成员的完整性，单步选择可以只发布部分成员。`selection=None` 选取全部可用工具，空集合不发布工具。
+配置时先检查成员完整性并试算目录和说明。配置提交后，仅为启用状态改变的工具更新调用资格。配置停用会调用相关的 `before_disable`，已准入调用可以结算。显式卸载或收紧范围还会检查在途调用，繁忙时可能报 `PLUGIN_BUSY`。长期范围须保留常驻成员的完整性，单步选择可以只发布部分成员。`selection=None` 选取全部可用工具，空集合不发布工具。
 
 停用 `builtin.skills` 只关闭模型的技能加载入口，目录仍可出现在提示词中，已激活的配套工具也不会因此撤销。开关本身不激活 Skill。宿主可用 `state.on_skill_read('tax')` 预加载仍获准的技能。[插件选择](../../src/agent_org/harness/capabilities/plugins/manager.py) · [作用域用例](../../tests/test_tool_scope.py)
 

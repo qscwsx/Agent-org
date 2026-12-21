@@ -18,17 +18,17 @@
 | --- | --- | --- |
 | 未发布的工具名、非法参数、缺少要求的 `purpose` | `validate_call()` 给出 `UNKNOWN_TOOL`、`INVALID_TOOL_ARGUMENTS`、`INVALID_TOOL_PURPOSE` 等错误和 `issues` | 是 |
 | 钩子准备抛出异常 | 受影响项返回 `BATCH_PREPARATION_FAILED`，状态为 `not_started` | 否 |
-| 派发开始时已取消，或准入时发现版本、绑定或函数已失效 | `TASK_CANCELLED` 或 `TOOL_REVOKED` | 否 |
+| 派发开始时已取消，或准入时发现注册、绑定或函数已失效 | `TASK_CANCELLED` 或 `TOOL_REVOKED` | 否 |
 | 沙箱拒绝操作或审批未通过 | 后端返回 `PERMISSION_DENIED` 或 `APPROVAL_REJECTED` 等结果 | 否 |
 | 业务函数抛出超时或一般异常 | `TOOL_TIMEOUT` 或 `TOOL_EXECUTION_ERROR`，`outcome` 为 `unknown`。日志写入异常单独抛出 | 否 |
 
 ## 快照与调用资格
 
-[`ToolScope.snapshot()`](../../src/agent_org/harness/capabilities/tools/scope.py)固定作用域、回合、步骤、版本、工具定义、钩子、绑定和说明数据。适配器检查宿主名册中的运行时对象、作用域及适配器身份。Worker ID 相同也不能取代对象归属，核对失败报 `WORKER_SCOPE_MISMATCH`。模型回合内发布快照会切换 `step_id`，`state.validate_catalog()` 只试算目录，不替换模型步骤。
+[`ToolScope.snapshot()`](../../src/agent_org/harness/capabilities/tools/scope.py)固定作用域、回合、步骤、注册身份、工具定义、钩子、绑定和说明数据。适配器检查宿主名册中的运行时对象、作用域及适配器身份。Worker ID 相同也不能取代对象归属，核对失败报 `WORKER_SCOPE_MISMATCH`。模型回合内发布快照会切换 `step_id`，`state.validate_catalog()` 只试算目录，不替换模型步骤。
 
 [`ToolSnapshot`](../../src/agent_org/harness/capabilities/tools/snapshot.py) 检查保留字段冲突和 `ToolSpec.requires_tools`。本步缺少依赖时抛出 `TOOL_DEPENDENCY_MISSING`。`model_tools()` 交付发布定义的深拷贝，`schemas()` 返回从同一份参数生成的[校验视图](../../src/agent_org/harness/capabilities/tools/schema.py)，包括扩展元数据和操作分支的条件约束。支持 `bind_snapshot` 的模型接收冻结定义，否则循环调用 `bind_tools(snapshot.functions)`。每步按本步字段渲染示例并替换系统消息中的动态说明。
 
-撤销、收紧范围、增删钩子、替换已有工具组或变更生效配置会推进作用域的 `revision`。单纯新增私有工具不会改写已发布的集合。回合内同一步骤只能准备一次非空批次，回合外的直接调用不按步骤 ID 去重。
+准备和执行前按工具名核对原注册身份、函数和依赖。撤销后重新登记相同函数、停用再启用或更换批次钩子都会使受影响工具的旧调用失效。依赖失效会传给依赖它的工具，独立项仍可执行。新增项只在新快照中可见。回合内同一步骤只能准备一次非空批次，回合外的直接调用不按步骤 ID 去重。
 
 ## 参数校验与纠错
 
@@ -40,8 +40,8 @@
 
 ## 批次准备与派发
 
-1. [适配器](../../src/agent_org/harness/capabilities/tools/adapter.py)复核取消、版本、回合、步骤和钩子，依注册顺序进入[匹配的处理器](tool-usage.md#宿主批次前置处理器)。每个注册项每批最多准备一次。准备失败只阻止依赖该处理器的调用，其他合法调用仍可执行。`dispatch()` 只能在该上下文内使用一次，过期或重复使用会抛出 `TOOL_BATCH_ALREADY_SETTLED`。
-2. [派发器](../../src/agent_org/harness/capabilities/tools/dispatcher.py)检查名称、参数对象和取消状态。对通过准备的调用，在作用域锁内复核版本、回合、步骤、原绑定和函数身份，按工具名登记在途调用，锁外执行业务，结束时解除登记。默认只并发执行连续的 `parallel_safe` 工具，分段调度时控制调用可使用独立线程池。`parallel=False` 串行，`True` 放宽并发限制但保留调度屏障。[沙箱回合名额](background-jobs.md#执行名额与等待)单独计算。
+1. [适配器](../../src/agent_org/harness/capabilities/tools/adapter.py)复核取消、注册身份、回合、步骤和钩子，依注册顺序进入[匹配的处理器](tool-usage.md#宿主批次前置处理器)。每个注册项每批最多准备一次。准备失败只阻止依赖该处理器的调用，其他合法调用仍可执行。`dispatch()` 只能在该上下文内使用一次，过期或重复使用会抛出 `TOOL_BATCH_ALREADY_SETTLED`。
+2. [派发器](../../src/agent_org/harness/capabilities/tools/dispatcher.py)检查名称、参数对象和取消状态。对通过准备的调用，在作用域锁内复核注册身份、回合、步骤、原绑定和函数身份，按工具名登记在途调用，锁外执行业务，结束时解除登记。默认只并发执行连续的 `parallel_safe` 工具，分段调度时控制调用可使用独立线程池。`parallel=False` 串行，`True` 放宽并发限制但保留调度屏障。[沙箱回合名额](background-jobs.md#执行名额与等待)单独计算。
 3. [扩展](../../src/agent_org/harness/capabilities/tools/extensions.py)按注册顺序执行。输入扩展复查字段的适用性、必填性和值，再从业务参数中取出该字段。拒绝回调须保留原 ID 和失败状态。未装用途扩展的直接调用若传入非字典参数，派发器保留兼容反馈“工具格式错误”。
 4. 派发器按需重组操作参数，调用 `runtime_invoke` 或直接执行函数，深拷贝结果并按可信定义标记执行能力。逐项资源和批次资源各自逆序退出。清理异常会保留已有结果，关闭受影响的作用域，在 [Worker 收尾时](host.md#关闭失败与重试)报告。
 5. [模型循环](../../src/agent_org/harness/agent_loop/loop.py)分离 `file_changes` 交给事件，按原 ID 保存回执，再向观察者交付副本。[诊断日志](../../src/agent_org/harness/log/recorder.py)与会话历史分开，诊断参数遮蔽 `write_stdin` 的输入正文及其他工具的 `auth` 字段。缺失回执按[会话恢复规则](worker.md#补齐缺失的工具回执)处理。

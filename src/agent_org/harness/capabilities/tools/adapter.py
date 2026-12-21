@@ -130,8 +130,7 @@ class ToolAdapter:
         def current_step() -> bool:
             """直接宿主批次和模型步骤各自固定所属代次，旧回合结束后停止准入。"""
             return (
-                active.revision == snapshot.revision
-                and active.run_id == snapshot.run_id
+                active.run_id == snapshot.run_id
                 and (active.run_id is None or active.step_id == snapshot.step_id)
             )
 
@@ -150,16 +149,18 @@ class ToolAdapter:
                     if stopped():
                         break
                     with active.context.catalog_view() as facts:
-                        if not current_step() or hook not in active.hooks:
+                        if not current_step():
                             break
-                        current = {f.__name__: f for f in active.context.available_tools(facts)}
+                        if hook not in active.hooks:
+                            continue
+                        eligible = active.eligible(snapshot, facts)
                         selected = tuple(
                             call
                             for call in calls
                             if isinstance(call.name, str)
                             and failures.get(call.id) is None
                             and definition_ids.get(call.name) in hook.tool_ids
-                            and current.get(call.name) is functions[call.name]
+                            and call.name in eligible
                         )
                     if not selected:
                         continue

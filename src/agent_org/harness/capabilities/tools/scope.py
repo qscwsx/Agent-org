@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Collection, Iterator, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from threading import Condition, RLock
+from types import MappingProxyType
 from typing import TYPE_CHECKING, TypeVar
 import sys
 
@@ -55,7 +56,6 @@ class ToolScope:
         self.extensions: ToolExtensions = ToolExtensions()
         self.binding: object | None = None
         self.hooks: tuple[BatchHook, ...] = ()
-        self.revision: int = 0
         self.run_id: str | None = None
         self.step_id: str | None = None
         self._prepared_step: str | None = None
@@ -98,12 +98,31 @@ class ToolScope:
                 binding=self.binding,
                 environment=notes.environment,
                 hooks=self.hooks,
-                revision=self.revision,
+                registrations=MappingProxyType(self.registry.identities(visible)),
                 run_id=self.run_id,
             )
             if publish and self.run_id is not None:
                 self.step_id = snapshot.step_id
             return snapshot
+
+    def eligible(self, snapshot: ToolSnapshot, facts: dict[str, object] | None) -> set[str]:
+        """在目录锁内按原定义和注册身份复核，依赖失效只向使用它的工具传播。"""
+        current = {fn.__name__: fn for fn in self.context.available_tools(facts)}
+        identities = self.registry.identities(current.keys())
+        valid = {
+            spec.name for spec in snapshot.specs
+            if current.get(spec.name) is spec.function
+            and identities.get(spec.name) is snapshot.registrations.get(spec.name)
+        }
+        # 一组工具可能相互依赖。只剔除依赖已缺失的项，直到没有新的缺口。
+        while True:
+            removed = {
+                spec.name for spec in snapshot.specs
+                if spec.name in valid and not valid.issuperset(spec.requires_tools)
+            }
+            if not removed:
+                return valid
+            valid.difference_update(removed)
 
     def busy(self, names: Collection[str]) -> bool:
         '''在更新绑定前核对在途调用。例如 scope.busy({'view_image'})。'''
@@ -118,7 +137,6 @@ class ToolScope:
         '''在新旧定义上同时落实上限。例如 scope.restrict({'skill'}, None)。'''
         with self._lock:
             self.registry.restrict(allowed, transform)
-            self.revision += 1
             permitted = frozenset(allowed)
             self._remote_allowed = (
                 permitted if self._remote_allowed is None else self._remote_allowed & permitted
@@ -134,10 +152,9 @@ class ToolScope:
             dispose = register_group(self.registry, functions, self.extensions)
 
         def remove() -> None:
-            '''撤销本次注册并使旧快照失效。例如插件卸载时调用 remove()。'''
+            '''只撤销本次注册。例如插件卸载时调用 remove()。'''
             with self._lock:
                 dispose()
-                self.revision += 1
 
         return remove
 
@@ -151,8 +168,6 @@ class ToolScope:
             for function in self.extensions.tools([spec.function for spec in new]):
                 tool_spec(function).model_schema()
             self.registry.replace_owned(old, new, self._remote_transforms)
-            if old and tuple(old) != tuple(new):
-                self.revision += 1
 
     def add_batch_hook(
         self,
@@ -161,17 +176,25 @@ class ToolScope:
     ) -> Callable[[], None]:
         """按可信定义 ID 注册处理器。例如 add_batch_hook({'host.echo'}, prepare)。"""
         hook = BatchHook(frozenset(tool_ids), prepare)
+
+        def renew_targets() -> None:
+            """准备条件有变，旧调用不能绕过新处理器，也不能借用已撤下的处理器。"""
+            self.registry.renew([
+                spec.name for spec in self.registry.specs() if spec.id in hook.tool_ids
+            ])
+
         with self._lock:
             if self.closed:
                 raise ValueError('TOOL_ADAPTER_CLOSED')
             self.hooks += (hook,)
-            self.revision += 1
+            renew_targets()
 
         def remove() -> None:
             """仅卸载本次注册；已准入批次仍持有原处理器。"""
             with self._lock:
-                self.hooks = tuple(item for item in self.hooks if item is not hook)
-                self.revision += 1
+                if hook in self.hooks:
+                    self.hooks = tuple(item for item in self.hooks if item is not hook)
+                    renew_targets()
 
         return remove
 

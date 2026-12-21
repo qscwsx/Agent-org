@@ -90,6 +90,17 @@ class ClientTest(unittest.TestCase):
         self.services.configure(restored)
         self.assertTrue(self.call("read", {"currency": "CNY"})["success"])
 
+    def test_toggle_another_tool_preserves_admission(self) -> None:
+        """改选同一服务的另一项时，保留项沿用原代理，撤销再选的旧调用失效。"""
+        both = self.config.model_copy(update={"tools": frozenset({"read", "retire"})})
+        self.services.configure(both)
+        original = self.adapter.snapshot(state=self.state)
+        self.services.configure(self.config)
+        self.assertTrue(self.call("read", {"currency": "CNY"}, original)["success"])
+        self.services.configure(both)
+        self.assertTrue(self.call("read", {"currency": "USD"}, original)["success"])
+        self.assertEqual(self.call("retire", {}, original)["error"]["code"], "TOOL_REVOKED")
+
     def test_refresh(self) -> None:
         '''验证远端撤销和会话隔离。示例：旧快照中的 read 被服务端撤销。'''
         selected = self.config.model_copy(update={"tools": frozenset({"retire", "read"})})

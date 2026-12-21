@@ -116,7 +116,7 @@ with Host(sandbox_directory=None) as host:
 ## 目录刷新和调用准入
 
 - **服务端通知。** 收到 `ToolListChangedNotification` 后，连接任务撤下本服务旧工具，重新读完所有页再发布。读目录期间再次收到通知就丢弃这次结果并重读。刷新期间连接可以仍显示 `connected`，目录暂时为空。新出现的工具只有原名已经在选择中且符合授权才会发布。
-- **宿主改选。** 同一连接只改勾选时，保留项可复用原代理。重复提交相同选择不会重新建连。撤下或变更非空旧集合会更新 Worker 的工具版本，旧快照中尚未准入的调用可能整体失效。重新取快照后，其他服务和本地工具仍按各自授权使用。取消勾选不会追溯撤销已发出的远端操作。
+- **宿主改选。** 同一连接只改勾选时，只增删发生变化的条目。保留项沿用原代理、包装及注册身份，旧快照仍能调用它们。取消后重新勾选的工具须取得新快照。重复提交相同选择不会重新建连。取消勾选不会追溯撤销已发出的远端操作。
 - **模型请求。** [AgentLoop](../../src/agent_org/harness/agent_loop/loop.py) 初始化时补装 `PurposeExtension` 并冻结扩展，每个模型步骤重新获取[工具快照](../../src/agent_org/harness/capabilities/tools/snapshot.py)。模型调用 MCP 工具须提供含非空白字符的字符串 `purpose`。直接使用宿主适配器时，是否要求该字段取决于快照实际安装的扩展。
 - **执行。** [适配器](../../src/agent_org/harness/capabilities/tools/adapter.py)按本步[Schema](../../src/agent_org/harness/capabilities/tools/schema.py)校验参数，[分派器](../../src/agent_org/harness/capabilities/tools/dispatcher.py)复核步骤、绑定及当前函数。[输入扩展](../../src/agent_org/harness/capabilities/tools/extensions.py)取走 `purpose`。客户端在发送前再检查 Worker、会话、目录变化标志、原名选择和目录项身份。示例中的实际调用为 `session.call_tool("read", {"currency": "CNY"})`。
 
