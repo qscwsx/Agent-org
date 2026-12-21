@@ -34,7 +34,9 @@
 
 [`validate_call()`](../../src/agent_org/harness/capabilities/tools/validation.py) 对工具名为字符串的每个调用执行一次。参数须为字典，原始字符串会收到 JSON 语法位置或对象格式提示。校验器拒绝顶层 `auth`、`worker_id`、`conversation_id`、`run_id`、`batch_id` 和 `snapshot`。工具未声明 `arguments` 时，多套一层同名对象会得到 `TOOL_ARGUMENT_NESTING`。随后检查用途字段、工具名和本步 Schema，覆盖必填项、枚举、范围、额外字段和操作分支。整数不接受布尔值或 `1.0`，Schema 问题去重后最多返回 12 项。
 
-`invalid_ids` 只记录预校验失败的调用 ID。模型循环生成的拒绝回执的 `error.recovery` 给出本工具已拒绝轮数、上限和下一步动作。未出现该工具的批次保留计数。[FormatRecovery.observe](../../src/agent_org/harness/capabilities/tools/validation.py) 按工具名统计格式校验失败的轮次。同一工具在一批中有多项错误也只加一次，同批成功项不会抵消错误。下一次出现该工具且它的所有调用都通过格式校验时清零。达到上限后，循环写入回执并发出结果事件，再抛出 `ToolFormatRecoveryExhausted`。
+调用方传入 `invalid_ids` 时，[适配器](../../src/agent_org/harness/capabilities/tools/adapter.py)在 `dispatch()` 返回前向集合追加实际因参数格式被拒绝的调用 ID。预校验失败但派发时已取消的调用只返回 `TASK_CANCELLED`，不附加 `error.recovery`，也不计入纠错。同批中已经返回的格式错误仍然计数。
+
+[FormatRecovery.observe](../../src/agent_org/harness/capabilities/tools/validation.py) 在一次运行内按工具名统计格式拒绝轮次。同一工具在一批中有多项错误也只加一次，同批成功项不会抵消错误。未出现该工具的批次保留计数，再次出现且没有格式拒绝时清零。模型循环在格式拒绝回执的 `error.recovery` 中写入轮数、上限和下一步动作。达到上限后，循环写入整批回执并发出结果事件，再抛出 `ToolFormatRecoveryExhausted`。
 
 ## 批次准备与派发
 

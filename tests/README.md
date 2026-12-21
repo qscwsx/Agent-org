@@ -14,6 +14,7 @@ python -s -m unittest discover -s tests -v
 | 初始化、归属和回收 | [宿主生命周期](test_host.py)核对启动次序、启动失败回滚、同名重开和关闭期间的初始化。[能力管理器](test_capability_manager.py)核对 Worker 隔离与跨宿主挂载拒绝。 |
 | 作用域与快照 | [共享工具](test_shared_tools.py)核对同名工具和调用号隔离、跨域拒绝、回合互斥、准备顺序和失败、撤权、重绑、在途批次收尾、清理异常和三种模型协议的结果配对。 |
 | 开关与参数 | [工具作用域](test_tool_scope.py)核对配置回滚与插件装卸。`test_single_validation_and_format_recovery` 监测 `adapter.validate_call`，缺参与纠正两次调用共检查两次，只有纠正项进入钩子。计数不覆盖扩展和派发阶段的检查。 |
+| 取消与纠错 | [工具作用域回放](test_tool_scope.py)在达到纠错上限前取消缺参调用，核对取消回执和中断检查点。同批中途取消时保留此前的格式拒绝，连续真实缺参则按上限停止并保存失败检查点。 |
 | Skill 与内置工具 | [目录发现](test_skill_catalog.py)、[内置工具](test_internal_tools.py)和[正文交付](test_skill_delivery.py)核对插件开关、文件位置、混合批次中的用途要求、配套工具激活、重读和旧记录恢复。 |
 
 ## 会话与后台作业

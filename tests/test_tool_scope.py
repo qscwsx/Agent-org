@@ -5,6 +5,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from collections.abc import Iterator
 import json
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
@@ -24,7 +25,10 @@ from agent_org.harness.capabilities.tools.plugins import (
     ToolPluginRegistry,
     ToolPluginSession,
 )
-from agent_org.harness.capabilities.tools.validation import validate_call
+from agent_org.harness.capabilities.tools.validation import (
+    ToolFormatRecoveryExhausted,
+    validate_call,
+)
 from test_shared_tools import echo
 from test_skill_delivery import SkillReplay
 
@@ -198,6 +202,79 @@ class ToolScopeTest(TestCase):
         error = replay.requests[1][-1]['content']['error']
         self.assertEqual(error['recovery']['rejected_rounds'], 1)
         self.assertEqual(replay.requests[2][-1]['content'], '含税')
+
+    def test_cancelled_invalid_call_does_not_exhaust_recovery(self) -> None:
+        """第二轮缺参时取消，核对会话按中断收尾，取消回执不带纠错提示。"""
+        self.worker.register_tools([echo])
+        session = ConversationSession('报价', self.path)
+        replay = SkillReplay([
+            ToolCall('首次缺参', 'echo', {'purpose': '核实'}),
+            ToolCall('取消时缺参', 'echo', {'purpose': '核实'}),
+        ])
+
+        def cancel_second(event: dict[str, object]) -> None:
+            """在第二次工具调用开始后、派发前请求取消。"""
+            if event['type'] == 'tool_start' and len(replay.requests) == 2:
+                session.request_cancel()
+
+        with patch.dict(os.environ, {'PA_TOOL_FORMAT_RETRY_LIMIT': '2'}):
+            reply = session.run(
+                '开始', model=replay, adapter=self.host.tools, state=self.worker,
+                cancel_event=Event(), on_event=cancel_second,
+            )
+        self.assertEqual(reply.finish_reason, 'interrupted')
+        checkpoint = json.loads(self.path.with_suffix('.checkpoint.json').read_text('utf-8'))
+        self.assertEqual(checkpoint['status'], 'interrupted')
+        first, second = [m for m in checkpoint['messages'] if m['role'] == 'tool']
+        self.assertEqual(first['content']['error']['recovery']['rejected_rounds'], 1)
+        self.assertEqual(second['tool_call_id'], '取消时缺参')
+        self.assertEqual(second['content']['error']['code'], 'TASK_CANCELLED')
+        self.assertNotIn('recovery', second['content']['error'])
+
+    def test_cancel_during_batch_keeps_earlier_format_rejection(self) -> None:
+        """同批两项缺参，中间的工具触发取消，只统计已返回的格式拒绝。"""
+        stop = Event()
+
+        def cancel_rest() -> str:
+            """取消后续派发，当前调用正常返回。"""
+            stop.set()
+            return '已请求取消'
+
+        self.worker.register_tools([echo, cancel_rest])
+        calls = [
+            ToolCall('已拒绝', 'echo', {}),
+            ToolCall('中断', 'cancel_rest', {}),
+            ToolCall('已取消', 'echo', {}),
+        ]
+        invalid_ids: set[str] = set()
+        with self.host.tools.before_tool_batch(
+            calls, state=self.worker, snapshot=self.host.tools.snapshot(state=self.worker),
+            parallel=False, cancelled=stop.is_set, invalid_ids=invalid_ids,
+        ) as dispatch:
+            self.assertFalse(invalid_ids)
+            first, middle, last = dispatch()
+        self.assertEqual(first.content['error']['code'], 'INVALID_TOOL_ARGUMENTS')
+        self.assertEqual(middle.content, '已请求取消')
+        self.assertEqual(last.content['error']['code'], 'TASK_CANCELLED')
+        self.assertEqual(invalid_ids, {'已拒绝'})
+
+    def test_format_recovery_still_stops_on_actual_rejections(self) -> None:
+        """连续两轮缺参且未取消时，达到上限仍保存拒绝回执并抛出异常。"""
+        self.worker.register_tools([echo])
+        replay = SkillReplay([
+            ToolCall('首次缺参', 'echo', {'purpose': '核实'}),
+            ToolCall('再次缺参', 'echo', {'purpose': '核实'}),
+        ])
+        with patch.dict(os.environ, {'PA_TOOL_FORMAT_RETRY_LIMIT': '2'}):
+            with self.assertRaises(ToolFormatRecoveryExhausted):
+                ConversationSession('报价', self.path).run(
+                    '开始', model=replay, adapter=self.host.tools, state=self.worker,
+                    cancel_event=Event(),
+                )
+        checkpoint = json.loads(self.path.with_suffix('.checkpoint.json').read_text('utf-8'))
+        self.assertEqual(checkpoint['status'], 'failed')
+        recovery = checkpoint['messages'][-1]['content']['error']['recovery']
+        self.assertEqual(recovery, {'rejected_rounds': 2, 'limit': 2, 'action': 'stop'})
 
     def test_history_owner_before_first_reply(self) -> None:
         '''第一条模型回复前检查归属。例如运行期间捕获的历史不能交给纪要 Worker。'''

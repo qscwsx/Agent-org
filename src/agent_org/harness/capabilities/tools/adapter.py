@@ -75,9 +75,18 @@ class ToolAdapter:
         cancelled: Callable[[], bool] | None = None,
         invalid_ids: set[str] | None = None,
     ) -> Iterator[Callable[[], list[ToolMessage]]]:
-        '''按原快照校验一次并准备批次。例如 with adapter.before_tool_batch(...) as run。
-        invalid_ids 仅输出格式拒绝的编号，供模型纠错计数，撤权和后端拒绝单独处理。
-        '''
+        """按原快照校验并准备批次，在上下文内调用一次派发函数。
+
+        tool_calls 是按输入顺序排列的调用，编号须非空且批内唯一。snapshot 必须属于
+        本次指定的 scope 或 state，两者必选其一。parallel 默认按工具声明调度，
+        False 串行，True 允许跨普通工具并行。cancelled 可选，返回真时停止新准入。
+        若传入 invalid_ids，派发完成后向其中追加实际因格式错误被拒绝的调用编号。
+        未派发、取消、准备失败和后端拒绝均不计入。退出上下文时释放批次资源。
+
+        调用示例，回执列表与输入顺序一致，重复派发会抛出 RuntimeError。
+        with adapter.before_tool_batch(calls, state=worker, snapshot=snap) as dispatch:
+            results = dispatch()
+        """
         active = self._resolve(scope, state)
         if snapshot.owner is not active:
             raise ValueError('TOOL_SNAPSHOT_OWNER_MISMATCH')
@@ -111,8 +120,8 @@ class ToolAdapter:
             for call in calls
             if isinstance(call.name, str)
         }
-        if invalid_ids is not None:
-            invalid_ids.update(key for key, failure in failures.items() if failure is not None)
+        # 钩子准备失败也会写入 failures，先单独保留预校验拒绝的编号。
+        format_ids = {key for key, failure in failures.items() if failure is not None}
 
         def stopped() -> bool:
             """准备和逐次准入均观察所属回合的取消状态。"""
@@ -190,7 +199,7 @@ class ToolAdapter:
                     if not available:
                         raise RuntimeError('TOOL_BATCH_ALREADY_SETTLED')
                     available = False
-                    return dispatch_batch(
+                    results = dispatch_batch(
                         active,
                         calls,
                         snapshot,
@@ -201,6 +210,16 @@ class ToolAdapter:
                         stopped,
                         current_step,
                     )
+                    # 取消可能发生在同批两项之间，按各自回执结算，保留已交付的格式错误。
+                    if invalid_ids is not None and format_ids:
+                        for result in results:
+                            if result.tool_call_id not in format_ids:
+                                continue
+                            match result.content:
+                                case {'error': {'code': 'TASK_CANCELLED'}}:
+                                    continue
+                            invalid_ids.add(result.tool_call_id)
+                    return results
 
                 try:
                     yield run
