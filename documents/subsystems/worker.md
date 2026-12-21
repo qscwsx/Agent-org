@@ -48,6 +48,27 @@ with Host(sandbox_directory=None) as host:
 
 同一会话续聊可以继续调用原实例的 `run`。每个回合都要传入模型、适配器和取消事件。首次运行尚未关联 Worker 的会话时必须显式传入 `state`。`run(..., on_event=callback)` 可观察流状态、文本、用量和工具起止。`conversation.request_cancel()` 请求中断当前回合或维护操作。`state.request_cancel()` 还会关闭该 Worker 的工具作用域，阻止后续派发。
 
+### 运行终止与异常结算
+
+一次 `ConversationSession.run()` 对应一个会话回合，可以包含多个模型步骤。[AgentLoop](../../src/agent_org/harness/agent_loop/loop.py) 每次运行重新计数，首个步骤编号为 1。`MAX_MODEL_STEPS` 默认为 `None`，不限制模型步骤数。每个步骤默认最多尝试 3 次流式请求，包括首次请求和 2 次重试。重试不占用新的模型步骤。实际预算见[运行参数与覆盖顺序](../development.md#模型与-agent-运行参数)。
+
+下表列出[会话](../../src/agent_org/harness/session.py)进入回合后常见的退出路径。检查点状态以收尾写入成功为前提。
+
+| 退出条件 | 调用方收到的结果 | 检查点状态 |
+| --- | --- | --- |
+| 模型完成回复，无需继续调用工具或处理新插话 | 返回最终的 `AssistantMessage`。最后一个允许的步骤也可以正常完成。 | `completed` |
+| 用户取消，循环按中断路径退出 | 返回 `finish_reason="interrupted"` 的消息。流中断时保留已收到的文本，丢弃未完成的工具调用。 | `interrupted` |
+| 已用完显式设置的步骤数，仍需进入下一步 | 发出下一次请求前抛出 `RuntimeError`。已写入的工具回执保留在历史中。 | `failed` |
+| 同一步的可重试错误耗尽请求次数 | 抛出 [`StreamRetriesExhausted`](../../src/agent_org/harness/model/stream_policy.py)，原异常保留在异常链中。 | `failed` |
+| 请求错误不可重试且无法通过上下文策略恢复 | 直接抛出原异常。 | `failed` |
+| 达到[工具参数纠错上限](tool-adapter.md#参数校验与纠错) | 整批回执写入后抛出 `ToolFormatRecoveryExhausted`。 | `failed` |
+
+循环返回时，会话根据取消事件是否已置位选择 `interrupted` 或 `completed`。若在回复已生成、会话尚未结算时收到取消，返回消息的结束原因与检查点状态可能不同。调用方应分别核对返回值、异常和已保存的回执。
+
+取得回合执行权、通过记录版本检查并登记历史路径后，会话在退出时合并本回合历史、更新已激活的 Skill、[补齐缺失回执](#补齐缺失的工具回执)，再尝试保存检查点。执行异常向外传播时，收尾状态默认为 `failed`。未取得执行权或记录已过期的实例不会写收尾检查点。收尾保存失败会抛出 `SessionStateError`，应检查存储并从有效记录恢复。
+
+检查点用于恢复会话，`failed` 只说明本回合执行失败。当前没有统一的任务失败回执，也不会自动回滚外部操作。续聊前应核实结果未知的动作，避免通过新回合重复提交。
+
 ### 读取检查点与绑定 Worker
 
 1. **重建运行状态。** 调用方重新装配私有工具、Skill、插件选择和 MCP 连接。沙箱重启后先核实原绑定，再用 `state.attach_sandbox(manager, auth=saved_id)` 挂载，然后带该 Worker 恢复会话。`host.open_worker(..., binding=...)` 用于新建绑定。宿主退出会保留可恢复的沙箱授权引用，显式 `host.close_worker(state)` 会结束本宿主管理的绑定。[沙箱绑定恢复](windows-sandbox.md#暂停重绑与恢复)
@@ -94,6 +115,6 @@ with Host(sandbox_directory=None) as host:
 
 **诊断与配置。** 调用方通过 `JsonlLogger(path, run_id=...)` 和 `bind_logger` 绑定单独的诊断文件，按级别、记录大小和轮转预算写入。按 `model_request_id` 关联请求构造、响应建立和失败事件。响应建立只说明请求已取得成功响应，正文可能还在传输。循环还将本回合首次发布及发生变化的工具说明和定义记入 `tool-presentations-<日志文件名>`。恢复会话依赖会话 JSONL 和检查点。[日志记录器](../../src/agent_org/harness/log/recorder.py) · [模型请求事件](../../src/agent_org/harness/model/request_log.py)
 
-模型步数、重试、超时、输出 token、采样温度、工具并发、上下文预警、日志预算和 MCP 期限的默认值见 [configuration.py](../../src/agent_org/harness/configuration.py)。后台命令的四类期限见[时间参数表](windows-sandbox.md#四类时间参数)。
+模型步数、重试、超时、输出 token 和采样温度的生效规则见[运行参数与覆盖顺序](../development.md#模型与-agent-运行参数)。工具并发、上下文预警、日志预算和 MCP 期限的默认值见 [configuration.py](../../src/agent_org/harness/configuration.py)。后台命令的四类期限见[时间参数表](windows-sandbox.md#四类时间参数)。
 
 相关回归见[会话与作业测试](../../tests/README.md#会话与后台作业)。

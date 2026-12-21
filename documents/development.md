@@ -40,8 +40,28 @@ python -m agent_org --sandbox-directory "$stateDirectory" --worker 报价 --work
 
 ## 模型与 Agent 运行参数
 
-- 所有可调的模型和 Agent 运行数值统一在同一个项目配置文件中定义，包括每次任务的最大运行轮数、模型请求的最大重试次数、重试间隔、请求超时、最大输出 token 数和采样温度。不同模型或角色需要不同取值时，在该文件内分组配置。
-- Router、宿主和 Worker 从这份配置读取各自需要的参数。默认值只在配置文件中定义一次，避免在循环、重试逻辑、SDK 调用或提示词中写死数值。调整任一参数应只需修改该配置文件。
+模型和 Agent 的项目默认值统一在 [configuration.py](../src/agent_org/harness/configuration.py) 定义。不同模型或角色需要不同默认值时，在该文件内分组。Router、宿主和 Worker 按需读取，避免在循环、重试逻辑、SDK 调用或提示词中重复写死数值。调整项目默认值只改这份文件。排查实际取值时，还要检查启动进程的环境变量和调用方显式传入的参数。
+
+### 模型步骤、请求重试与工具纠错
+
+[AgentLoop](../src/agent_org/harness/agent_loop/loop.py) 在构造时读取下表中的环境变量。[配置读取函数](../src/agent_org/harness/configuration.py)先去掉首尾空白。未设置或去掉空白后为空时使用项目默认值，非空值优先，格式或范围非法时抛出 `ValueError`。已构造的循环保留读到的值，`ConversationSession.run()` 每个回合新建循环。
+
+| 环境变量 | 默认来源 | 覆盖值含义 |
+| --- | --- | --- |
+| `PA_MODEL_STREAM_ATTEMPTS` | [`1 + MODEL_MAX_RETRIES`](../src/agent_org/harness/model/stream_policy.py) | 单个模型步骤的总尝试次数，必须为正整数，**包含首次请求**。设为 `1` 即不重试。 |
+| `PA_MODEL_STREAM_RETRY_DELAYS` | `STREAM_RETRY_DELAYS` | 逗号分隔的有限非负秒数。按重试顺序选取，列表用完后重复最后一项。 |
+| `PA_MODEL_MAX_RETRY_AFTER_SECONDS` | `MAX_RETRY_AFTER_SECONDS` | 允许采纳的服务端 `Retry-After` 秒数上限，须为有限非负数。响应头为正数且不超过上限时，取它与当次重试间隔的较大值。设为 `0` 忽略该响应头。 |
+| `PA_TOOL_FORMAT_RETRY_LIMIT` | `TOOL_FORMAT_RETRY_LIMIT` | 同名工具连续出现格式拒绝的轮数上限，必须为正整数。达到上限即停止，计数规则见[参数校验与纠错](subsystems/tool-adapter.md#参数校验与纠错)。 |
+
+`MAX_MODEL_STEPS` 限制一次运行的模型步骤数，循环在新步骤开始前直接检查该配置，没有对应的环境变量。它与单步请求预算、工具纠错计数分别生效。各类上限的退出行为见[运行终止与异常结算](subsystems/worker.md#运行终止与异常结算)。
+
+### 超时与模型请求参数
+
+- [CancellableStream](../src/agent_org/harness/model/cancellable_stream.py) 的首个有效片段、后续空闲和关闭等待期限分别取显式传入的 `first_chunk_timeout`、`idle_chunk_timeout`、`close_timeout`。参数为 `None` 时依次查对应的环境变量和项目默认值。三项环境变量分别为 `PA_MODEL_FIRST_CHUNK_TIMEOUT_SECONDS`、`PA_MODEL_IDLE_CHUNK_TIMEOUT_SECONDS`、`PA_MODEL_STREAM_CLOSE_TIMEOUT_SECONDS`，须为有限正秒数。
+- [ProtocolModel](../src/agent_org/harness/model/protocol_model.py) 的请求超时由构造参数 `timeout` 指定，省略时取 `REQUEST_TIMEOUT_SECONDS`。单次请求的 `max_tokens` 优先于实例的 `default_max_tokens`，后者默认取 `MAX_OUTPUT_TOKENS`。均未指定时，[Messages 协议](../src/agent_org/harness/model/protocols/messages.py)使用 `MESSAGES_MAX_OUTPUT_TOKENS`。仅当 `SAMPLING_TEMPERATURE` 非 `None` 时写入 `temperature`。
+- 上下文窗口按[上下文用量规则](subsystems/worker.md#运行配置与模型接入)解析，`PA_CONTEXT_WINDOW` 优先于模型实例提供的窗口。
+
+部分默认值在模块导入或函数定义时确定。修改配置文件后重启宿主，并在实际启动环境中核对覆盖项。例如，若设置了 `PA_MODEL_STREAM_ATTEMPTS=2`，即使提高 `MODEL_MAX_RETRIES`，循环在每个模型步骤中仍最多尝试两次，含首次请求和一次重试。
 
 ## 多任务验收
 
