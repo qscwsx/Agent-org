@@ -19,8 +19,8 @@
 | documents/documentation-guidelines.md | 文档分类、编写、维护及审查规则。 |
 | [documents/README.md](README.md) | 项目文档导航，指向各类文档的入口。 |
 | documents/requirements/ | 产品需求、用户场景、业务约束及验收条件。仅限本机保存的资料应遵守对应的访问和忽略规则。 |
-| documents/architecture.md | 系统总体架构、模块职责、依赖关系、主要运行流程与扩展方式。 |
-| documents/subsystems/ | 各子系统的接口、数据类型、行为语义、状态管理、权限约束及异常处理。 |
+| [documents/architecture.md](architecture.md) | 系统总体架构、模块职责、依赖关系、主要运行流程与扩展方式。 |
+| [documents/subsystems/](subsystems/) | 各子系统的接口、数据类型、行为语义、状态管理、权限约束及异常处理。 |
 | documents/core-guidelines/ | 按领域划分、具有稳定编号的通用编码设计规则。 |
 | documents/defensive-patterns/ | 按领域整理的常见缺陷类型、防范措施和针对性审查要求。 |
 | documents/postmortem/ | 重要故障的实际表现、影响、根因、修复和预防措施。 |
