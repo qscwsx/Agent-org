@@ -10,7 +10,7 @@ Agent-org 面向多任务协作。当前 Host 在同一进程内创建和回收 
 - **架构讨论**　先查相关现行文档和[设计记录](.agents/notes/AGENTS.md)。没有记录时以代码和权威文档为依据，不凭空补写历史。区分实现、已确认决定、提案和备选建议。未经授权不得实施、扩大范围、改变既有决定或公开私有资料。
 - **维护设计记录**　用户确认有长期价值的阶段性结论后，主动建档或更新。创建、变更、核对状态或归档时用 [`manage-agent-notes`](.agents/skills/manage-agent-notes/SKILL.md)，遵守[维护规则](.agents/notes/README.md)。删除须经用户明确同意。
 - **文档工作**　新增、修改、重构、迁移项目文档或明确要求审查文档质量时，先读[文档入口](documents/AGENTS.md)，使用 [`doc-writing`](.agents/skills/doc-writing/SKILL.md)。按实际交付同步受影响的文档，不把提案写成现状。
-- **编码**　新增或修改代码前，必须阅读并遵守[编码规范](documents/core-guidelines/README.md)，按改动范围查阅[开发与验收](documents/development.md)。明确要求按规范审查时，只查适用条目。
+- **编码**　新增或修改代码前，必须阅读并遵守[编码规范](documents/core-guidelines/README.md)，按改动范围查阅[开发与验收](documents/development.md)。修改代码后，必须检查受影响的现行架构文档、接口说明和设计记录，并按照[文档管理规范](documents/documentation-guidelines.md)完成必要的同步更新。明确要求按规范审查时，只查适用条目。
 
 ## Git 提交与验证环境
 
