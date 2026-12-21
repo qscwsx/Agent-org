@@ -4,14 +4,35 @@
 
 ## 开发入口
 
-- 从项目根目录将 `src` 加入 `PYTHONPATH` 后运行 `python -m agent_org`。[Host](../src/agent_org/host/application.py) 统一启动能力管理器、沙箱和 Router，按需创建和回收 Worker。工具调用使用 `host.tools`。参见[宿主启动与生命周期](现有架构_宿主启动与生命周期.md)。
+- [系统架构](architecture.md)说明运行流程和模块边界。启动及回收顺序见[宿主生命周期](subsystems/host.md)。
 - 修改用户可见行为时，先找到对应的需求和验收场景，再确定改动属于 Router、宿主还是 Worker。基础用户需求和多任务协作方案的位置见[本地需求与设计](README.md#本地需求与设计)。
-- Python Worker 的执行与恢复代码位于 `src/agent_org/harness/`。[ConversationSession](../src/agent_org/harness/session.py) 管理单个 Worker 的回合与恢复，[AgentLoop](../src/agent_org/harness/agent_loop/loop.py) 驱动该回合内的模型和工具调用。
+- Python Worker 的执行与恢复代码位于 [Harness](../src/agent_org/harness/)。[ConversationSession](../src/agent_org/harness/session.py) 管理单个 Worker 的回合与恢复，[AgentLoop](../src/agent_org/harness/agent_loop/loop.py) 驱动该回合内的模型和工具调用。
+
+## 启动项目
+
+在安装了 [Python 依赖](../src/agent_org/harness/requirements.txt) 的环境中，从仓库根目录运行。
+
+```powershell
+$env:PYTHONPATH = (Resolve-Path -LiteralPath src).Path
+python -m agent_org
+```
+
+默认启动共享能力、沙箱管理器和 Router。Worker 按需打开。当前命令行会等待回车或中断，标准输入关闭时也会退出。可以重复传入 `--worker` 预先打开指定身份，或用 `--check` 在组件启动后立即收尾。例如以下命令检查两个 Worker 的初始化和关闭。
+
+```powershell
+$stateDirectory = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString())
+python -m agent_org --sandbox-directory "$stateDirectory" --worker 报价 --worker 纪要 --check
+```
+
+`--worker` 只按 ID 创建运行时，不绑定工作区，也不启动模型回合。`--check` 仍会打开私有状态目录，默认路径为 `~/.agent-org/sandbox`。同一目录只交给一个宿主，且须与受管工作区分开。隔离验证应指定独立的临时目录，以免触发已有绑定的恢复。
+
+## 隔离回归
+
+按改动范围选择[测试目录下的隔离用例](../tests/README.md)，核对实际执行结果及跳过原因。Windows 沙箱用例需要本机环境，模拟回放不能替代原生权限检查。
 
 ## 工具说明与验证
 
-- 内置工具及清单放在 [harness/capabilities/tools/builtin/](../src/agent_org/harness/capabilities/tools/builtin/)。独立 Skill 统一放在 [harness/capabilities/skills/](../src/agent_org/harness/capabilities/skills/)，插件统一放在 [harness/capabilities/plugins/](../src/agent_org/harness/capabilities/plugins/)。插件的工具和 Skill 随插件存放。详见[目录约定](现有架构_Skill与插件目录.md)和[工具使用说明](现有架构_工具使用说明.md)。
-- 私有工具通过 `WorkerRuntime.register_tools()` 注册，使用返回的函数撤销。MCP 客户端通过 `WorkerRuntime.replace_tool_set()` 更新本 Worker 获准的远端工具。共享的 `ToolAdapter` 负责工具快照、参数校验和调度。
+- 依据[目录约定](subsystems/skills-and-plugins.md)放置内置工具、独立 Skill 和插件。私有工具通过 [Worker 注册和撤销](subsystems/tool-usage.md#宿主如何扩展工具目录)，远端工具按 [MCP 服务选择](subsystems/mcp-client.md#从目录发现到发布)更新。共享适配器的职责见[工具调用流程](subsystems/tool-adapter.md)。
 - 工具调用说明优先写在工具和参数的 `description` 中。工具描述写清用途、适用时机、关键限制和返回结果，参数描述写清格式、单位和默认值。只有模型还需要额外说明时，才考虑通过 `ToolSpec.instructions` 补充到系统提示词中。避免在系统提示词或 few-shot 中重复已有描述。
 - 工具变更时，同步更新受影响的代码注释、Skill、README 和开发文档，使说明与实现和 Schema 一致。
 - 按实际会话提供工具启用状态、权限边界和旧运行的兼容规则。分别核对受影响模式下模型收到的可用工具、Schema 和权限说明，清理过时的字段、调用方式和权限描述。

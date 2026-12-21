@@ -1,4 +1,4 @@
-'''供 Worker 发现并调用第三方 MCP 工具。示例见 documents/现有架构_MCP客户端接入.md。'''
+"""供 Worker 发现并调用第三方 MCP 工具。示例见 documents/subsystems/mcp-client.md。"""
 
 TOOL_PREFIX: str = 'mcp__'
 

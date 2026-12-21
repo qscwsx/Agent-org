@@ -1,23 +1,21 @@
 # Agent-org 文档导航
 
-查当前行为先读[现有架构](#现有架构)。以下架构资料按 `97f3b91` 的源码和隔离测试核对，历史版本的接口只用于追溯。
+[总体架构](architecture.md)说明组件关系、主要运行流程和扩展入口。[开发与验收](development.md)提供启动方式、配置和验证要求，[隔离测试](../tests/README.md)列出环境与覆盖范围。
 
-查设计理由时，按议题检索[提案](../.agents/notes/proposed/)、[已实施决定](../.agents/notes/implemented/)和[否决记录](../.agents/notes/rejected/)。需要追溯时再查[归档](../.agents/notes/archived/)。本机如有 `.agents/notes/local/`，按需单独检索。未迁移的资料见[待实现架构](#待实现架构)、[历史架构](#历史架构)和[本地需求与设计](#本地需求与设计)。
+## 子系统参考
 
-需要改代码时，查阅[编码规范](core-guidelines/README.md)和[开发与验收](development.md)的相关章节。
-
-## 现有架构
-
-| 入口 | 代码已经提供的能力 |
+| 任务 | 入口 |
 | --- | --- |
-| [宿主启动与生命周期](现有架构_宿主启动与生命周期.md) | `Host` 初始化共享能力和沙箱，启动 Router，按需创建与回收进程内的 Worker |
-| [Worker 运行与恢复](现有架构_Worker运行与恢复.md) | `ConversationSession` 持有历史和检查点，`AgentLoop` 驱动模型及工具回合 |
-| [工具适配器与调用流程](现有架构_工具适配器与调用流程.md) | Worker 管理私有工具，适配器发布快照、发起参数校验并调度调用 |
-| [工具使用说明](现有架构_工具使用说明.md) | 编写工具说明、设置开关、注册私有工具、准备批次 |
-| [Skill 与插件目录](现有架构_Skill与插件目录.md) | 默认扫描技能和插件清单，模型用 `skill(name)` 读取正文 |
-| [MCP 客户端接入](现有架构_MCP客户端接入.md) | 探测服务，按 Worker 选择远端工具，处理目录变化与断联 |
-| [Windows 沙箱接入与验收](现有架构_Windows沙箱接入与验收.md) | 绑定工作区、审批具体操作、执行文件与进程工具、暂停和重绑 |
-| [Harness 后台作业与交互](现有架构_Harness后台作业与交互.md) | 分配执行名额，按作业短编号收发输入输出，核对交互提醒和回执 |
+| 创建和回收 Worker，恢复会话 | [宿主生命周期](subsystems/host.md) · [Worker 运行与恢复](subsystems/worker.md) |
+| 注册工具，核对快照、校验与派发 | [工具使用说明](subsystems/tool-usage.md) · [工具适配器与调用流程](subsystems/tool-adapter.md) |
+| 组织 Skill 和插件，接入远端工具 | [Skill 与插件目录](subsystems/skills-and-plugins.md) · [MCP 客户端](subsystems/mcp-client.md) |
+| 绑定工作区，审批操作，管理作业和回执 | [Windows 沙箱](subsystems/windows-sandbox.md) · [Harness 后台作业与交互](subsystems/background-jobs.md) |
+
+## 项目规范
+
+[编码规范](core-guidelines/README.md) · [防御性模式](defensive-patterns/) · [故障复盘](postmortem/) · [文档管理规范](documentation-guidelines.md)
+
+查决策依据时先看[设计记录入口](../.agents/notes/AGENTS.md)。
 
 ## 待实现架构
 
@@ -43,7 +41,3 @@
 | `待实现架构_多任务协作与项目管理.md` | Router 派工、项目级决定、交付版本与跨进程执行 |
 | `待实现架构_长期记忆与实验方案.md` | 跨会话证据、记忆检索与离线评测方案 |
 | `待实现架构_Router上下文与个性化反馈.md` | 意图识别、偏好记录和反馈实验 |
-
-当前 [Router](../src/agent_org/router/runtime.py) 只有启停状态。
-[报价与纪要回归](../tests/test_sandbox_manager.py) 覆盖沙箱审批、绑定恢复和任务隔离，
-不能据此认定聊天派工、业务决定库、邮件发送或交付管理已经完成。
