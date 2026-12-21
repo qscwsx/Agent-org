@@ -30,6 +30,8 @@
 
 ### view_image
 
+[截图工具](../../src/agent_org/harness/capabilities/tools/builtin/common/view_image.py)接收运行目录、图片输入开关和可选的读取接口。宿主按调用提供这些输入。独立调用方可以使用 `bind_view_image(ScreenshotSource(root, True))` 创建工具，`root` 是包含 `screenshots/` 的运行目录。需要受控读取时，显式提供 `reader=session.read_image_bytes` 并传入本次凭证，或将该工具的定义纳入[独立沙箱绑定](tool-adapter.md#直接接入沙箱)。绑定提供的读取接口优先，读取被拒时不会回退到本地。
+
 `view_image` 读取本次运行已保存的截图。模型调用示例为 `{"path":"/workspace/evidence/screenshots/page.png","purpose":"核对页面截图"}`。使用该前缀下的单个文件名，不接受宿主绝对路径或子目录。支持 PNG/JPEG，[默认限制](../../src/agent_org/harness/configuration.py)为文件小于 5,000,000 字节，宽高各不超过 6000 像素。[工具实现](../../src/agent_org/harness/capabilities/tools/builtin/common/view_image.py) · [路径检查](../../src/agent_org/harness/model/browser_paths.py)
 
 未绑定运行目录返回 `IMAGE_CONTEXT_NOT_BOUND`，模型未启用截图输入返回 `IMAGE_INPUT_UNAVAILABLE`。路径越界、文件缺失、权限不足或图片损坏时，分别检查 `INVALID_IMAGE_PATH`、`IMAGE_NOT_FOUND`、`IMAGE_READ_DENIED` 或 `IMAGE_INVALID_OR_TOO_LARGE`。

@@ -11,11 +11,17 @@ from .context.messages import ToolCall, ToolMessage
 from .log import LogWriteError, record
 from .runtime import WorkerRuntime
 from .capabilities.tools.adapter import ToolAdapter, credentials_for
-from .capabilities.tools.batch import BatchInput, CallScope, CredentialHook
+from .capabilities.tools.batch import (
+    BatchInput, BoundCall, CallScope, CredentialHook, preparation_failure,
+)
 from .capabilities.tools.contracts import invoke_tool
 from .capabilities.tools.dispatcher import dispatch_batch
 from .capabilities.tools.scope import ToolScope, WorkerSnapshot
 from .capabilities.tools.validation import copy_calls
+
+
+# 只有可信后端处理器能提供执行入口。普通处理器的上下文返回值始终忽略。
+PreparedScope = tuple[CallScope | BoundCall, bool]
 
 
 class WorkerTools:
@@ -113,7 +119,7 @@ class WorkerTools:
             """准备和逐次准入均观察所属回合的取消状态。"""
             return active.closed or (cancelled is not None and cancelled())
 
-        scopes: dict[str, list[CallScope]] = {}
+        scopes: dict[str, list[PreparedScope]] = {}
         batch_id = uuid4().hex
         with active.batch(snapshot, bool(calls)) as hooks:
             with ExitStack() as resources:
@@ -127,38 +133,27 @@ class WorkerTools:
                     )
                     if not selected:
                         continue
-                    batch = BatchInput(
-                        active.worker_id,
-                        snapshot.step_id,
-                        batch_id,
-                        deepcopy(selected),
-                        stopped,
-                        snapshot.run_id,
-                        {call.name: deepcopy(schemas[call.name]) for call in selected},
-                    )
                     try:
                         if isinstance(hook, CredentialHook):
-                            inputs = {call.id: credentials.get(call.id) for call in selected}
-                            resource = hook.prepare(batch, inputs)
+                            resource = hook.for_calls(selected, credentials)
                         else:
+                            batch = BatchInput(
+                                active.worker_id, snapshot.step_id, batch_id, deepcopy(selected),
+                                stopped, snapshot.run_id,
+                                {call.name: deepcopy(schemas[call.name]) for call in selected},
+                            )
                             resource = hook.prepare(batch)
                         prepared = resources.enter_context(active.batch_resource(resource))
                     except Exception:
                         # 故障隔离在当前准备器，其他工具继续结算。
                         for call in selected:
-                            failures[call.id] = {
-                                'success': False,
-                                'status': 'not_started',
-                                'error': {
-                                    'code': 'BATCH_PREPARATION_FAILED',
-                                    'message': '批次准备失败，调用未执行。',
-                                    'issues': [],
-                                },
-                            }
+                            failures[call.id] = preparation_failure()
                     else:
                         if prepared is not None:
                             for call in selected:
-                                scopes.setdefault(call.id, []).append(prepared)
+                                scopes.setdefault(call.id, []).append(
+                                    (prepared, isinstance(hook, CredentialHook)),
+                                )
                 available = True
 
                 def run() -> list[ToolMessage]:
@@ -224,13 +219,11 @@ def run_batch(
     parallel: bool | None,
     functions: dict[str, Callable],
     failures: dict[str, dict | None],
-    scopes: dict[str, list[CallScope]],
+    scopes: dict[str, list[PreparedScope]],
     stopped: Callable[[], bool],
     credentials: Mapping[str, str | None],
 ) -> list[ToolMessage]:
     """按准备结果结算失败项，对其余调用逐一申请执行资格。"""
-    invoke_bound = partial(invoke_tool, context=state.context)
-
     def dispatch(call: ToolCall, registry: dict[str, Callable]) -> ToolMessage:
         """逐次核对撤权与取消，登记后在锁外进入工具作用域。"""
         if stopped():
@@ -287,8 +280,13 @@ def run_batch(
                     current, selected, invoke, cancelled=stopped()
                 )
             with ExitStack() as scope:
-                for enter in scopes.get(call.id, ()):
-                    scope.enter_context(state.batch_resource(enter(deepcopy(call))))
+                target = None
+                for enter, provides_target in scopes.get(call.id, ()):
+                    value = scope.enter_context(state.batch_resource(enter(deepcopy(call))))
+                    if provides_target and value is not None:
+                        target = value
+                inputs = state.context.tool_context(registry[call.name], target)
+                invoke_bound = partial(invoke_tool, context=inputs)
                 return state.extensions.dispatch(call, registry, execute, cancelled=stopped())
         except LogWriteError:
             raise

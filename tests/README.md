@@ -12,6 +12,7 @@ python -s -m unittest discover -s tests -v
 | 检查范围 | 用例与边界 |
 | --- | --- |
 | 独立调用 | [工具适配器](test_tool_adapter.py)仅用内存函数验证目录、结果配对、按调用号透传凭证及异常信息隔离。 |
+| 独立沙箱接入 | [模拟会话](test_independent_sandbox_tools.py)覆盖八个包装器的业务参数、调用号、同批凭证和版本、短编号、独立并发、退出清理和受控读图。[真实会话](test_sandbox_manager.py)的 `test_direct_tool_session` 在临时工作区验证缺凭证拒绝及授权读写。 |
 | 初始化、归属和回收 | [宿主生命周期](test_host.py)核对启动次序、启动失败回滚、同名重开和关闭期间的初始化。[能力管理器](test_capability_manager.py)核对 Worker 隔离与跨宿主挂载拒绝。 |
 | 作用域与快照 | [共享工具](test_shared_tools.py)核对同名工具和调用号隔离、跨域拒绝、回合互斥、准备顺序和失败、撤权、重绑、在途批次收尾、清理异常和三种模型协议的结果配对。 |
 | 开关与参数 | [工具作用域](test_tool_scope.py)核对配置回滚与插件装卸。`test_single_validation_and_format_recovery` 监测 `contracts.validate_call`，缺参与纠正两次调用共检查两次，只有纠正项进入钩子。[工具作用域](test_tool_scope.py)还覆盖同名重挂、间接依赖撤销和不受影响的同批调用。 |

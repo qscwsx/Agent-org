@@ -79,7 +79,7 @@ def transform_tool(function: Callable, transform: Callable[[Callable], Callable]
     published.runtime_invoke = invoke
     for name in (
         'accepts_auth', 'requires_sandbox', 'uses_binding_reader', 'scheduling_barrier',
-        'loads_skills',
+        'loads_skills', 'requires_worker',
     ):
         if getattr(function, name, False):
             setattr(published, name, True)
@@ -89,10 +89,13 @@ def transform_tool(function: Callable, transform: Callable[[Callable], Callable]
 def worker_tool(function: Callable) -> Callable:
     """仅向声明需要会话的内置工具注入状态。例如用 @worker_tool 修饰 skill。"""
     if 'auth' in inspect.signature(function).parameters:
-        return runtime_tool(
+        published = runtime_tool(
             function, ('state', 'auth'), lambda state, auth: {'state': state, 'auth': auth},
         )
-    return runtime_tool(function, ('state',), lambda state, auth: {'state': state})
+    else:
+        published = runtime_tool(function, ('state',), lambda state, auth: {'state': state})
+    published.requires_worker = True
+    return published
 
 
 def credential_tool(function: Callable) -> Callable:

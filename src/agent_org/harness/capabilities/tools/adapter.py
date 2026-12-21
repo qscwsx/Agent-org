@@ -2,12 +2,15 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Collection, Mapping, Sequence
+from contextlib import ExitStack, nullcontext
 from copy import deepcopy
+from functools import partial
 from typing import cast
 
 from ...context.messages import ToolCall, ToolMessage
 from ...log import LogWriteError, observed, record
 from ...log.tool_arguments import diagnostic_arguments
+from .batch import CredentialHook, preparation_failure
 from .contracts import ToolSpec, invoke_tool
 from .registry import ToolRegistry
 from .snapshot import ToolSnapshot
@@ -49,11 +52,13 @@ class ToolAdapter:
         *,
         snapshot: ToolSnapshot | None = None,
         auth: str | Mapping[str, str | None] | None = None,
+        binding: CredentialHook | None = None,
     ) -> list[ToolMessage]:
         """在独立目录中按序执行 tool_calls 并返回同序回执。
 
         snapshot 可指定本实例发布的子集，默认使用完整目录。auth 默认为空，单项可传
         字符串，多项按调用 ID 提供，只有声明内部凭证参数的工具会收到对应值。
+        binding 默认为空。提供时只为匹配的合法调用准备本批入口，返回前释放。
         快照归属错误或调用 ID 空白、重复会抛出 ValueError。
         例如 adapter.execute_tool_calls([ToolCall('1', 'echo', {'value': '甲'})])
         返回一条内容为甲的回执。
@@ -64,13 +69,36 @@ class ToolAdapter:
         calls = copy_calls(tool_calls)
         functions = {spec.name: spec.function for spec in view.specs}
         credentials = credentials_for(calls, functions, auth)
+        failures = {call.id: view.validate(call) for call in calls}
         results: list[ToolMessage] = []
-        for call in calls:
-            failure = view.validate(call)
-            if failure is not None:
-                results.append(ToolMessage(call.id, failure))
-            else:
-                results.append(self.route(call, functions, auth=credentials.get(call.id)))
+        with ExitStack() as resources:
+            enter = None
+            targets: set[str] = set()
+            if binding is not None:
+                targets = {s.name for s in view.specs if s.id in binding.tool_ids}
+                selected = tuple(
+                    c for c in calls if failures[c.id] is None and c.name in targets
+                )
+                if selected:
+                    try:
+                        enter = resources.enter_context(binding.for_calls(selected, credentials))
+                    except Exception:
+                        # 只让依赖这个入口的项失败，仍须结算同批普通工具。
+                        for call in selected:
+                            failures[call.id] = preparation_failure()
+            for call in calls:
+                failure = failures[call.id]
+                if failure is not None:
+                    results.append(ToolMessage(call.id, failure))
+                    continue
+                scope = nullcontext()
+                if enter is not None and call.name in targets:
+                    scope = enter(deepcopy(call))
+                with scope as target:
+                    results.append(self.route(
+                        call, functions, auth=credentials.get(call.id),
+                        invoke=partial(invoke_tool, context=target),
+                    ))
         return results
 
     @staticmethod

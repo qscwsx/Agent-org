@@ -26,6 +26,31 @@ assert (result.tool_call_id, result.content) == ('1', '甲')
 
 独立目录在构造时确定。用 `snapshot(selection=['echo'])` 限定本次发布范围。独立调用按输入顺序执行，省略 `snapshot` 时使用完整目录。它与宿主入口共用工具校验和路由，不创建 Worker、模型循环或沙箱。
 
+### 直接接入沙箱
+
+调用方先通过 [SandboxManager.open_session](windows-sandbox.md#建立绑定) 取得活动会话 `session`，并在会话工作区内准备可读的 `报价.txt`。以下接入片段在独立目录中发布八个沙箱工具，本次只选择 `read_file`。
+
+```python
+from agent_org.harness.capabilities.tools.adapter import ToolAdapter
+from agent_org.harness.capabilities.tools.builtin import sandbox_definitions
+from agent_org.harness.context.messages import ToolCall
+from agent_org.harness.sandbox_tools import sandbox_binding
+
+tools = ToolAdapter(sandbox_definitions())
+snapshot = tools.snapshot(['read_file'])
+call = ToolCall('read-1', 'read_file', {'path': '报价.txt'})
+with sandbox_binding(session, snapshot.specs) as binding:
+    result, = tools.execute_tool_calls(
+        [call], snapshot=snapshot, binding=binding, auth=session.session_id,
+    )
+assert result.tool_call_id == 'read-1'
+assert result.content['success']
+```
+
+[独立绑定](../../src/agent_org/harness/sandbox_tools.py)使用给定会话处理原调用号、作业短编号和批内文件版本。传入的定义决定哪些工具接入该会话。上下文退出时释放回调和订阅，会话仍由创建者关闭。同一会话同时只能有一个接入方，已经由 Worker 接管时请使用[宿主入口](#宿主直接调用)。退出后再使用旧入口，依赖它的调用会收到 `BATCH_PREPARATION_FAILED`。
+
+`binding` 指定目标，[`auth`](#传递调用凭证) 提供每次调用的凭证。只传其中一个不能获得沙箱权限。多次调用可复用同一个绑定，凭证须随每批分别传入。
+
 ## 一次工具调用如何完成
 
 | 阶段 | 负责的代码 | 行为 |

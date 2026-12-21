@@ -45,15 +45,15 @@ snapshot = host.tools.snapshot(state=state)
 
 ### 绑定与调用标识
 
-[挂载入口](../../src/agent_org/harness/sandbox_tools.py)按工具定义 ID 注册批次钩子，登记中断和清理回调。工具目录取决于注册、开关、作用域和本步选择。查询目录不访问沙箱。模型回合单独取得环境说明，实际操作仍由沙箱按本次凭证核验。卸载时先撤下钩子，最后一个使用者退出后释放订阅和回调。
+[WorkerRuntime.attach_sandbox](../../src/agent_org/harness/runtime.py) 核对挂载归属，并按工具定义 ID 注册批次钩子。独立调用方可直接[接入指定会话](tool-adapter.md#直接接入沙箱)。两种入口共用 [SandboxTools](../../src/agent_org/harness/sandbox_tools.py) 的批次准备、作业编号和回执处理。工具目录取决于注册、开关、作用域和本步选择。查询目录不访问沙箱。模型回合单独取得环境说明，实际操作仍由沙箱按本次凭证核验。卸载时先撤下钩子，最后一个使用者退出后释放订阅和回调。
 
 | 标识 | 核验方式 |
 | --- | --- |
 | `worker_id` | 挂载时与工作区绑定的 `agent_id` 匹配，恢复时还要核对[历史归属](worker.md#运行时工具作用域与历史)。 |
-| `call.id` | 在所属 Worker 和绑定内配对结果、查找回执。不同 Worker 可使用相同的调用号。 |
+| `call.id` | 在原绑定内配对结果、查找回执。独立会话之间可使用相同的调用号。 |
 | `session_id` | 沙箱为每代绑定生成，在同一状态库内以主键约束唯一。可信上层以内部字段 `auth` 逐次传入。模型不能提交凭证或用调用号代替凭证。 |
 
-例如 [`read_file`](../../src/agent_org/harness/capabilities/tools/builtin/filesystem/read_file.py) 只向模型公开业务参数和适用的扩展字段。准入后，[`sandbox_arguments()`](../../src/agent_org/harness/sandbox_tools.py) 提供所属会话的 `invoke` 和上层传入的 `auth`。工具透传凭证，接入层从调用上下文取出原调用号和用途，交给 [`SandboxSession.execute()`](../../src/agent_org/sandbox/session.py)。[`require_session()`](../../src/agent_org/sandbox/manager.py) 核实凭证指向预期会话对象，后端再检查状态、资源边界和具体操作权限。
+例如 [`read_file`](../../src/agent_org/harness/capabilities/tools/builtin/filesystem/read_file.py) 只向模型公开业务参数和适用的扩展字段。准入后，[工具包装器](../../src/agent_org/harness/capabilities/tools/builtin/sandbox.py) 取得本次专用的 `invoke` 和显式传入的 `auth`。`invoke` 保留原调用号、用途和写入条件，调用结束后失效。工具将参数和凭证经该入口交给 [`SandboxSession.execute()`](../../src/agent_org/sandbox/session.py)。[`require_session()`](../../src/agent_org/sandbox/manager.py) 核实凭证指向预期会话对象，后端再检查状态、资源边界和具体操作权限。
 
 通过 [WorkerTools](tool-adapter.md#传递调用凭证) 直接调用时，挂载凭证不自动补入请求。未挂载会话时由 [unbound_tool](../../src/agent_org/sandbox/session.py) 返回 `PERMISSION_DENIED`，不能凭另一个会话的 ID 选择后端。已挂载时缺失、失效和跨会话的凭证也由沙箱拒绝。准备写入条件、访问作业编号和执行工具均使用对应调用的凭证。
 

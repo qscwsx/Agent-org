@@ -18,7 +18,7 @@ def read_file(path: str, offset: int = 0, max_bytes: int | None = None):
     return {"path": path, "offset": offset, "max_bytes": max_bytes}
 ```
 
-[工具直接使用沙箱接口](2026-12-20-sandbox-tool-dependencies.md)解决如何脱离 Worker 取得调用入口。本议题另行处理业务函数签名和包装层的分工，沿用[逐次传递凭证](../../implemented/architecture/2026-12-16-tool-adapter-boundary.md)的约束。
+[工具直接使用沙箱接口](../../implemented/architecture/2026-12-20-sandbox-tool-dependencies.md)解决如何脱离 Worker 取得调用入口。本议题另行处理业务函数签名和包装层的分工，沿用[逐次传递凭证](../../implemented/architecture/2026-12-16-tool-adapter-boundary.md)的约束。
 
 ## 风险与验收
 

@@ -74,6 +74,30 @@ class ManagerTests(TestCase):
             operations={'fs.read': 'allow', 'fs.write': 'allow'},
         )
 
+    def test_direct_tool_session(self) -> None:
+        """由独立工具直接请求真实沙箱，缺少凭证时不能隐式使用已知会话。"""
+        from agent_org.harness.capabilities.tools.adapter import ToolAdapter
+        from agent_org.harness.capabilities.tools.builtin import sandbox_definitions
+        from agent_org.harness.sandbox_tools import sandbox_binding
+
+        session = self.manager.open_session(self.binding)
+        tools = ToolAdapter(sandbox_definitions())
+        snap = tools.snapshot(['write_file', 'read_file'])
+        write = ToolCall('存', 'write_file', {'path': '独立.txt', 'content': '甲'})
+        read = ToolCall('读', 'read_file', {'path': '独立.txt'})
+        with sandbox_binding(session, snap.specs) as binding:
+            denied, = tools.execute_tool_calls([write], binding=binding, snapshot=snap)
+            self.assertEqual(denied.content['error']['code'], 'PERMISSION_DENIED')
+            self.assertFalse((self.root / '独立.txt').exists())
+            saved, opened = tools.execute_tool_calls(
+                [write, read], binding=binding, snapshot=snap,
+                auth={'存': session.session_id, '读': session.session_id},
+            )
+            self.assertEqual(saved.content['status'], 'written')
+            self.assertEqual(opened.content['content'], '甲')
+        self.assertFalse(session.closed)
+        self.assertEqual(session.receipt('存')['status'], 'written')
+
     def test_host_owned_binding_and_stale_snapshot(self) -> None:
         '''从宿主挂载真实适配器。例如升级到可写后，旧快照、旧凭证均不能创建文件。'''
         reader = self.manager.open_session(replace(self.binding, profile_id=PermissionProfile.READ_ONLY))

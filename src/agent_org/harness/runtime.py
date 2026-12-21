@@ -6,7 +6,7 @@ from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from threading import Lock
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 from uuid import uuid4
 
 from . import configuration
@@ -113,10 +113,54 @@ class WorkerRuntime:
                 self._mcp = None
 
     def attach_sandbox(self, manager: SandboxManager, *, auth: str) -> SandboxTools:
-        '''使用可信凭证挂载本代会话。例如 state.attach_sandbox(manager, auth=sid)。'''
-        from .sandbox_tools import mount_sandbox
+        """挂载 manager 管理的会话，关键字 auth 是宿主持有的本代凭证。
 
-        return mount_sandbox(self, manager, auth=auth)
+        先核对归属和在途调用，再安装批次入口。跨事项、旧代未关闭或工具繁忙时
+        拒绝切换。返回的 SandboxTools 由本运行时在关闭时释放。
+        例如 bound = state.attach_sandbox(manager, auth=sid) 挂载指定会话。
+        """
+        from .sandbox_tools import SandboxTools
+
+        session = manager.session(auth)
+        scope = self.scope
+        if session.binding.agent_id != self.worker_id:
+            raise ValueError('SANDBOX_WORKER_MISMATCH')
+        with self._lock:
+            if scope.closed:
+                raise ValueError('TOOL_ADAPTER_CLOSED')
+            protected = {
+                spec.name for spec in scope.registry.specs()
+                if getattr(spec.function, 'uses_binding_reader', False)
+                or getattr(spec.function, 'requires_sandbox', False)
+            }
+            if scope.busy(protected):
+                raise ValueError('PLUGIN_BUSY: 请在沙箱调用完成后更换绑定。')
+            task = (session.binding.project_id, session.binding.task_id)
+            if self._task_key is not None and self._task_key != task:
+                raise ValueError('SANDBOX_TASK_MISMATCH')
+            previous = self.sandbox_tools
+            if previous is not None:
+                if not previous.session.closed:
+                    raise ValueError('SANDBOX_ALREADY_BOUND')
+                previous.close()
+            bound = SandboxTools(session)
+            bound.install(self.registry.specs(), register=scope.install_hook)
+            self.sandbox_tools = bound
+            self._task_key = task
+            if previous is None:
+                # 只登记一次，重绑后通过当前引用发出中断，避免保留旧绑定。
+                def interrupt() -> None:
+                    '''回合取消时调用 interrupt()，解除当前代的等待。'''
+                    if self.sandbox_tools is not None:
+                        self.sandbox_tools.interrupt()
+
+                def release() -> None:
+                    '''运行时收尾时调用 release()，卸下当前代回调。'''
+                    if self.sandbox_tools is not None:
+                        self.sandbox_tools.close()
+
+                self.add_cleanup(release, interrupt=interrupt)
+            return bound
 
     @contextmanager
     def turn(self, cancel: Callable[[], None]) -> Iterator[None]:
@@ -211,6 +255,24 @@ class WorkerRuntime:
                 (i['id'], i['description']) for i in self.skills.get_skill_descriptions()
             ),
         )
+
+    def tool_context(self, function: Callable, target: object | None) -> object | None:
+        """组合 function 需要的宿主输入，target 为本次准入获得的后端入口。
+
+        例如文件工具只取得目标调用入口。截图另外需要目录与开关，挂载后不可回退本地。
+        """
+        if getattr(function, 'uses_binding_reader', False):
+            from .capabilities.tools.builtin.common.view_image import (
+                ScreenshotReader, ScreenshotSource,
+            )
+
+            if self.sandbox_tools is not None and target is None:
+                raise RuntimeError('沙箱截图读取入口已撤销')
+            return ScreenshotSource(
+                self.context_directory, self.image_inputs_enabled,
+                cast(ScreenshotReader | None, target),
+            )
+        return self if getattr(function, 'requires_worker', False) else target
 
     def environment_for(self, snapshot: WorkerSnapshot) -> str:
         """单独生成本步的环境说明。例如 state.environment_for(snapshot)，未挂载返回空串。"""
