@@ -7,13 +7,24 @@ from copy import deepcopy
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, TypeAlias
 
-from ...context.messages import ToolCall
+from ...context.messages import ToolCall, ToolMessage
 
 if TYPE_CHECKING:
     from .contracts import ToolSpec
 
 CallScope: TypeAlias = Callable[[ToolCall], AbstractContextManager[None]]
 BoundCall: TypeAlias = Callable[[ToolCall], AbstractContextManager[object]]
+
+
+@dataclass(frozen=True)
+class BoundTarget:
+    """将本次执行入口与最终回执的接收者配对，工具只能取得 context。
+
+    例如 BoundTarget(invoke, save) 在业务函数和扩展完成之后由派发方调用 save(message)。
+    """
+
+    context: object
+    complete: Callable[[ToolMessage], None]
 
 
 @dataclass(frozen=True)

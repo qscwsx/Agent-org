@@ -81,7 +81,7 @@ with Host(sandbox_directory=None) as host:
 
 | 调用来源 | 缺失回执时的处理 |
 | --- | --- |
-| 已挂载的沙箱操作 | [SandboxTools.recovered](../../src/agent_org/harness/sandbox_tools.py) 核对投递记录和原调用回执。工具停用后，仍可根据台账中的工具名和调用号识别原操作。先恢复历史、后挂载沙箱时，保留待核对的调用。除原结果外，还可能返回未派发、结果正文未保留或旧绑定状态未知。 |
+| 已挂载的沙箱操作 | [SandboxTools.recovered](../../src/agent_org/harness/sandbox_tools.py) 按工具名和调用号核对[业务回执](background-jobs.md#暂停后的续聊投递)。工具停用后仍可核对原操作。先恢复历史、后挂载沙箱时，保留待核对的调用。缺少可验证的业务正文时仅报告状态，不补发底层输出。 |
 | `mcp__` 开头的远端工具 | 补记 `MCP_CALL_UNCONFIRMED` 和 `outcome="unknown"`。可用已授权的只读查询工具按业务编号或回执号核实。[MCP 故障处理](mcp-client.md#故障处理与恢复) |
 | 其他工具 | 补记 `TASK_CANCELLED`。这条记录不能证明外部操作从未发生。没有沙箱身份的旧记录若关联了未挂载沙箱的 Worker，缺失的沙箱操作回执也按取消处理。 |
 

@@ -10,7 +10,7 @@ from typing import cast
 from ...context.messages import ToolCall, ToolMessage
 from ...log import LogWriteError, observed, record
 from ...log.tool_arguments import diagnostic_arguments
-from .batch import CredentialHook, preparation_failure
+from .batch import BoundTarget, CredentialHook, preparation_failure
 from .contracts import ToolSpec, invoke_tool
 from .registry import ToolRegistry
 from .snapshot import ToolSnapshot
@@ -95,10 +95,14 @@ class ToolAdapter:
                 if enter is not None and call.name in targets:
                     scope = enter(deepcopy(call))
                 with scope as target:
-                    results.append(self.route(
+                    context = target.context if isinstance(target, BoundTarget) else target
+                    message = self.route(
                         call, functions, auth=credentials.get(call.id),
-                        invoke=partial(invoke_tool, context=target),
-                    ))
+                        invoke=partial(invoke_tool, context=context),
+                    )
+                    if isinstance(target, BoundTarget):
+                        target.complete(message)
+                    results.append(message)
         return results
 
     @staticmethod

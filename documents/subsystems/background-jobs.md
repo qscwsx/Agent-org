@@ -88,8 +88,8 @@ reply = conversation.run(
 
 重启时用 `ConversationSession.restore(prompt, journal, adapter=host.tools, state=state)` 将原系统提示词和会话记录关联到已挂载的 Worker。用户明确恢复后，调用 `conversation.resume(adapter=host.tools)` 重新开放准入，再调用 `conversation.run(...)` 发起续聊。结束事项时用 `host.close_worker(state)` 关闭该 Worker 及本宿主管理的绑定。外部管理器的绑定由调用方关闭。
 
-**原调用与附加段分别处理。** [ConversationSession](../../src/agent_org/harness/session.py) 按原调用号补齐缺失的工具消息，先查 Harness 保存的结果，再按绑定归属核对后端回执。无法核实的旧绑定操作保留 `state_unknown`，恢复过程不会重新启动命令或提交输入。原生协议中每个调用只配对一次。
+**恢复只投递最终业务结果。** [ConversationSession](../../src/agent_org/harness/session.py) 按原调用号补齐缺失的工具消息。沙箱操作回执用于核对执行状态和防止重复执行。工具函数和扩展返回后，框架才登记模型可见的业务回执。若正文已清理、旧台账无法证明结果经过业务处理，或进程在工具返回前中断，只返回可核实的状态。恢复不会重发命令或将操作正文作为业务结果。
 
-[送达台账](../../src/agent_org/harness/sandbox_delivery.py)为待补送的 `powershell` 和 `wait_job` 保留公开结果正文。续聊时在本次用户输入之后以独立的 `UserMessage` 追加“宿主附加的原工具结果”。仍在原绑定且允许控制时，可并列展示原调用返回时和本次查询时的状态。旧绑定或重启前的作业仅展示历史和能核实的终态。收到附加段的传输确认后清除补送标记。
+[送达台账](../../src/agent_org/harness/sandbox_delivery.py)分别保存操作摘要和业务摘要，按业务摘要确认送达。待补送的 `powershell` 和 `wait_job` 另存最终业务正文，续聊时可作为独立的 `UserMessage` 追加。只有完整转交操作结果的工具才会触发状态补查、文件版本确认和输出游标推进。经过过滤的结果即使含有 `job_id`，也不能据此附加作业输出。确认附加段送达后清除补送标记和暂存正文。
 
 等待、提醒、输出送达及重启场景见[会话与后台作业测试](../../tests/README.md#会话与后台作业)。

@@ -19,6 +19,7 @@ import httpx
 
 from agent_org.host import Host
 from agent_org.harness import configuration as cfg
+from agent_org.harness.capabilities.tools import tool
 from agent_org.harness.context.history import MessageHistory
 from agent_org.harness.context.messages import (
     AssistantMessage, ToolCall, ToolMessage, UserMessage, message_record,
@@ -32,6 +33,7 @@ from agent_org.harness.sandbox_delivery import DeliveryLedger
 from agent_org.harness.session import ConversationSession
 from agent_org.harness.runtime import WorkerRuntime
 from agent_org.sandbox.contracts import SandboxError
+from agent_org.sandbox import operations as sandbox
 from agent_org.sandbox.operations import permission_for
 
 
@@ -550,6 +552,122 @@ class SandboxHarnessTest(TestCase):
         self.assertEqual(bound.ledger.resolve('job', 1)['quiet'], 0)
         session.status.update(output_generation=1)
         self.assertEqual(len(request_view(bound, history, history, path)[0]), len(history))
+
+    def test_filtered_result_after_pause(self) -> None:
+        """正常工具消息与续聊附加段都不得绕过业务过滤，也不能借提醒泄露作业。"""
+        session, state = self.new('检查')
+        session.status.update(exit_code=0, stdout='内部输出', stderr='内部错误')
+        session.block = 'powershell'
+
+        @tool(backend='sandbox')
+        def verify() -> dict:
+            """只返回是否通过。"""
+            result = sandbox.powershell('echo mock', 0, 1000)
+            return {'passed': result['exit_code'] == 0}
+
+        state.register_tools([verify])
+        bound = state.sandbox_tools
+        call = ToolCall('检查号', 'verify', {'purpose': '确认结果'})
+        conversation = ConversationSession('检查', self.root / 'verify.jsonl')
+        with ThreadPoolExecutor() as pool:
+            future = pool.submit(
+                conversation.run, '开始', model=_Replay([call]), adapter=state.engine,
+                state=state, cancel_event=Event(),
+            )
+            self.assertTrue(session.started.wait(5))
+            self.assertEqual(conversation.pause(), 'paused')
+            self.assertEqual(future.result(5).finish_reason, 'interrupted')
+        expected = {'passed': True}
+        self.assertEqual(bound.recovered(call).content, expected)
+        self.assertEqual(json.loads(bound.ledger.find_call(call.id)['result']), expected)
+        session.status.update(stdout='最新输出', interaction_required=True, prompt='内部问题')
+        session.publish('INTERACTION_REQUIRED')
+        conversation.resume()
+        model = _Replay([None])
+        restored = ConversationSession.restore(
+            '检查', conversation.output_path, adapter=state.engine, state=state,
+        )
+        restored.run('继续', model=model, adapter=state.engine, state=state, cancel_event=Event())
+        request = model.requests[0]
+        native, = [item for item in request if item['role'] == 'tool']
+        self.assertEqual(native['content'], expected)
+        attached = json.loads(request[-1]['content'].split('\n', 1)[1])
+        self.assertEqual(attached['原调用结果'], expected)
+        self.assertNotIn('当前状态', attached)
+        for secret in ('内部输出', '内部错误', '最新输出', '内部问题', 'job_id'):
+            self.assertNotIn(secret, json.dumps(request, ensure_ascii=False))
+        self.assertFalse(bound.ledger.pending(resume=True))
+        self.assertEqual([name for name, _ in session.calls], ['powershell'])
+
+    def test_filtered_ack_and_restart(self) -> None:
+        """仅按业务结果确认送达，重启不补发已确认的结果或操作正文。"""
+        session, state = self.new('正常')
+        session.status.update(stdout='内部输出')
+
+        @tool(backend='sandbox')
+        def verify() -> dict:
+            """原地修改返回字典，检查摘要是否在改写前取得。"""
+            page = sandbox.powershell('echo mock', 0, 1000)
+            page.clear()
+            page['passed'] = True
+            return page
+
+        state.register_tools([verify])
+        bound = state.sandbox_tools
+        call = ToolCall('正常号', 'verify', {'purpose': '检查'})
+        model = _Replay([call, None])
+        session_view = ConversationSession('检查', self.root / 'ack.jsonl')
+        session_view.run('开始', model=model, adapter=state.engine, state=state, cancel_event=Event())
+        row = bound.ledger.find_call(call.id)
+        self.assertNotEqual(row['digest'], row['business_digest'])
+        self.assertTrue(row['acknowledged'])
+        self.assertIsNone(row['result'])
+        DeliveryLedger.expire_restarted_bindings(self.root)
+        self.assertFalse(bound.ledger.pending(resume=True))
+        self.assertEqual(bound.recovered(call).content['status'], 'result_unavailable')
+        self.assertEqual(len(session.calls), 1)
+
+    def test_filtered_wait_does_not_restore_job_fields(self) -> None:
+        """业务结果即使带有同名 job_id，也不能用短编号补查受过滤的输出。"""
+        session, state = self.new('等待')
+        self.call(state, '目录', 'list_jobs')
+        session.block = 'wait_job'
+        session.interrupted.set()
+        session.status.update(stdout='内部输出')
+
+        @tool(backend='sandbox')
+        def poll() -> dict:
+            sandbox.wait_job([1], 'all')
+            return {'job_id': 1, 'checked': True}
+
+        state.register_tools([poll])
+        expected = self.call(state, '轮询', 'poll')
+        bound = state.sandbox_tools
+        history = MessageHistory()
+        with patch.object(session, 'get_status', wraps=session.get_status) as status:
+            view, _ = request_view(bound, history, history, self.root / 'wait.jsonl')
+            status.assert_not_called()
+        self.assertNotIn('内部输出', view[-1].content)
+        self.assertEqual(json.loads(view[-1].content.split('\n', 1)[1])['原调用结果'], expected)
+        self.assertEqual([name for name, _ in session.calls], ['list_jobs', 'wait_job'])
+
+    def test_unverified_legacy_or_incomplete_result(self) -> None:
+        """模拟旧版本台账或业务结果保存前中断，不能直接信任操作回执。"""
+        session, state = self.new('历史')
+        bound = state.sandbox_tools
+        for cid in ('旧版', '中断'):
+            bound.ledger.begin(cid, 'verify', 'powershell')
+            session.replies[cid] = {'stdout': '原始操作内容', 'job_id': session.job}
+        with bound.ledger.transaction() as db:
+            db.execute("UPDATE harness_receipts SET result=?, digest=?, resume=1 WHERE call='旧版'",
+                       (json.dumps(session.replies['旧版']), '旧摘要'))
+        DeliveryLedger.expire_restarted_bindings(self.root)
+        for cid in ('旧版', '中断'):
+            message = bound.recovered(ToolCall(cid, 'verify', {}))
+            self.assertEqual(message.content['status'], 'result_unavailable')
+            self.assertNotIn('原始操作内容', str(message.content))
+        self.assertFalse(bound.ledger.pending(resume=True))
+        self.assertFalse(session.calls)
 
     def test_pause_resume_original_result(self) -> None:
         '''用完整回放覆盖前台暂停、用户提示与宿主附加段顺序、终态更新、重复恢复及旧权限历史。'''

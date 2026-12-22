@@ -15,7 +15,7 @@ from agent_org.sandbox.contracts import SandboxError
 from . import configuration
 from .context.history import MessageHistory
 from .context.messages import ToolMessage, UserMessage
-from .sandbox_delivery import quiet_generation, result_digest, result_pages
+from .sandbox_delivery import original_result, quiet_generation, result_digest, result_pages
 
 if TYPE_CHECKING:
     from .model.base import ModelAdapter
@@ -32,17 +32,26 @@ class _Notice:
     user_id: int | None = None
 
 
-def _body(value: object) -> dict[str, object] | None:
-    '''从真实工具回执提取 JSON 对象。示例：完整文本可被解析，压缩摘要不会匹配。'''
+_MISSING = object()
+
+
+def _delivered(value: object, digest: str) -> object:
+    """按业务摘要匹配原值或协议封装后的文本，区分合法空值与未送达。"""
+    if result_digest(value) == digest:
+        return value
     if isinstance(value, list):
         value = ''.join(part['text'] for part in value
                         if isinstance(part, dict) and isinstance(part.get('text'), str))
+        if result_digest(value) == digest:
+            return value
     if isinstance(value, str):
         try:
             value = json.loads(value)
         except ValueError:
-            return None
-    return value if isinstance(value, dict) else None
+            return _MISSING
+        if result_digest(value) == digest:
+            return value
+    return _MISSING
 
 
 def _briefs(
@@ -114,10 +123,19 @@ def _resume_notices(bound: SandboxTools, allow_control: bool) -> list[_Notice]:
     notices: list[_Notice] = []
     for row in bound.ledger.pending(resume=True):
         original = json.loads(row['result'])
+        if result_digest(original) != row['business_digest']:
+            continue
         info: dict[str, object] = {
             '工具': row['tool'], '原调用返回时刻': row['observed'], '原调用结果': original,
         }
         page: dict[str, object] = {}
+        if not original_result(row):
+            # 加工后的业务结果可能恰好含 job_id，不能据此补查或投递任何作业内容。
+            notices.append(_Notice(
+                '【宿主附加的原工具结果】\n' + json.dumps(info, ensure_ascii=False),
+                page, resume=(row['session'], row['call']),
+            ))
+            continue
         if row['session'] != bound.session.session_id or not row['live']:
             info['绑定'] = '旧绑定历史' if row['session'] != bound.session.session_id else '重启前作业历史'
             known: list[dict[str, object]] = []
@@ -158,9 +176,11 @@ def request_view(
     for message in model_history:
         if not isinstance(message, ToolMessage) or message.tool_call_id not in pending:
             continue
-        value = _body(message.content)
         row = pending[message.tool_call_id]
-        if row['live'] and value is not None and result_digest(value) == row['digest']:
+        if not row['live'] or not original_result(row):
+            continue
+        value = _delivered(message.content, row['business_digest'])
+        if isinstance(value, dict):
             shown.extend(result_pages(value))
     notices = [_Notice(row['content'], {}, user_id=row['id']) for row in bound.ledger.user_messages()]
     allow_control = bound.description()['operations'].get('command.control') == 'allow'
@@ -181,10 +201,11 @@ def request_view(
             role = message.get('role')
             content = message.get('content')
             if role == 'tool':
-                value = _body(content)
                 call = message.get('tool_call_id')
-                if call in pending and value is not None and result_digest(value) == pending[call]['digest']:
-                    bound.confirm_result(call, value)
+                if call in pending and 'content' in message:
+                    value = _delivered(content, pending[call]['business_digest'])
+                    if value is not _MISSING:
+                        bound.confirm_result(call, value)
             elif role == 'user':
                 if isinstance(content, str):
                     text_parts.append(content)

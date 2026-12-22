@@ -13,10 +13,11 @@ from agent_org.sandbox.contracts import SandboxError
 
 from . import configuration as cfg
 from .context.messages import ToolCall, ToolMessage
-from .sandbox_delivery import DeliveryLedger, quiet_generation, result_digest, result_pages
+from .sandbox_delivery import (
+    DeliveryLedger, original_result, quiet_generation, result_digest, result_pages,
+)
 from .sandbox_scheduler import scheduler_for
-from .capabilities.tools.batch import BoundCall, CredentialHook
-from .capabilities.tools.builtin.sandbox import Invoke
+from .capabilities.tools.batch import BoundCall, BoundTarget, CredentialHook
 from .capabilities.tools.contracts import ToolSpec
 
 if TYPE_CHECKING:
@@ -195,7 +196,10 @@ class SandboxTools:
     def candidate_jobs(self) -> tuple[str, ...]:
         '''取得需要复核提醒的作业。示例：for job in bound.candidate_jobs(): ...。'''
         with self._lock:
-            return tuple(sorted(self._candidates))
+            candidates = self._candidates.copy()
+        if not candidates:
+            return ()
+        return tuple(sorted(candidates & self.ledger.active_jobs()))
 
     def interrupt(self) -> None:
         '''只解除前台调用或队列等待。示例：AgentLoop 中断当前回合时调用。'''
@@ -345,10 +349,10 @@ class SandboxTools:
     @contextmanager
     def dispatch(
         self, call: ToolCall, condition: _Condition | SandboxError, quiet_in_batch: dict[str, int],
-    ) -> Iterator[Invoke | ScreenshotReader]:
+    ) -> Iterator[BoundTarget | ScreenshotReader]:
         """为 call 提供限本次使用的入口，携带原调用号、写入条件和批内静默进度。
 
-        例如 with bound.dispatch(call, condition, quiet) as invoke，退出后入口失效。
+        例如 with bound.dispatch(call, condition, quiet) as target，退出后入口失效。
         截图有单独的读取接口，不走命令和作业派发。
         """
         with self._using_binding():
@@ -356,10 +360,13 @@ class SandboxTools:
                 yield self.read_screenshot
                 return
             active = True
+            operation_digest: str | None = None
+            resume = False
 
             def invoke(
                 action: str, arguments: dict[str, object], *, auth: str | None,
             ) -> dict[str, object]:
+                nonlocal operation_digest, resume
                 if not active:
                     raise RuntimeError('沙箱入口已过期')
                 if isinstance(condition, SandboxError):
@@ -367,14 +374,32 @@ class SandboxTools:
                 try:
                     # 作业编号和回执属于本代会话，使用前由沙箱核对本次凭证。
                     with self.session.admission(auth):
-                        return self._invoke(
+                        result, paused = self._invoke(
                             action, arguments, auth, call, condition, quiet_in_batch,
                         )
+                        if paused is not None:
+                            # 业务函数可能原地修改字典，交回之前先固定操作摘要。
+                            operation_digest = result_digest(result)
+                            resume = paused
+                        return result
                 except SandboxError as error:
                     return error.result()
 
+            def complete(message: ToolMessage) -> None:
+                """业务函数及扩展都完成后，只保存允许投递给模型的内容。"""
+                if operation_digest is None:
+                    return
+                if not active or message.tool_call_id != call.id:
+                    raise RuntimeError('回执与本次调用不匹配')
+                content = message.content
+                if isinstance(content, dict) and 'file_changes' in content:
+                    content = {k: v for k, v in content.items() if k != 'file_changes'}
+                self.ledger.result(
+                    call.id, content, operation_digest=operation_digest, resume=resume,
+                )
+
             try:
-                yield invoke
+                yield BoundTarget(invoke, complete)
             finally:
                 active = False
 
@@ -401,8 +426,8 @@ class SandboxTools:
     def _invoke(
         self, name: str, arguments: dict[str, object], auth: str | None, call: ToolCall,
         condition: _Condition, quiet_in_batch: dict[str, int],
-    ) -> dict[str, object]:
-        """在原会话内转换作业编号，保留调用号与后端回执。"""
+    ) -> tuple[dict[str, object], bool | None]:
+        """返回操作结果和中断标记。未进入沙箱操作账本时标记为 None。"""
         params = {key: value for key, value in arguments.items() if value is not None}
         if isinstance(call.arguments, dict) and 'purpose' in call.arguments:
             params['purpose'] = call.arguments['purpose']
@@ -437,7 +462,9 @@ class SandboxTools:
                 }
                 options['cursors'] = {row['internal']: row['cursor'] for row in jobs}
         except LookupError as error:
-            return {'success': False, 'error': {'code': 'UNKNOWN_REFERENCE', 'message': str(error)}}
+            return {
+                'success': False, 'error': {'code': 'UNKNOWN_REFERENCE', 'message': str(error)},
+            }, None
         self.ledger.begin(call.id, call.name, name)
         waiting = self.scheduler.waiting('WAITING_TOOL') if name == 'wait_job' else nullcontext()
         with waiting:
@@ -452,26 +479,30 @@ class SandboxTools:
                 raw.get('wake_reason') == 'interrupted' or
                 (self._loop is not None and self._loop.cancel_event.is_set())
             )
-            self.ledger.result(call.id, result, resume=paused)
-        return result
+        return result, paused
 
     def recovered(self, call: ToolCall) -> ToolMessage:
         '''只为原调用补配对回执，核对已启动、未派发和结果待确认。示例：recovered(call)。'''
         row = self.ledger.find_call(call.id)
         if row is not None and row['tool'] != call.name:
             result = SandboxError('REQUEST_CONFLICT', '回执与原工具不匹配').result()
-        elif row is not None and row['result'] is not None:
+        elif (row is not None and row['business_digest'] is not None
+              and row['result'] is not None):
             result = json.loads(row['result'])
+            if result_digest(result) != row['business_digest']:
+                result = {'success': False, 'status': 'result_unavailable', 'error': {
+                    'code': 'RESULT_BODY_UNAVAILABLE', 'message': '业务回执与原记录不匹配。',
+                }}
         elif row is None or row['session'] == self.session.session_id:
             raw = self.session.receipt(call.id)
-            if raw is not None:
-                result = self.project(raw, live=row is None or bool(row['live']))
-                action = row['action'] if row is not None else call.name
-                self.ledger.begin(call.id, call.name, action)
-                self.ledger.result(call.id, result, resume=action in {'powershell', 'wait_job'})
-            elif row is not None and row['digest'] is not None:
+            # 崩溃可能发生在执行后、工具过滤前。操作回执只能证明状态，不能代替业务正文。
+            if raw is not None and raw.get('status') == 'state_unknown':
+                result = {'success': False, 'status': 'state_unknown', 'error': {
+                    'code': 'EXECUTION_STATE_UNKNOWN', 'message': '原操作结果待核实，请勿重复执行。',
+                }}
+            elif raw is not None or (row is not None and row['digest'] is not None):
                 result = {'success': False, 'status': 'result_unavailable', 'error': {
-                    'code': 'RESULT_BODY_UNAVAILABLE', 'message': '已执行的原调用正文未保留，请重新读取。',
+                    'code': 'RESULT_BODY_UNAVAILABLE', 'message': '业务回执未保留，请先核实原操作。',
                 }}
             else:
                 result = {'success': False, 'status': 'not_started', 'error': {'code': 'NOT_DISPATCHED'}}
@@ -480,12 +511,13 @@ class SandboxTools:
                       'error': {'code': 'PREVIOUS_BINDING_STATE_UNKNOWN'}}
         return ToolMessage(call.id, result)
 
-    def confirm_result(self, call_id: str, value: dict[str, object]) -> None:
+    def confirm_result(self, call_id: str, value: object) -> None:
         '''由可信交付边界确认结果。示例：完整送达 result 后传入其 call_id 与正文。'''
         row = self.ledger.find_call(call_id)
         if (row is None or row['session'] != self.session.session_id
-                or row['acknowledged'] or row['digest'] != result_digest(value)):
+                or row['acknowledged'] or row['business_digest'] != result_digest(value)):
             return
-        if row['action'] == 'read_file':
+        complete = original_result(row) and isinstance(value, dict)
+        if complete and row['action'] == 'read_file':
             self.session.confirm_read(call_id)
-        self.ledger.received(value, self.ledger.round(), call=call_id)
+        self.ledger.received(value if complete else {}, self.ledger.round(), call=call_id)
