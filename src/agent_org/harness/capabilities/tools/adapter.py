@@ -10,7 +10,7 @@ from typing import cast
 from ...context.messages import ToolCall, ToolMessage
 from ...log import LogWriteError, observed, record
 from ...log.tool_arguments import diagnostic_arguments
-from .batch import BoundTarget, CredentialHook, preparation_failure
+from .batch import BoundTarget, CredentialHook, finish_call, preparation_failure
 from .contracts import ToolSpec, invoke_tool
 from .registry import ToolRegistry
 from .snapshot import ToolSnapshot
@@ -100,9 +100,7 @@ class ToolAdapter:
                         call, functions, auth=credentials.get(call.id),
                         invoke=partial(invoke_tool, context=context),
                     )
-                    if isinstance(target, BoundTarget):
-                        target.complete(message)
-                    results.append(message)
+                    results.append(finish_call(message, target))
         return results
 
     @staticmethod

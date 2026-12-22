@@ -12,7 +12,7 @@ from .log import LogWriteError, record
 from .runtime import WorkerRuntime
 from .capabilities.tools.adapter import ToolAdapter, credentials_for
 from .capabilities.tools.batch import (
-    BatchInput, BoundCall, BoundTarget, CallScope, CredentialHook, preparation_failure,
+    BatchInput, BoundCall, BoundTarget, CallScope, CredentialHook, finish_call, preparation_failure,
 )
 from .capabilities.tools.contracts import invoke_tool
 from .capabilities.tools.dispatcher import dispatch_batch
@@ -289,9 +289,7 @@ def run_batch(
                 inputs = state.context.tool_context(registry[call.name], context)
                 invoke_bound = partial(invoke_tool, context=inputs)
                 message = state.extensions.dispatch(call, registry, execute, cancelled=stopped())
-                if isinstance(target, BoundTarget):
-                    target.complete(message)
-                return message
+                return finish_call(message, target)
         except LogWriteError:
             raise
         except Exception:

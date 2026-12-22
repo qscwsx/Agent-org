@@ -8,7 +8,7 @@ import inspect
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import Barrier
+from threading import Barrier, Event
 from typing import Annotated
 from unittest import TestCase
 from unittest.mock import patch
@@ -19,13 +19,14 @@ from agent_org.harness.capabilities.tools import ToolSpec, tool
 from agent_org.harness.capabilities.tools.adapter import ToolAdapter
 from agent_org.harness.capabilities.tools.builtin import sandbox_definitions
 from agent_org.harness.capabilities.tools.presentation import PurposeExtension
-from agent_org.harness.context.messages import ToolCall
+from agent_org.harness.context.messages import ToolCall, ToolMessage
 from agent_org.harness.model.protocol_model import ProtocolModel
+from agent_org.harness.session import ConversationSession
 from agent_org.harness.sandbox_delivery import DeliveryLedger
 from agent_org.harness.sandbox_tools import sandbox_binding
 from agent_org.sandbox import operations as sandbox
 from agent_org.sandbox.storage import connect
-from test_sandbox_harness import _Binding
+from test_sandbox_harness import _Binding, _Replay
 
 
 @tool(backend="sandbox")
@@ -333,6 +334,49 @@ class SandboxDecoratorTest(TestCase):
             row, = bound.ledger.pending(resume=True)
             self.assertEqual((row['tool'], row['action']), ('launch', 'powershell'))
             self.assertEqual(bound.recovered(start).content, result.content)
+            self.assertEqual(len(self.session.calls), 2)
+
+    def test_bad_output_stays_out_of_history_and_ledger(self) -> None:
+        """隔离一个已执行但返回值无法传输的工具，保留同批结果和续聊能力。"""
+        @tool(backend='sandbox')
+        def verify() -> dict:
+            sandbox.powershell('echo mock', 0, 1000)
+            return {'filename': Path('内部文件名')}
+
+        def plain() -> dict:
+            return {'filename': Path('内部文件名')}
+
+        def echo() -> str:
+            return '保留'
+
+        calls = [ToolCall(name, name, {}) for name in ('verify', 'plain', 'echo')]
+        adapter = ToolAdapter([verify, plain, echo])
+        with sandbox_binding(self.session, adapter.snapshot().specs) as binding:
+            bad, other, good = adapter.execute_tool_calls(
+                calls, binding=binding, auth={'verify': self.session.session_id},
+            )
+        for result in (bad, other):
+            self.assertEqual(result.content['error']['code'], 'INVALID_TOOL_RESULT')
+            self.assertNotIn('内部文件名', str(result.content))
+        self.assertEqual(good.content, '保留')
+
+        with Host(sandbox_directory=None) as host:
+            state = host.open_worker('文件')
+            state.register_tools([verify, plain])
+            bound = state.attach_sandbox(self.session.manager, auth=self.session.session_id)
+            session = ConversationSession('测试', self.root / 'bad-output.jsonl')
+            first = _Replay([ToolCall('一', 'verify', {'purpose': '检查'}),
+                             ToolCall('二', 'plain', {'purpose': '检查'}), None])
+            for model in (first, _Replay([None])):
+                session.run('继续', model=model, state=state, adapter=host.tools,
+                            cancel_event=Event())
+                self.assertNotIn('内部文件名', json.dumps(model.requests, ensure_ascii=False))
+                results = [m for m in session.history if isinstance(m, ToolMessage)]
+                self.assertEqual([m.tool_call_id for m in results], ['一', '二'])
+                for result in results:
+                    self.assertEqual(result.content['error']['code'], 'INVALID_TOOL_RESULT')
+            self.assertTrue(bound.ledger.find_call('一')['acknowledged'])
+            self.assertFalse(bound.ledger.pending(resume=True))
             self.assertEqual(len(self.session.calls), 2)
 
     def test_three_protocols(self) -> None:

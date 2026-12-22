@@ -5,6 +5,7 @@ from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager
 from copy import deepcopy
 from dataclasses import dataclass
+import json
 from typing import TYPE_CHECKING, TypeAlias
 
 from ...context.messages import ToolCall, ToolMessage
@@ -25,6 +26,28 @@ class BoundTarget:
 
     context: object
     complete: Callable[[ToolMessage], None]
+
+
+def finish_call(message: ToolMessage, target: object) -> ToolMessage:
+    """在写入台账和历史之前检查最终业务结果，避免一个错误结果中断整批调用。
+
+    例如 finish_call(message, target) 将含 Path 的回执替换为同一调用号的失败消息。
+    target 为当前执行入口，可以为空。此时工具可能已执行，不能自动重试。
+    """
+    try:
+        json.dumps(message.content, allow_nan=False, sort_keys=True)
+    except (TypeError, ValueError, RecursionError, OverflowError):
+        message = ToolMessage(message.tool_call_id, {
+            'success': False,
+            'outcome': 'unknown',
+            'error': {
+                'code': 'INVALID_TOOL_RESULT',
+                'message': '工具返回值无法编码为 JSON，操作可能已执行，请先核实。',
+            },
+        })
+    if isinstance(target, BoundTarget):
+        target.complete(message)
+    return message
 
 
 @dataclass(frozen=True)

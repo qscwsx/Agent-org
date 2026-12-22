@@ -70,6 +70,7 @@ assert result.content['success']
 | 派发开始时已取消，或准入时发现注册、绑定或函数已失效 | `TASK_CANCELLED` 或 `TOOL_REVOKED` | 否 |
 | 沙箱拒绝操作或审批未通过 | 后端返回 `PERMISSION_DENIED` 或 `APPROVAL_REJECTED` 等结果 | 否 |
 | 业务函数抛出超时或一般异常 | `TOOL_TIMEOUT` 或 `TOOL_EXECUTION_ERROR`，`outcome` 为 `unknown`。日志写入异常单独抛出 | 否 |
+| 最终业务结果无法编码为 JSON | [结算入口](../../src/agent_org/harness/capabilities/tools/batch.py)在写入投递台账和历史前返回 `INVALID_TOOL_RESULT`，保留调用号，`outcome` 为 `unknown`。同批其他项和后续回合可继续 | 否 |
 
 ## 快照与调用资格
 
