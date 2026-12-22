@@ -23,6 +23,14 @@ def read_file(path: str, offset: int = 0):
 
 [工具直接使用沙箱接口](../../implemented/architecture/2026-12-20-sandbox-tool-dependencies.md)解决如何脱离 Worker 取得调用入口。本议题另行处理业务函数签名和包装层的分工，沿用[逐次传递凭证](../../implemented/architecture/2026-12-16-tool-adapter-boundary.md)的约束。
 
+## 已确定的名称与 ID 规则
+
+`@tool` 沿用 Python 函数名作为模型调用名，首版不提供 `name` 或 `id` 参数。包装后保留原函数名。[注册系统](../../../../src/agent_org/harness/capabilities/tools/registry.py)负责检查名称和 ID 冲突，不自动改名。
+
+以 `read_file` 为例，[内置清单](../../../../src/agent_org/harness/capabilities/tools/builtin/manifest.json)用 `function_name` 定位函数，维护插件 ID `sandbox.read` 和显示名称“读取文件”。[ToolSpec.from_function](../../../../src/agent_org/harness/capabilities/tools/contracts.py) 用插件 ID 和函数名生成内部工具 ID `sandbox.read.read_file`。模型只用 `read_file` 发起调用。
+
+别名可以在 Python 函数改名后保留原调用名，但会让清单、工具依赖和调用路由需要区分两套名称。采用函数名后，重命名会改变模型调用名和自动生成的工具 ID，需要一起核对清单和引用方。
+
 ## 后端声明的边界
 
 `backend="sandbox"` 表示工具需要沙箱服务。工具声明不指定操作系统、解释器或会话，也不授予权限。由 Host 检测运行平台并加载适用实现是后续方案。具体后端的安装、选择及切换另行讨论。
@@ -35,3 +43,4 @@ def read_file(path: str, offset: int = 0):
 2. 同一工具并发服务两个调用方，即使调用号相同，也只能使用各自的入口和凭证。禁止在注册时捕获会话凭证，普通工具不得收到沙箱凭证。
 3. 缺少或误用凭证时仍由沙箱给出结果。模型伪造的内部参数不能覆盖可信输入。保留写入条件、作业编号转换和结果配对，确保一次业务调用只执行一次。
 4. 用同一组输入比对八个沙箱工具迁移前后交给后端的参数及回执。省略 `offset` 时，`read_file` 使用默认值 `0`。同批 `write_file` 准备和执行使用同一路径，普通工具返回的字典不会触发后端调用。
+5. 核对包装前后的函数名、模型调用名、工具 ID 和插件开关保持一致。两个不同定义在同一作用域内发生名称或 ID 冲突时，注册失败并保留原定义。
