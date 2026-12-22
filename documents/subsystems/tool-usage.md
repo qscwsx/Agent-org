@@ -6,7 +6,9 @@
 
 每次请求前，[AgentLoop](../../src/agent_org/harness/agent_loop/loop.py) 取得本步的[WorkerSnapshot](../../src/agent_org/harness/capabilities/tools/scope.py)。`snapshot.model_tools()` 给出模型接口的工具定义，`snapshot.schemas()` 给出本地校验用的 Schema。`strict_tools` 控制说明和示例的严格格式。[通用 ProtocolModel](../../src/agent_org/harness/model/protocol_model.py) 不会自动启用严格传输。核对参数时要使用发起请求时的快照和协议模式。
 
-本地工具注册时会从函数签名提取可序列化的默认值，并按显式传参的字段规则校验。默认值不满足类型、枚举或范围等约束时，注册失败，`INVALID_TOOL_DEFAULT` 指出工具、参数和违反的约束。同批其他工具不会部分注册。进程内专用的不可序列化标记不写入 Schema。
+本地工具按公开参数逐项解析输入注解。只在 `TYPE_CHECKING` 中导入的返回类型不影响输入约束。输入注解本身无法解析时，`INVALID_TOOL_ANNOTATION` 指出工具和参数。
+
+注册时会从函数签名提取可序列化的默认值，并按显式传参的字段规则校验。默认值不满足类型、枚举或范围等约束时，注册失败，`INVALID_TOOL_DEFAULT` 指出工具、参数和违反的约束。同批其他工具不会部分注册。进程内专用的不可序列化标记不写入 Schema。
 
 [严格参数编解码](../../src/agent_org/harness/capabilities/tools/strict_codec.py)要求列全字段。对 `limit: int | None = 10`，使用默认值时填 `10`，显式的 `null` 传给函数为 `None`。对 `offset: int = 0`，严格格式的占位 `null` 解码为省略，普通调用传入 `null` 则校验失败。[参数示例测试](../../tests/test_tool_defaults.py)
 

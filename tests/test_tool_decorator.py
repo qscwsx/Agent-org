@@ -9,7 +9,7 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Barrier, Event
-from typing import Annotated
+from typing import TYPE_CHECKING, Annotated
 from unittest import TestCase
 from unittest.mock import patch
 
@@ -27,6 +27,9 @@ from agent_org.harness.sandbox_tools import sandbox_binding
 from agent_org.sandbox import operations as sandbox
 from agent_org.sandbox.storage import connect
 from test_sandbox_harness import _Binding, _Replay
+
+if TYPE_CHECKING:
+    from typing import Any as TypeCheckingOnly
 
 
 @tool(backend="sandbox")
@@ -67,6 +70,30 @@ class DeclarationTest(TestCase):
             self.assertEqual(adapter.snapshot().model_tools()[0]['function']['description'], '')
             call = ToolCall('普通', 'increment', {'number': 0})
             self.assertEqual(adapter.execute_tool_calls([call])[0].content, 1)
+
+    def test_unavailable_return_type_preserves_input_constraints(self) -> None:
+        """装配和扩展都只解析输入，不能因返回类型在运行时不可见而丢失约束。"""
+        @tool(backend='sandbox')
+        def page(offset: Annotated[int, {'minimum': 0}] = 0) -> TypeCheckingOnly:
+            return sandbox.read_file('a', offset=offset)
+
+        def invalid(value: TypeCheckingOnly) -> int:
+            return 1
+
+        view = ToolAdapter([page]).snapshot()
+        field = view.schemas()['page']['properties']['offset']
+        self.assertEqual(field, {'type': 'integer', 'minimum': 0, 'default': 0})
+        with self.assertRaisesRegex(ValueError, 'INVALID_TOOL_ANNOTATION: invalid.value'):
+            ToolAdapter([invalid])
+        with Host(sandbox_directory=None) as host:
+            state = host.open_worker('测试')
+            state.extensions.add(PurposeExtension())
+            state.register_tools([page])
+            snap = host.tools.snapshot(state=state, selection=['page'])
+            self.assertEqual(snap.schemas()['page']['properties']['offset'], field)
+            for value, valid in ((2, True), ('abc', False), (-1, False)):
+                call = ToolCall('检查', 'page', {'offset': value, 'purpose': '翻页'})
+                self.assertEqual(snap.validate(call) is None, valid)
 
     def test_limits_for_custom_declaration(self) -> None:
         @tool(backend="sandbox")

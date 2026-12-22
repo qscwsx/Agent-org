@@ -9,10 +9,11 @@ from dataclasses import dataclass, field
 from functools import wraps
 import inspect
 from threading import RLock
-from typing import Any, Callable, get_type_hints
+from typing import Any, Callable
 from weakref import WeakValueDictionary
 
 from ...context.messages import ToolCall, ToolMessage
+from .schema import input_hints
 
 
 @dataclass
@@ -135,10 +136,7 @@ call; it can validate business state, record results, or reject before execution
         if (self.field in signature.parameters or any(
                 self.field in branch.get('properties', {}) for branch in contracts.values())):
             raise ValueError('TOOL_EXTENSION_FIELD_COLLISION')
-        try:
-            hints = get_type_hints(function, include_extras=True)
-        except (NameError, TypeError):
-            hints = {}
+        hints = input_hints(function, signature)
         parameters = [p.replace(annotation=hints.get(p.name, p.annotation))
                       for p in signature.parameters.values()]
         selected = frozenset(self.operations(function)) if self.operations else None

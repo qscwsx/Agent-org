@@ -11,6 +11,29 @@ from .operation_contracts import operation_schemas
 from .validation import ArgumentValidator
 
 
+def input_hints(function: Callable, signature: inspect.Signature) -> dict[str, object]:
+    """按原函数的命名空间逐项解析公开参数，跳过返回类型及隐藏参数。
+
+    例如 input_hints(search, inspect.signature(search)) 保留 limit 的 Annotated
+    约束。无法解析的输入注解在装配时报告函数名与参数名。
+    """
+    namespace = inspect.unwrap(function).__globals__
+    hints: dict[str, object] = {}
+    for name, parameter in signature.parameters.items():
+        if parameter.annotation is inspect.Parameter.empty:
+            continue
+        annotations = types.SimpleNamespace(__annotations__={name: parameter.annotation})
+        try:
+            hints[name] = get_type_hints(
+                annotations, globalns=namespace, include_extras=True,
+            )[name]
+        except (NameError, TypeError, SyntaxError, AttributeError) as error:
+            raise ValueError(
+                f'INVALID_TOOL_ANNOTATION: {function.__name__}.{name} 的输入注解无法解析'
+            ) from error
+    return hints
+
+
 def freeze_input(function: Callable) -> Callable:
     """为本次注册固定业务字段。例如 freeze_input(read_file) 保留当前宿主的读取上限。
 
@@ -88,10 +111,7 @@ def function_to_tool(function: Callable[..., object]) -> dict[str, object]:
             'parameters': parameters,
         }}
     signature = inspect.signature(function)
-    try:
-        hints = get_type_hints(function, include_extras=True)
-    except (NameError, TypeError):
-        hints = {}
+    hints = input_hints(function, signature)
     properties, required = {}, []
     extra = False
     extensions = getattr(function, 'tool_input_extensions', {})
