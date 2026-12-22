@@ -53,6 +53,14 @@ def read_document(path: str):
 
 当前[参数生成逻辑](../../../../src/agent_org/harness/capabilities/tools/schema.py)仅为带 `Annotated` 的可选参数写入 `default`。迁移时统一从签名提取可用 JSON 表示的默认值，具体协议决定是否发送该字段。即使协议省略 `default`，执行时仍采用函数声明的默认值。
 
+## 已确定的宿主配置生效时机
+
+1. **定义函数时**，`@tool` 只保存声明信息。对依赖宿主配置的注解和说明，延后求值，避免在导入模块时固定上限或生成最终 Schema。
+2. **装配工具时**，每个 Host 按自己的配置生成工具定义。模型可见的参数说明、范围和本地校验使用同一份配置。不同 Host 可以复用原始函数，但不能共用已经固定了某个 Host 配置的 Schema。
+3. **执行工具时**，框架才绑定本次调用的沙箱入口、调用号和凭证。
+
+[现有缓存](../../../../src/agent_org/harness/capabilities/tools/schema.py)以函数对象为键。[内置工具装配](../../../../src/agent_org/harness/capabilities/tools/builtin/__init__.py)为每个宿主分别包装沙箱工具，再由[能力管理器](../../../../src/agent_org/harness/capabilities/manager.py)缓存定义。迁移时若所有 Host 复用装饰时生成的同一个包装函数，后装配的 Host 可能沿用前一个 Host 的上限。
+
 ## 已确定的工具依赖边界
 
 `@tool` 不提供 `requires_tools` 或其他要求同时发布某个工具的参数。工具可以声明需要沙箱等执行服务。工具检索和分步选择交给上层处理，详见[不新增工具间强制依赖的决定](../../rejected/architecture/2026-12-21-tool-to-tool-dependencies.md)。
@@ -61,7 +69,7 @@ def read_document(path: str):
 
 缺少函数描述仍可注册。警告和创建工具的 Skill 检查另见[工具创建时的描述检查与警告](../process/2026-12-21-tool-authoring-checks.md)。
 
-建议 `@tool` 在函数定义时只保存声明信息，后续复用现有校验入口。[注册系统](../../../../src/agent_org/harness/capabilities/tools/registry.py)在登记时核对冲突，[工具快照](../../../../src/agent_org/harness/capabilities/tools/snapshot.py)在发布时检查保留字段冲突和已有依赖声明，[工具调用校验](../../../../src/agent_org/harness/capabilities/tools/validation.py)按本次发布的参数规则检查实际输入。这些检查依赖注册范围、当前工具集合或具体调用，定义函数时尚无完整信息。
+建议复用现有校验入口。[注册系统](../../../../src/agent_org/harness/capabilities/tools/registry.py)在登记时核对冲突，[工具快照](../../../../src/agent_org/harness/capabilities/tools/snapshot.py)在发布时检查保留字段冲突和已有依赖声明，[工具调用校验](../../../../src/agent_org/harness/capabilities/tools/validation.py)按本次发布的参数规则检查实际输入。这些检查依赖注册范围、当前工具集合或具体调用，定义函数时尚无完整信息。
 
 ## 后端声明的边界
 
@@ -80,3 +88,4 @@ def read_document(path: str):
 7. 对照普通类型和带 `Annotated` 的同类型参数，核对相同的默认值均能提取。省略 `offset` 和严格模式下的占位值均得到 0，普通调用中的空值和负偏移仍在执行前被拒绝。
 8. 直接注册未加装饰器的普通函数，核对工具调用与直接调用的业务结果一致。工具调用缺少必填参数时，在进入函数体前返回校验错误。
 9. 分别调用示例中的两个工具，核对每次只执行对应函数体一次、只调用沙箱读取接口一次，回执按原调用号配对。让测试工具加工读取结果，确认调用方收到函数返回的结果。
+10. 保留[宿主配置隔离测试](../../../../tests/test_internal_tools.py) `test_builtin_limits_per_host`。同一进程的两个 Host 复用同一模块，分别核对文件读取、命令超时和作业等待上限。将读取上限分别设为 1,048,576 和 1,048,577 字节时，后一个 Host 的本地参数校验应接受 1,048,577，前一个应拒绝，二者发布的 Schema 与各自的校验结果一致。
