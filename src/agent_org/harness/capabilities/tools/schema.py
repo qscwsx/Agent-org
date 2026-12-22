@@ -1,12 +1,14 @@
 '''由函数签名和插件的 Annotated 约束生成模型及本地校验共用的工具定义。'''
 from copy import deepcopy
 from functools import wraps
-from .operation_contracts import operation_schemas
 import inspect
 import json
 import types
 from collections.abc import Callable, Mapping, Sequence
 from typing import Annotated, Any, Literal, Union, get_args, get_origin, get_type_hints
+
+from .operation_contracts import operation_schemas
+from .validation import ArgumentValidator
 
 
 def freeze_input(function: Callable) -> Callable:
@@ -14,14 +16,17 @@ def freeze_input(function: Callable) -> Callable:
 
     不修改原函数。显式远端定义和兼容操作分支继续由各自的契约提供字段。
     """
-    if getattr(function, 'mcp_input_schema', None) is not None or operation_schemas(function):
+    if getattr(function, 'mcp_input_schema', None) is not None:
+        return function
+    parameters = function_to_tool(function)['function']['parameters']
+    if operation_schemas(function):
         return function
 
     @wraps(function)
     def registered(*args: object, **kwargs: object) -> object:
         return function(*args, **kwargs)
 
-    registered._registered_input = function_to_tool(function)['function']['parameters']
+    registered._registered_input = parameters
     return registered
 
 
@@ -89,6 +94,8 @@ def function_to_tool(function: Callable[..., object]) -> dict[str, object]:
         hints = {}
     properties, required = {}, []
     extra = False
+    extensions = getattr(function, 'tool_input_extensions', {})
+    injected = {item['field'] for item in extensions.values()}
     for name, parameter in signature.parameters.items():
         if parameter.kind == inspect.Parameter.VAR_KEYWORD:
             extra = True
@@ -99,15 +106,22 @@ def function_to_tool(function: Callable[..., object]) -> dict[str, object]:
         properties[name] = annotation_schema(annotation)
         if parameter.default is inspect.Parameter.empty:
             required.append(name)
-        else:
+        elif name not in injected:
             # 签名决定默认值。进程内标记和非有限数字不能作为模型参数发送。
             try:
                 encoded = json.dumps(parameter.default, allow_nan=False)
             except (TypeError, ValueError, RecursionError):
                 properties[name].pop('default', None)
             else:
-                properties[name]['default'] = json.loads(encoded)
-    extensions = getattr(function, 'tool_input_extensions', {})
+                default = json.loads(encoded)
+                # 省略参数时 Python 直接采用默认值，按与显式传参相同的规则预先校验。
+                error = next(ArgumentValidator(properties[name]).iter_errors(default), None)
+                if error is not None:
+                    raise ValueError(
+                        f'INVALID_TOOL_DEFAULT: {function.__name__}.{name} '
+                        f'默认值不满足约束 {error.validator}'
+                    )
+                properties[name]['default'] = default
     for extension in extensions.values():
         properties[extension['field']] = deepcopy(extension['schema'])
     operations = operation_schemas(function)

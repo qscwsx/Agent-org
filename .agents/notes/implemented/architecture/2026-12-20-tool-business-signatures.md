@@ -55,7 +55,7 @@ def read_document(path: str) -> dict[str, object]:
 
 以 [read_file](../../../../src/agent_org/harness/capabilities/tools/builtin/filesystem/read_file.py) 的 `offset` 为例，`int = 0` 表示省略时从 0 开始，`Annotated` 另行限定偏移不得为负。普通调用显式传入 `null` 会校验失败。使用[严格参数编解码](../../../../src/agent_org/harness/capabilities/tools/strict_codec.py)时，协议层先将该字段的占位 `null` 还原为省略，再按相同规则校验和执行。
 
-[参数生成逻辑](../../../../src/agent_org/harness/capabilities/tools/schema.py)已统一从签名提取可用 JSON 表示的默认值。具体协议决定是否在 Schema 中发送 `default` 字段。业务调用省略参数时，执行仍采用函数声明的默认值。
+[参数生成逻辑](../../../../src/agent_org/harness/capabilities/tools/schema.py)统一从签名提取可用 JSON 表示的默认值。省略参数时 Python 直接采用默认值，调用校验无法检查缺失的字段。因此装配时先用[实际调用的字段校验器](../../../../src/agent_org/harness/capabilities/tools/validation.py)检查该值，失败时拒绝整组注册。具体协议决定是否在 Schema 中发送 `default` 字段。
 
 ### 严格模式下区分默认值与空值
 
