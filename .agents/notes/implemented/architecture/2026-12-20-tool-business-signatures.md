@@ -93,7 +93,7 @@ def read_document(path: str) -> dict[str, object]:
 
 `backend="sandbox"` 表示工具需要沙箱服务。工具声明不指定操作系统、解释器或会话，也不授予权限。由 Host 检测运行平台并加载适用实现是后续方案。具体后端的安装、选择及切换另行讨论。
 
-[沙箱操作接口](../../../../src/agent_org/sandbox/operations.py)按实际动作声明权限类别。由于当前调用号只能对应一次操作，包装层阻止同一次工具调用的第二个沙箱动作。首个动作可能已执行，不能自动重试。多次操作的调用号、读取确认和部分失败恢复留在[组合操作议题](../../proposed/architecture/2026-12-21-sandbox-operation-interfaces.md#复用接口与组合操作的差别)。
+[沙箱操作接口](../../../../src/agent_org/sandbox/operations.py)按实际动作声明权限类别。单独在函数包装器内计数会被扩展重复转发绕过，因此由[单次派发入口](../../../../src/agent_org/harness/sandbox_tools.py)在第一次访问沙箱前占用本次调用的操作机会。输入扩展和工具变换共用该入口，同批其他调用各自独立。首个动作可能已执行，不能自动重试。多次操作的调用号、读取确认和部分失败恢复留在[组合操作议题](../../proposed/architecture/2026-12-21-sandbox-operation-interfaces.md#复用接口与组合操作的差别)。
 
 ## 业务回执与操作回执
 

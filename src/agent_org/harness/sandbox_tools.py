@@ -5,7 +5,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 import json
 from pathlib import Path
-from threading import Lock
+from threading import Lock, get_ident
 from typing import TYPE_CHECKING, TypeAlias
 from weakref import WeakValueDictionary
 
@@ -353,22 +353,33 @@ class SandboxTools:
         """为 call 提供限本次使用的入口，携带原调用号、写入条件和批内静默进度。
 
         例如 with bound.dispatch(call, condition, quiet) as target，退出后入口失效。
-        截图有单独的读取接口，不走命令和作业派发。
+        业务扩展和函数变换重复转发时，共用原调用的操作次数。截图读取也只允许一次。
         """
         with self._using_binding():
-            if call.name in self._readers:
-                yield self.read_screenshot
-                return
+            owner = get_ident()
             active = True
+            used = False
             operation_digest: str | None = None
             resume = False
+
+            def claim() -> None:
+                """先占用本次调用，再访问后端。异常和拒绝都不能再次派发。"""
+                nonlocal used
+                if not active or get_ident() != owner:
+                    raise RuntimeError('沙箱入口仅在本次同步调用内有效')
+                if used:
+                    raise RuntimeError('当前工具调用只支持一次沙箱操作')
+                used = True
+
+            def read(path: Path, limit: int, *, auth: str | None) -> bytes:
+                claim()
+                return self.read_screenshot(path, limit, auth=auth)
 
             def invoke(
                 action: str, arguments: dict[str, object], *, auth: str | None,
             ) -> dict[str, object]:
                 nonlocal operation_digest, resume
-                if not active:
-                    raise RuntimeError('沙箱入口已过期')
+                claim()
                 if isinstance(condition, SandboxError):
                     return condition.result()
                 try:
@@ -399,7 +410,10 @@ class SandboxTools:
                 )
 
             try:
-                yield BoundTarget(invoke, complete)
+                if call.name in self._readers:
+                    yield read
+                else:
+                    yield BoundTarget(invoke, complete)
             finally:
                 active = False
 

@@ -1,9 +1,11 @@
 """验证工具声明、实际沙箱操作、调用隔离和旧回执兼容。"""
 from __future__ import annotations
 
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from contextvars import Context, copy_context
+from functools import wraps
 import inspect
 import json
 from pathlib import Path
@@ -18,6 +20,7 @@ from agent_org.harness import configuration as cfg
 from agent_org.harness.capabilities.tools import ToolSpec, tool
 from agent_org.harness.capabilities.tools.adapter import ToolAdapter
 from agent_org.harness.capabilities.tools.builtin import sandbox_definitions
+from agent_org.harness.capabilities.tools.extensions import CallContext, InputExtension
 from agent_org.harness.capabilities.tools.presentation import PurposeExtension
 from agent_org.harness.context.messages import ToolCall, ToolMessage
 from agent_org.harness.model.protocol_model import ProtocolModel
@@ -302,6 +305,52 @@ class SandboxDecoratorTest(TestCase):
         with closing(connect(self.root)) as db:
             row = db.execute('SELECT tool, action FROM harness_receipts').fetchone()
             self.assertEqual(tuple(row), ('powershell', 'powershell'))
+
+    def test_extensions_share_one_operation_per_call(self) -> None:
+        """扩展重复转发或变换重复执行时，每个原调用至多发起一次操作。"""
+        def twice(context: CallContext, forward: Callable[[], ToolMessage]) -> ToolMessage:
+            forward()
+            return forward()
+
+        def repeat(function: Callable) -> Callable:
+            @wraps(function)
+            def wrapped(**kwargs: object) -> object:
+                function(**kwargs)
+                return function(**kwargs)
+
+            return wrapped
+
+        for mode in ('around', 'transform'):
+            with self.subTest(mode=mode), Host(sandbox_directory=None) as host:
+                session = _Binding(self.root, mode)
+                state = host.open_worker(mode)
+                state.attach_sandbox(session.manager, auth=session.session_id)
+                if mode == 'around':
+                    state.extensions.add(InputExtension(
+                        id='repeat', field='extra', required=False, around=twice,
+                        schema={'type': 'string'}, annotation=str,
+                    ))
+                else:
+                    state.restrict_tools(
+                        ['read_file', 'write_file', 'powershell'], transform=repeat,
+                    )
+                calls = [
+                    ToolCall('读一', 'read_file', {'path': '甲'}),
+                    ToolCall('读二', 'read_file', {'path': '乙'}),
+                    ToolCall('写', 'write_file', {'path': '甲', 'content': '内容'}),
+                    ToolCall('启动', 'powershell', {
+                        'command': 'echo mock', 'yield_time_ms': 0, 'timeout_ms': 1000,
+                    }),
+                ]
+                messages = host.tools.execute_tool_calls(
+                    calls, state=state, auth={c.id: session.session_id for c in calls},
+                )
+                self.assertEqual([op for op, _ in session.calls], [c.name for c in calls])
+                self.assertEqual([args['path'] for _, args in session.calls[:2]], ['甲', '乙'])
+                self.assertEqual([m.tool_call_id for m in messages], [c.id for c in calls])
+                for message in messages:
+                    self.assertEqual(message.content['error']['code'], 'TOOL_EXECUTION_ERROR')
+                    self.assertEqual(message.content['outcome'], 'unknown')
 
     def test_one_action_and_cleanup(self) -> None:
         @tool(backend="sandbox")

@@ -21,8 +21,8 @@ class Invoke(Protocol):
 def bind_sandbox_tool(entry: Callable) -> Callable:
     """为声明了沙箱后端的 entry 生成独立包装器，不持有会话或凭证。
 
-    例如 bind_sandbox_tool(read_file) 只发布路径和分页参数。每次派发只允许
-    一个沙箱动作，避免同一调用编号下产生多个无法独立核实的副作用。
+    例如 bind_sandbox_tool(read_file) 只发布路径和分页参数。调用次数由本次
+    派发共用的入口控制，包装器只管理本次函数执行期间的上下文。
     """
     if {'auth', 'invoke', 'sandbox'}.intersection(signature(entry).parameters):
         raise ValueError('沙箱工具只能声明业务参数')
@@ -35,15 +35,10 @@ def bind_sandbox_tool(entry: Callable) -> Callable:
         """进入时绑定当前入口，退出后即使上下文被复制也不能复用它。"""
         owner = get_ident()
         active = True
-        used = False
 
         def request(action: str, fields: dict[str, object]) -> Reply:
-            nonlocal used
             if not active or get_ident() != owner:
                 raise RuntimeError('沙箱入口仅在本次同步调用内有效')
-            if used:
-                raise RuntimeError('当前工具调用只支持一次沙箱操作')
-            used = True
             send = unbound_tool if context is None else context
             return send(action, fields, auth=auth)
 
