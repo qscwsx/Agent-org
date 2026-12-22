@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from contextlib import ExitStack
-import inspect
 import json
 from pathlib import Path
 
@@ -13,6 +12,7 @@ from ..plugins.loader import _Plugin, plugin_file, read_plugin
 from ..plugins.manager import PluginBindings
 from ..skills.loader import directory_skills
 from .catalog import plugin_documents
+from .decorators import validate_tool_entry
 from .extensions import ToolExtensions
 from .plugins import ToolPluginManifest
 from .registry import ToolRegistry
@@ -42,10 +42,8 @@ class ToolCatalog:
             if functions is None:
                 self.discover()
             else:
-                if any(
-                    not inspect.isfunction(f) or inspect.iscoroutinefunction(f) for f in functions
-                ):
-                    raise TypeError('工具入口必须是同步函数')
+                for function in functions:
+                    validate_tool_entry(function)
                 self.plugins.register(functions)
         except BaseException:
             self.close()

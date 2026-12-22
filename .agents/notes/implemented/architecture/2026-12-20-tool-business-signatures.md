@@ -10,6 +10,8 @@ Status: implemented
 
 **普通工具可以省略 `@tool`。** 只需业务参数的同步函数沿用[直接注册方式](../../../../documents/subsystems/tool-adapter.md#独立调用)。注册时框架为函数生成 `ToolSpec` 并固定业务参数，发布时按当前扩展生成 Schema，调用时校验参数并执行原函数。函数仍可直接作为普通 Python 函数调用。
 
+派发器使用关键字调用函数，同步接收一次返回值。[入口检查](../../../../src/agent_org/harness/capabilities/tools/decorators.py)因此在装饰或注册时拒绝仅限位置参数、生成器、异步生成器及协程函数。运行时包装器在隐藏内部参数前也检查原始函数，避免包装后的同步入口掩盖无法执行的声明。
+
 **沙箱工具在函数体中选择操作。** `@tool(backend="sandbox")` 声明工具需要沙箱服务。函数签名只包含模型可提供的业务参数。框架在调用时提供绑定本次凭证的沙箱接口，执行工具函数体并返回其业务结果。工具作者无需声明 `invoke` 或传递 `auth`。
 
 以下是简化声明。`read_document` 仅用于展示接口复用。[实际读取工具](../../../../src/agent_org/harness/capabilities/tools/builtin/filesystem/read_file.py)还保留 `max_bytes` 和分页约束。使用方法见[声明沙箱工具](../../../../documents/subsystems/tool-usage.md#声明沙箱工具)。

@@ -6,6 +6,27 @@ from typing import Literal, TypeVar, overload
 _F = TypeVar('_F', bound=Callable)
 
 
+def validate_tool_entry(entry: Callable) -> None:
+    """在声明或装配时检查入口能否接受关键字实参并同步返回结果。
+
+    例如 validate_tool_entry(search) 在 search 是生成器函数时抛出 TypeError。
+    只检查函数本身，避免在装饰时提前求值依赖宿主配置的类型注解。
+    """
+    if not inspect.isfunction(entry):
+        raise TypeError('工具入口必须是 Python 函数')
+    if inspect.isasyncgenfunction(entry):
+        reason = '异步生成器函数'
+    elif inspect.isgeneratorfunction(entry):
+        reason = '生成器函数'
+    elif inspect.iscoroutinefunction(entry):
+        reason = '协程函数'
+    elif entry.__code__.co_posonlyargcount:
+        reason = f'仅限位置参数 {entry.__code__.co_varnames[0]}'
+    else:
+        return
+    raise TypeError(f'INVALID_TOOL_ENTRY: {entry.__name__} 不支持{reason}')
+
+
 @overload
 def tool(function: _F, /, *, backend: Literal['sandbox'] | None = None) -> _F: ...
 
@@ -21,7 +42,8 @@ def tool(
 ) -> _F | Callable[[_F], _F]:
     """保留 function 的业务签名，在注册时按 backend 装配执行入口。
 
-    function 是同步函数，省略时返回装饰器。关键字 backend 默认 None，普通函数
+    function 是支持关键字传参的同步非生成器函数，省略时返回装饰器。
+    不支持的入口抛出 TypeError。关键字 backend 默认 None，普通函数
     可以省略装饰器。仅支持 sandbox 执行服务，其他值抛出 ValueError。
     例如 @tool(backend="sandbox") 修饰的函数可返回 sandbox.read_file(path)。
     """
@@ -29,8 +51,7 @@ def tool(
         raise ValueError('不支持的工具后端')
 
     def declare(entry: _F) -> _F:
-        if not inspect.isfunction(entry) or inspect.iscoroutinefunction(entry):
-            raise TypeError('工具入口必须是同步函数')
+        validate_tool_entry(entry)
         if backend == 'sandbox':
             if getattr(entry, 'runtime_invoke', None) is not None:
                 raise ValueError('工具已有运行时入口')

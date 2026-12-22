@@ -13,6 +13,7 @@ from uuid import uuid4
 
 from ..tools.catalog import plugin_enabled
 from ..tools.contracts import ToolSpec, tool_spec
+from ..tools.decorators import validate_tool_entry
 from ..tools.plugins import ToolPluginManifest
 from ..tools.scope import register_group
 from .loader import _Plugin, plugin_file
@@ -101,8 +102,7 @@ class PluginBindings:
             functions = []
             for name in plugin.function_names:
                 function = getattr(module, name)
-                if not inspect.isfunction(function) or inspect.iscoroutinefunction(function):
-                    raise TypeError(f"Tool entry must be a synchronous Python function: {name}")
+                validate_tool_entry(function)
                 functions.append(function)
             instructions = {
                 name: plugin_file(plugin.root, path).read_text(encoding='utf-8')

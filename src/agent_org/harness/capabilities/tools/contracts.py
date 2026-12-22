@@ -8,7 +8,7 @@ from typing import Callable
 
 from ...context.messages import ToolCall
 from ...plugin_metadata import validate_plugin_metadata
-from .decorators import prepare_tool
+from .decorators import prepare_tool, validate_tool_entry
 from .validation import RUNTIME_FIELDS, validate_call
 from .operation_contracts import internal_arguments, operation_schemas
 from .schema import function_to_tool, validation_schema
@@ -47,6 +47,8 @@ def runtime_tool(
 
     示例：runtime_tool(skill, ('state',), worker_arguments) 发布仅含 name 的函数。
     """
+    # 在包装函数隐藏原始入口类型之前检查实际接收参数的函数。
+    validate_tool_entry(function)
     signature = inspect.signature(function)
     public = [p for name, p in signature.parameters.items() if name not in fields]
 
@@ -140,8 +142,7 @@ class ToolSpec:
         '''校验发布元数据；示例：ToolSpec('example.echo', echo)。'''
         if not self.id or not isinstance(self.id, str):
             raise ValueError('INVALID_TOOL_ID')
-        if not inspect.isfunction(self.function) or inspect.iscoroutinefunction(self.function):
-            raise TypeError('Tool entry must be a synchronous Python function')
+        validate_tool_entry(self.function)
         # 每个定义分别装配，保留原函数供其他 Host 使用。换装扩展时不重复包装。
         object.__setattr__(self, 'function', prepare_tool(self.function))
         if (not isinstance(self.instructions, str) or not isinstance(self.requires_tools, tuple)

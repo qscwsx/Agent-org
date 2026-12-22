@@ -71,7 +71,9 @@
 
 ### 声明沙箱工具
 
-普通同步函数可以直接注册，也可以写 `@tool` 或 `@tool()`。[`@tool(backend="sandbox")`](../../src/agent_org/harness/capabilities/tools/decorators.py) 声明函数需要沙箱服务，保留原函数名和业务签名。装饰器不自动注册函数。只有可信来源的工具才应注册到宿主，工具的 Python 函数体在宿主进程内运行，沙箱权限约束通过[操作接口](../../src/agent_org/sandbox/operations.py)发起的请求。
+普通同步函数可以直接注册，也可以写 `@tool` 或 `@tool()`。工具按关键字传参，允许仅限关键字的参数。含仅限位置参数的函数、生成器函数、异步生成器函数和协程函数会在声明或注册时触发 `TypeError`，错误信息包含入口名称和原因。
+
+[`@tool(backend="sandbox")`](../../src/agent_org/harness/capabilities/tools/decorators.py) 声明函数需要沙箱服务，保留原函数名和业务签名。装饰器不自动注册函数。只有可信来源的工具才应注册到宿主，工具的 Python 函数体在宿主进程内运行，沙箱权限约束通过[操作接口](../../src/agent_org/sandbox/operations.py)发起的请求。
 
 以下示例自定义一个读取工具，在没有挂载沙箱时检查拒绝回执。
 

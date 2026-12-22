@@ -1,7 +1,7 @@
 """验证工具声明、实际沙箱操作、调用隔离和旧回执兼容。"""
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from contextvars import Context, copy_context
@@ -23,6 +23,7 @@ from agent_org.harness.capabilities.tools import ToolSpec, tool
 from agent_org.harness.capabilities.tools.adapter import ToolAdapter
 from agent_org.harness.capabilities.tools.builtin import sandbox_definitions
 from agent_org.harness.capabilities.tools.builtin.common.view_image import bind_view_image
+from agent_org.harness.capabilities.tools.contracts import credential_tool
 from agent_org.harness.capabilities.tools.extensions import CallContext, InputExtension
 from agent_org.harness.capabilities.tools.presentation import PurposeExtension
 from agent_org.harness.context.messages import ToolCall, ToolMessage
@@ -65,6 +66,47 @@ class DeclarationTest(TestCase):
             tool(backend='unknown')
         with self.assertRaises(TypeError):
             tool(name='alias')
+
+    def test_unsupported_entries_are_rejected_before_registration(self) -> None:
+        """普通注册、显式声明、内部包装和动态组注册均拒绝无法按业务约定调用的函数。"""
+        def positional(value: int, /) -> int:
+            return value
+
+        def generator(value: int) -> Iterator[int]:
+            yield value
+
+        async def async_generator(value: int) -> AsyncIterator[int]:
+            yield value
+
+        async def coroutine(value: int) -> int:
+            return value
+
+        def allowed(value: int, *, scale: int = 1) -> int:
+            return value * scale
+
+        with Host(sandbox_directory=None) as host:
+            state = host.open_worker('检查')
+            before = host.tools.snapshot(state=state).schemas()
+            for entry in (positional, generator, async_generator, coroutine):
+                with self.subTest(name=entry.__name__):
+                    for register in (tool, tool(backend='sandbox'), ToolSpec.from_function):
+                        with self.assertRaisesRegex(TypeError, entry.__name__):
+                            register(entry)
+                    with self.assertRaisesRegex(TypeError, entry.__name__):
+                        ToolAdapter([entry])
+                    with self.assertRaisesRegex(TypeError, entry.__name__):
+                        state.register_tools([allowed, entry])
+                    self.assertEqual(host.tools.snapshot(state=state).schemas(), before)
+            state.register_tools([allowed])
+            call = ToolCall('正常', 'allowed', {'value': 4, 'scale': 3})
+            result, = host.tools.execute_tool_calls([call], state=state)
+            self.assertEqual(result.content, 12)
+
+        def stream(*, auth: str | None) -> Iterator[int]:
+            yield 1
+
+        with self.assertRaisesRegex(TypeError, 'stream'):
+            ToolAdapter([credential_tool(stream)])
 
     def test_optional_plain_functions(self) -> None:
         def increment(number: int) -> int:
