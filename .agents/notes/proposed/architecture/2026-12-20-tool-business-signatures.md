@@ -10,18 +10,24 @@ Status: proposed
 
 **普通工具可以省略 `@tool`。** 只需业务参数的同步函数沿用[直接注册方式](../../../../documents/subsystems/tool-adapter.md#独立调用)。注册时框架为函数生成 `ToolSpec`，发布时从函数签名生成 Schema，调用时校验参数并执行原函数。函数仍可直接作为普通 Python 函数调用。
 
-**沙箱工具显式声明执行后端。** 采用 `@tool(backend="sandbox")` 标记由沙箱执行的工具。函数只声明模型可提供的业务参数、类型、默认值和说明，函数体写 `...`。工具作者无需组装参数字典、声明 `invoke` 或传递 `auth`。
+**沙箱工具在函数体中选择操作。** `@tool(backend="sandbox")` 声明工具需要沙箱服务。函数签名只包含模型可提供的业务参数。框架在调用时提供绑定本次凭证的沙箱接口，执行工具函数体并返回其业务结果。工具作者无需声明 `invoke` 或传递 `auth`。
 
-以下是已选定的接口示意，装饰器尚未实现。示例省略了 `max_bytes` 和字段约束，实际迁移须保留[现有分页接口](../../../../documents/subsystems/windows-sandbox.md#沙箱工具与权限操作)。
+以下是接口示意，装饰器和操作接口尚未实施。`sandbox` 表示仅在本次调用期间有效的接口，具体提供方式待实现时确定。`read_document` 仅用于展示接口复用。示例省略了 `max_bytes` 和字段约束，迁移须保留[现有分页接口](../../../../documents/subsystems/windows-sandbox.md#沙箱工具与权限操作)。
 
 ```python
 @tool(backend="sandbox")
 def read_file(path: str, offset: int = 0):
     """读取指定文件。"""
-    ...
+    return sandbox.read_file(path, offset=offset)
+
+
+@tool(backend="sandbox")
+def read_document(path: str):
+    """从头读取文档。"""
+    return sandbox.read_file(path)
 ```
 
-包装层根据声明绑定已校验的业务参数并补齐默认值，在每次调用时取得可信入口、原调用号和本次凭证，调用沙箱并返回后端结果。占位函数体不参与执行。`purpose` 等扩展字段继续由框架提取。
+两个工具都调用沙箱的读取接口，各自保留原工具名和调用号。仅凭后端声明和函数签名无法推断 `read_document` 应当读取文件，因此放弃用 `...` 占位并按工具名自动转发的方案。框架继续提取 `purpose` 等扩展字段，按函数签名绑定已校验的业务参数和默认值。函数返回后，包装层不得再次派发沙箱操作。
 
 [工具直接使用沙箱接口](../../implemented/architecture/2026-12-20-sandbox-tool-dependencies.md)解决如何脱离 Worker 取得调用入口。本议题另行处理业务函数签名和包装层的分工，沿用[逐次传递凭证](../../implemented/architecture/2026-12-16-tool-adapter-boundary.md)的约束。
 
@@ -55,13 +61,13 @@ def read_file(path: str, offset: int = 0):
 
 缺少函数描述仍可注册。警告和创建工具的 Skill 检查另见[工具创建时的描述检查与警告](../process/2026-12-21-tool-authoring-checks.md)。
 
-建议 `@tool` 只声明并保留工具信息，复用现有校验入口。[注册系统](../../../../src/agent_org/harness/capabilities/tools/registry.py)在登记时核对冲突，[工具快照](../../../../src/agent_org/harness/capabilities/tools/snapshot.py)在发布时检查保留字段冲突和已有依赖声明，[工具调用校验](../../../../src/agent_org/harness/capabilities/tools/validation.py)按本次发布的参数规则检查实际输入。这些检查依赖注册范围、当前工具集合或具体调用，定义函数时尚无完整信息。
+建议 `@tool` 在函数定义时只保存声明信息，后续复用现有校验入口。[注册系统](../../../../src/agent_org/harness/capabilities/tools/registry.py)在登记时核对冲突，[工具快照](../../../../src/agent_org/harness/capabilities/tools/snapshot.py)在发布时检查保留字段冲突和已有依赖声明，[工具调用校验](../../../../src/agent_org/harness/capabilities/tools/validation.py)按本次发布的参数规则检查实际输入。这些检查依赖注册范围、当前工具集合或具体调用，定义函数时尚无完整信息。
 
 ## 后端声明的边界
 
 `backend="sandbox"` 表示工具需要沙箱服务。工具声明不指定操作系统、解释器或会话，也不授予权限。由 Host 检测运行平台并加载适用实现是后续方案。具体后端的安装、选择及切换另行讨论。
 
-先推进[工具直接调用沙箱操作接口](2026-12-21-sandbox-operation-interfaces.md)，由工具定义声明沙箱依赖，沙箱按实际操作鉴权。上面的占位函数示例适用于一次转发。工具需要自行选择或组合接口时，如何执行其业务函数体并隐藏凭证，留到接口迁移后确定。
+上述写法依赖[沙箱操作接口迁移](2026-12-21-sandbox-operation-interfaces.md)，沙箱按实际操作鉴权。多个工具复用同一接口的方式已经确定。一个工具连续执行多次操作时的调用号、读取确认和部分失败恢复，仍按[组合操作议题](2026-12-21-sandbox-operation-interfaces.md#复用接口与组合操作的差别)讨论。
 
 ## 风险与验收
 
@@ -73,3 +79,4 @@ def read_file(path: str, offset: int = 0):
 6. 参照[三协议模拟测试](../../../../tests/test_shared_tools.py)，将同一个装饰后的工具分别用于 Chat Completions、Responses 和 Anthropic Messages，核对业务字段、调用参数和原调用号对应的结果。
 7. 对照普通类型和带 `Annotated` 的同类型参数，核对相同的默认值均能提取。省略 `offset` 和严格模式下的占位值均得到 0，普通调用中的空值和负偏移仍在执行前被拒绝。
 8. 直接注册未加装饰器的普通函数，核对工具调用与直接调用的业务结果一致。工具调用缺少必填参数时，在进入函数体前返回校验错误。
+9. 分别调用示例中的两个工具，核对每次只执行对应函数体一次、只调用沙箱读取接口一次，回执按原调用号配对。让测试工具加工读取结果，确认调用方收到函数返回的结果。

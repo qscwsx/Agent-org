@@ -4,7 +4,7 @@ Status: proposed
 
 ## 目标与顺序
 
-优先让沙箱提供文件、命令和作业接口，由工具选择并调用所需接口。沙箱按实际操作鉴权，无需登记上层工具名。两个不同名称的工具可以复用同一个读取接口。新增只用已有能力的工具时，改动应留在工具侧。
+优先让沙箱提供文件、命令和作业接口。已确定由工具函数体显式调用所需接口，框架提供绑定本次凭证的受限接口，沙箱按实际操作鉴权。以 [`read_file` 和 `read_document` 的声明示例](2026-12-20-tool-business-signatures.md#已确定的声明方式)为例，两者都调用 `sandbox.read_file`。沙箱无需登记上层工具名，新增只用已有能力的工具时，改动应留在工具侧。
 
 本议题承接[沙箱工具脱离 WorkerRuntime](../../implemented/architecture/2026-12-20-sandbox-tool-dependencies.md)。该项已经交付，仍使用按名称转发的入口。本次只评估迁移影响，接口尚未实施。[工具业务签名与装饰器](2026-12-20-tool-business-signatures.md)排在接口迁移之后。多平台后端、工具可用性提示和新增业务工具另行讨论。
 
@@ -22,7 +22,7 @@ Status: proposed
 ### 接口和调用方
 
 - [八个内置工具](../../../../documents/subsystems/windows-sandbox.md#沙箱工具与权限操作)都经 [Invoke](../../../../src/agent_org/harness/capabilities/tools/builtin/arguments.py) 传入名称和参数字典。[包装器](../../../../src/agent_org/harness/capabilities/tools/builtin/sandbox.py)与八个工具要一起迁移。保留业务字段、默认值、用途、输出格式、命令超时选项和调度屏障。
-- 建议复用[现有批次钩子](../../../../src/agent_org/harness/capabilities/tools/batch.py)，给工具提供仅本次有效的受限接口。由绑定层携带目标、凭证和调用号。禁止按模型输入任意查找会话方法，工具不能取得会话管理或自行补凭证的入口。缺失、跨会话和失效凭证仍由沙箱处理。
+- 建议复用[现有批次钩子](../../../../src/agent_org/harness/capabilities/tools/batch.py)管理接口的有效期，由绑定层携带目标、凭证和调用号。禁止按模型输入任意查找会话方法，工具不能取得会话管理或自行补凭证的入口。缺失、跨会话和失效凭证仍由沙箱处理。
 - `view_image` 走独立的[截图读取路径](../../../../src/agent_org/harness/capabilities/tools/builtin/common/view_image.py)，但沙箱的 `read_image_bytes` 借用 `_operation('read_file', …)`。改用沙箱自身的读取权限检查。保留投递时复核、拒绝后禁止回退本机读取、截图不建立文本写入版本的行为。
 - [管理器测试](../../../../tests/test_sandbox_manager.py)直接调用 `SandboxSession.execute` 和 `invoke`。前者接收逐次凭证，后者自行使用本代身份。建议先迁移工具调用链，单独核对旧入口的调用方及兼容期，避免让工具借用宿主身份。
 
