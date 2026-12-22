@@ -37,6 +37,14 @@ def read_file(path: str, offset: int = 0):
 
 [模型适配层](../../../../src/agent_org/harness/model/protocol_model.py)负责把工具定义转换为目标协议的请求格式，并把返回的调用还原为统一的 `ToolCall`。当前[工具定义生成器](../../../../src/agent_org/harness/capabilities/tools/schema.py)仍采用 Chat 格式，部分流处理和重试逻辑也依赖 OpenAI SDK。调整这些内部实现可以独立推进。
 
+## 已确定的参数声明规则
+
+本地工具以函数签名为准。参数名和类型取自签名，是否有默认值决定参数能否省略，类型注解决定能否显式传入空值。范围、单位和参数说明用 `Annotated` 写在对应参数旁。首版 `@tool` 不提供 `parameters` 参数，避免同一个字段在两处声明。
+
+以 [read_file](../../../../src/agent_org/harness/capabilities/tools/builtin/filesystem/read_file.py) 的 `offset` 为例，`int = 0` 表示省略时从 0 开始，`Annotated` 另行限定偏移不得为负。普通调用显式传入 `null` 会校验失败。使用[严格参数编解码](../../../../src/agent_org/harness/capabilities/tools/strict_codec.py)时，协议层先将该字段的占位 `null` 还原为省略，再按相同规则校验和执行。
+
+当前[参数生成逻辑](../../../../src/agent_org/harness/capabilities/tools/schema.py)仅为带 `Annotated` 的可选参数写入 `default`。迁移时统一从签名提取可用 JSON 表示的默认值，具体协议决定是否发送该字段。即使协议省略 `default`，执行时仍采用函数声明的默认值。
+
 ## 校验职责建议
 
 缺少函数描述仍可注册。警告和创建工具的 Skill 检查另见[工具创建时的描述检查与警告](../process/2026-12-21-tool-authoring-checks.md)。
@@ -57,3 +65,4 @@ def read_file(path: str, offset: int = 0):
 4. 用同一组输入比对八个沙箱工具迁移前后交给后端的参数及回执。省略 `offset` 时，`read_file` 使用默认值 `0`。同批 `write_file` 准备和执行使用同一路径，普通工具返回的字典不会触发后端调用。
 5. 核对包装前后的函数名、模型调用名、工具 ID 和插件开关保持一致。两个不同定义在同一作用域内发生名称或 ID 冲突时，注册失败并保留原定义。
 6. 参照[三协议模拟测试](../../../../tests/test_shared_tools.py)，将同一个装饰后的工具分别用于 Chat Completions、Responses 和 Anthropic Messages，核对业务字段、调用参数和原调用号对应的结果。
+7. 对照普通类型和带 `Annotated` 的同类型参数，核对相同的默认值均能提取。省略 `offset` 和严格模式下的占位值均得到 0，普通调用中的空值和负偏移仍在执行前被拒绝。
