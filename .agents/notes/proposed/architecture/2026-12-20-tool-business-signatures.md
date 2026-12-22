@@ -31,11 +31,9 @@ def read_file(path: str, offset: int = 0):
 
 别名可以在 Python 函数改名后保留原调用名，但会让清单、工具依赖和调用路由需要区分两套名称。采用函数名后，重命名会改变模型调用名和自动生成的工具 ID，需要一起核对清单和引用方。
 
-## 缺少函数描述时的处理
+## 校验职责建议
 
-已确定工具缺少函数文档字符串时仍允许注册。[工具定义生成器](../../../../src/agent_org/harness/capabilities/tools/schema.py)目前读取函数文档，缺失时使用空字符串。这项决定只涉及函数描述。[插件和设置目录的显示信息](../../../../src/agent_org/harness/plugin_metadata.py)仍须符合各自的必填和长度要求。
-
-计划对缺少函数描述给出警告，提示时机待定。工具和插件机制稳定后，考虑由创建工具的 Skill 调用检查脚本，指出需要补充说明的函数。建议检查原始函数，避免把[输入扩展](../../../../src/agent_org/harness/capabilities/tools/extensions.py)附加的文字当作工具作者提供的说明。
+缺少函数描述仍可注册。警告和创建工具的 Skill 检查另见[工具创建时的描述检查与警告](../process/2026-12-21-tool-authoring-checks.md)。
 
 建议 `@tool` 只声明并保留工具信息，复用现有校验入口。[注册系统](../../../../src/agent_org/harness/capabilities/tools/registry.py)在登记时核对冲突，[工具快照](../../../../src/agent_org/harness/capabilities/tools/snapshot.py)在发布时核对依赖和保留字段，[工具调用校验](../../../../src/agent_org/harness/capabilities/tools/validation.py)按本次发布的参数规则检查实际输入。这些检查依赖注册范围、当前工具集合或具体调用，定义函数时尚无完整信息。
 
@@ -52,4 +50,3 @@ def read_file(path: str, offset: int = 0):
 3. 缺少或误用凭证时仍由沙箱给出结果。模型伪造的内部参数不能覆盖可信输入。保留写入条件、作业编号转换和结果配对，确保一次业务调用只执行一次。
 4. 用同一组输入比对八个沙箱工具迁移前后交给后端的参数及回执。省略 `offset` 时，`read_file` 使用默认值 `0`。同批 `write_file` 准备和执行使用同一路径，普通工具返回的字典不会触发后端调用。
 5. 核对包装前后的函数名、模型调用名、工具 ID 和插件开关保持一致。两个不同定义在同一作用域内发生名称或 ID 冲突时，注册失败并保留原定义。
-6. 缺少函数描述的工具能注册和发布，缺少必填参数的调用仍被拒绝。插件清单的空白描述仍在加载时被拒绝。
