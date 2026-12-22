@@ -2,6 +2,7 @@
 from copy import deepcopy
 from .operation_contracts import operation_schemas
 import inspect
+import json
 import types
 from threading import RLock
 from weakref import WeakKeyDictionary
@@ -94,8 +95,14 @@ def function_to_tool(function: Callable[..., object]) -> dict[str, object]:
         properties[name] = annotation_schema(annotation)
         if parameter.default is inspect.Parameter.empty:
             required.append(name)
-        elif get_origin(annotation) is Annotated:
-            properties[name]['default'] = deepcopy(parameter.default)
+        else:
+            # 签名决定默认值。进程内标记和非有限数字不能作为模型参数发送。
+            try:
+                encoded = json.dumps(parameter.default, allow_nan=False)
+            except (TypeError, ValueError, RecursionError):
+                properties[name].pop('default', None)
+            else:
+                properties[name]['default'] = json.loads(encoded)
     extensions = getattr(function, 'tool_input_extensions', {})
     for extension in extensions.values():
         properties[extension['field']] = deepcopy(extension['schema'])

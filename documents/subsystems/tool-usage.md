@@ -4,7 +4,9 @@
 
 ## 模型如何收到工具说明
 
-每次请求前，[AgentLoop](../../src/agent_org/harness/agent_loop/loop.py) 取得本步的[WorkerSnapshot](../../src/agent_org/harness/capabilities/tools/scope.py)。`snapshot.model_tools()` 给出模型接口的工具定义，`snapshot.schemas()` 给出本地校验用的 Schema。`strict_tools` 控制说明和示例的严格格式。使用[严格参数编解码](../../src/agent_org/harness/capabilities/tools/strict_codec.py)时须列全声明字段，未使用的可选字段填 `null`。[通用 ProtocolModel](../../src/agent_org/harness/model/protocol_model.py) 不会自动启用严格传输。核对参数时要使用发起请求时的快照和协议模式。
+每次请求前，[AgentLoop](../../src/agent_org/harness/agent_loop/loop.py) 取得本步的[WorkerSnapshot](../../src/agent_org/harness/capabilities/tools/scope.py)。`snapshot.model_tools()` 给出模型接口的工具定义，`snapshot.schemas()` 给出本地校验用的 Schema。`strict_tools` 控制说明和示例的严格格式。[通用 ProtocolModel](../../src/agent_org/harness/model/protocol_model.py) 不会自动启用严格传输。核对参数时要使用发起请求时的快照和协议模式。
+
+本地函数的可序列化默认值从签名提取。[严格参数编解码](../../src/agent_org/harness/capabilities/tools/strict_codec.py)要求列全字段。对 `limit: int | None = 10`，使用默认值时填 `10`，显式的 `null` 传给函数为 `None`。对 `offset: int = 0`，严格格式的占位 `null` 解码为省略，普通调用传入 `null` 则校验失败。[参数示例测试](../../tests/test_tool_defaults.py)
 
 工具定义随 API 的 `tools` 字段发送。工具的 `description` 说明用途、适用时机、限制和返回值，参数的 `description` 说明格式、单位和默认值。系统提示词按会话配置列出沙箱环境与权限、严格参数模式说明，以及可加载 Skill 的 ID 和简介。Skill 目录独立于本步工具名筛选，沙箱权限说明则根据本步可见工具生成。工具确需补充说明时，可填写 `ToolSpec.instructions`，该工具可见时其说明和渲染后的 `tool-example` 示例会进入系统提示词。仓库自带的常驻工具和沙箱工具均未填写此字段。例如，PowerShell 的审批要求来自沙箱，命令和超时参数的用法随工具定义发送。[Schema 生成](../../src/agent_org/harness/capabilities/tools/schema.py) · [提示词组装](../../src/agent_org/harness/capabilities/tools/presentation.py) · [沙箱环境说明](../../src/agent_org/sandbox/manager.py)
 

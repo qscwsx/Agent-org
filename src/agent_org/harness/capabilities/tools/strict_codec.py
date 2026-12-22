@@ -1,4 +1,4 @@
-"""Provider-neutral strict JSON schema encoding and decoding."""
+"""按字段的业务类型转换严格模式下的 Schema、模型示例和返回参数。"""
 from copy import deepcopy
 import json
 import math
@@ -30,6 +30,23 @@ def _nullable(schema):
     return Draft7Validator(schema).is_valid(None)
 
 
+def _explicit_default(schema: dict, root: dict) -> object:
+    """可空字段的 null 已有业务含义。省略时需显式提供其非空默认值。"""
+    field = _resolve(schema, root)
+    if field.get('default') is not None and _nullable(field):
+        return field['default']
+    return None
+
+
+def _active_branch(schema: dict, value: dict) -> dict | None:
+    """只转换本次操作的字段。其他分支在严格格式中始终填 null。"""
+    for branch in schema.get('anyOf', []):
+        operation = branch.get('properties', {}).get('operation', {})
+        if value.get('operation') in operation.get('enum', []):
+            return branch
+    return None
+
+
 def _compile(schema, root):
     schema = _resolve(schema, root)
     encoding = _json_encoding(schema)
@@ -51,10 +68,19 @@ def _compile(schema, root):
         required = schema.get('required', [])
         for name, child in schema.get('properties', {}).items():
             compiled = _compile(child, root)
-            if name not in required and not _nullable(compiled):
-                compiled = {'anyOf': [*compiled.get('anyOf', [compiled]), {'type': 'null'}],
-                            'description': (compiled.get('description', '') +
-                                            ' Optional business field. Use null when unused; do not invent a value.').strip()}
+            default = _explicit_default(child, root) if name not in required else None
+            if default is not None:
+                literal = json.dumps(_encode(default, child, root), ensure_ascii=False)
+                compiled['description'] = (
+                    compiled.get('description', '')
+                    + f' 使用默认值时填写 {literal}，仅在明确指定空值时填写 null。'
+                ).strip()
+            elif name not in required and not _nullable(compiled):
+                compiled = {
+                    'anyOf': [*compiled.get('anyOf', [compiled]), {'type': 'null'}],
+                    'description': (compiled.get('description', '') +
+                                    ' 省略此参数时填写 null。').strip(),
+                }
             branches = schema.get('anyOf', [])
             selected = [branch for branch in branches if name in branch.get('properties', {})]
             if selected and all('operation' in branch.get('properties', {}) for branch in selected):
@@ -105,8 +131,7 @@ def _decode(value, schema, root):
         return decoded if encoding == 'value' or isinstance(decoded, dict) else value
     if schema.get('type') == 'object' and isinstance(value, dict):
         properties, required = schema.get('properties', {}), schema.get('required', [])
-        active = next((branch for branch in schema.get('anyOf', [])
-                       if value.get('operation') in branch.get('properties', {}).get('operation', {}).get('enum', [])), None)
+        active = _active_branch(schema, value)
         active_properties = active.get('properties', {}) if active else properties
         required = active.get('required', required) if active else required
         result = {}
@@ -145,8 +170,17 @@ def _encode(value, schema, root):
     if _json_encoding(schema):
         return json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(',', ':'))
     if schema.get('type') == 'object' and isinstance(value, dict):
-        return {name: _encode(value[name], child, root) if name in value else None
-                for name, child in schema.get('properties', {}).items()}
+        result = {}
+        active = _active_branch(schema, value)
+        for name, child in schema.get('properties', {}).items():
+            if name in value:
+                result[name] = _encode(value[name], child, root)
+            elif active is not None and name not in active.get('properties', {}):
+                result[name] = None
+            else:
+                default = _explicit_default(child, root)
+                result[name] = None if default is None else _encode(default, child, root)
+        return result
     if schema.get('type') == 'array' and isinstance(value, list):
         items = schema.get('items', {})
         return [_encode(item, items[min(index, len(items)-1)] if isinstance(items, list) else items, root)
@@ -158,7 +192,7 @@ def _encode(value, schema, root):
 
 
 def encode_arguments(arguments, schema):
-    """Build demonstrative strict arguments from validated native examples only."""
+    """将已校验的业务示例转换为严格格式。例如可空字段省略时显式填入默认值。"""
     return _encode(arguments, {**schema, 'additionalProperties': False}, schema)
 
 

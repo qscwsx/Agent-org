@@ -51,7 +51,7 @@ def read_document(path: str):
 
 以 [read_file](../../../../src/agent_org/harness/capabilities/tools/builtin/filesystem/read_file.py) 的 `offset` 为例，`int = 0` 表示省略时从 0 开始，`Annotated` 另行限定偏移不得为负。普通调用显式传入 `null` 会校验失败。使用[严格参数编解码](../../../../src/agent_org/harness/capabilities/tools/strict_codec.py)时，协议层先将该字段的占位 `null` 还原为省略，再按相同规则校验和执行。
 
-当前[参数生成逻辑](../../../../src/agent_org/harness/capabilities/tools/schema.py)仅为带 `Annotated` 的可选参数写入 `default`。迁移时统一从签名提取可用 JSON 表示的默认值。具体协议决定是否在 Schema 中发送 `default` 字段。业务调用省略参数时，执行仍采用函数声明的默认值。
+[参数生成逻辑](../../../../src/agent_org/harness/capabilities/tools/schema.py)已统一从签名提取可用 JSON 表示的默认值。具体协议决定是否在 Schema 中发送 `default` 字段。业务调用省略参数时，执行仍采用函数声明的默认值。
 
 ### 严格模式下区分默认值与空值
 
@@ -65,7 +65,7 @@ def read_document(path: str):
 | 不限制条数 | `{"limit": null}` | `{"limit": null}` | `None` |
 | 指定条数 | `{"limit": 5}` | `{"limit": 5}` | `5` |
 
-当前[严格模式提示](../../../../src/agent_org/harness/capabilities/tools/presentation.py)将未使用的可选字段统一说明为填 `null`，[示例转换](../../../../src/agent_org/harness/capabilities/tools/documentation.py)也会把省略的 `limit` 编码成 `null`。此时解码器无法恢复调用意图。实施时须同步调整字段说明、通用提示和示例编码。对 `offset: int = 0` 这类不接受空值的可选参数，仍沿用上面的占位规则。
+将省略的 `limit` 也编码成 `null` 会丢失调用意图。[严格模式提示](../../../../src/agent_org/harness/capabilities/tools/presentation.py)和[示例转换](../../../../src/agent_org/harness/capabilities/tools/documentation.py)已按字段区分这两种情况。对 `offset: int = 0` 这类不接受空值的可选参数，仍沿用上面的占位规则。验证见[默认值回归](../../../../tests/test_tool_defaults.py)。
 
 ## 已确定的宿主配置生效时机
 

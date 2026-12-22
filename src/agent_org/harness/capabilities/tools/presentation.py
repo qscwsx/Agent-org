@@ -48,7 +48,11 @@ def tool_instructions(
     if environment:
         sections.append(environment)
     if strict:
-        sections.append('当前为严格参数模式：声明字段须列全；未使用的可选字段用 null。下列示例已转换为本轮格式。')
+        sections.append(
+            '当前为严格参数模式。声明字段须列全。可空字段有非空默认值时，'
+            '按字段说明填写默认值，null 表示明确指定空值。其余未使用的可选字段填 null。'
+            '下列示例已转换为本轮格式。'
+        )
     for spec in snapshot.specs:
         if spec.instructions:
             sections.append(f'### {spec.name}\n' + render_documentation(spec.instructions, schemas, strict=strict))
