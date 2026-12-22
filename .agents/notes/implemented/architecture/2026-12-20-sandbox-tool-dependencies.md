@@ -28,7 +28,7 @@ Status: implemented
 
 独立调用方用 `sandbox_binding(session, specs)` 管理本代入口的生命周期。宿主继续通过 [WorkerRuntime.attach_sandbox](../../../../src/agent_org/harness/runtime.py) 核对归属并注册批次钩子。两条路径共用写入条件、作业短编号和回执转换。没有目标时由沙箱返回拒绝，凭证不能用于切换目标。
 
-业务函数仍显式接收内部参数。让包装层承担全部转交工作另见[沙箱工具只声明业务参数](../../proposed/architecture/2026-12-20-tool-business-signatures.md)。
+当前入口要求工具名与沙箱动作名相同。解除这项限制见[工具直接调用沙箱操作接口](../../proposed/architecture/2026-12-21-sandbox-operation-interfaces.md)。业务函数仍显式接收内部参数，隐藏这些参数见[沙箱工具只声明业务参数](../../proposed/architecture/2026-12-20-tool-business-signatures.md)。
 
 ## 验证
 

@@ -27,7 +27,7 @@ def read_file(path: str, offset: int = 0):
 
 `backend="sandbox"` 表示工具需要沙箱服务。工具声明不指定操作系统、解释器或会话，也不授予权限。由 Host 检测运行平台并加载适用实现是后续方案。具体后端的安装、选择及切换另行讨论。
 
-待确定的是[内置工具装配](../../../../src/agent_org/harness/capabilities/tools/builtin/__init__.py)如何核对装饰器声明与沙箱的 [TOOL_OPERATIONS](../../../../src/agent_org/sandbox/session.py) 权限映射。当前装配代码依靠映射识别沙箱工具，沙箱也用它查找操作权限。
+先推进[工具直接调用沙箱操作接口](2026-12-21-sandbox-operation-interfaces.md)，由工具定义声明沙箱依赖，沙箱按实际操作鉴权。上面的占位函数示例适用于一次转发。工具需要自行选择或组合接口时，如何执行其业务函数体并隐藏凭证，留到接口迁移后确定。
 
 ## 风险与验收
 
