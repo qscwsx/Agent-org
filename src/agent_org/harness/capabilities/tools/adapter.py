@@ -75,7 +75,7 @@ class ToolAdapter:
             enter = None
             targets: set[str] = set()
             if binding is not None:
-                targets = {s.name for s in view.specs if s.id in binding.tool_ids}
+                targets = {s.name for s in view.specs if binding.matches(s)}
                 selected = tuple(
                     c for c in calls if failures[c.id] is None and c.name in targets
                 )
@@ -116,13 +116,16 @@ class ToolAdapter:
         invoke 默认调用独立工具，宿主可传入已关联本次运行环境的执行入口。
         例如 ToolAdapter.route(call, {'echo': echo}) 返回带 call.id 的业务回执。
         """
+        function = functions.get(call.name)
         record(
             "tool.input",
             component="tool",
             reason="记录工具调用与诊断参数",
             tool_call_id=call.id,
             name=call.name,
-            arguments=diagnostic_arguments(call),
+            arguments=diagnostic_arguments(
+                call, redact=getattr(function, 'redact_arguments', False),
+            ),
         )
 
         # 为当前工具调用构造带原始 ID 的结构化失败结果。
@@ -145,7 +148,6 @@ class ToolAdapter:
                 },
             )
 
-        function = functions.get(call.name)
         if function is None:
             return failure("UNKNOWN_TOOL", f"Unknown tool: {call.name}")
         try:

@@ -9,6 +9,7 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 from time import time
 
+from agent_org.sandbox.contracts import SandboxError
 from agent_org.sandbox.storage import connect
 
 
@@ -64,6 +65,7 @@ class DeliveryLedger:
                 );
                 CREATE TABLE IF NOT EXISTS harness_receipts (
                     agent TEXT, session TEXT, generation INTEGER, call TEXT, tool TEXT,
+                    action TEXT,
                     result TEXT, digest TEXT, observed REAL, acknowledged INTEGER DEFAULT 0,
                     resume INTEGER DEFAULT 0, live INTEGER DEFAULT 1, task_scope TEXT NOT NULL,
                     PRIMARY KEY(agent,session,call)
@@ -77,6 +79,15 @@ class DeliveryLedger:
                     content TEXT, delivered INTEGER DEFAULT 0
                 );
             """)
+            self._ensure_action(db)
+
+    @staticmethod
+    def _ensure_action(db: sqlite3.Connection) -> None:
+        """旧台账中工具名必定等于动作名。在写事务内补齐，保留原回执和编号。"""
+        columns = {row['name'] for row in db.execute('PRAGMA table_info(harness_receipts)')}
+        if 'action' not in columns:
+            db.execute('ALTER TABLE harness_receipts ADD COLUMN action TEXT')
+            db.execute('UPDATE harness_receipts SET action=tool')
 
     @staticmethod
     def expire_restarted_bindings(state_directory: Path) -> None:
@@ -87,10 +98,12 @@ class DeliveryLedger:
             ).fetchone():
                 return
             db.execute('UPDATE harness_objects SET active=0 WHERE active=1')
+            DeliveryLedger._ensure_action(db)
             # 原启动可能恰在生成回执后失去宿主。重新进入会话时用同一回执补送历史。
             db.execute(
                 'UPDATE harness_receipts SET live=0,resume=CASE WHEN acknowledged=0 '
-                "AND result IS NOT NULL AND tool IN ('powershell','wait_job') THEN 1 ELSE resume END "
+                "AND result IS NOT NULL AND action IN ('powershell','wait_job') "
+                'THEN 1 ELSE resume END '
                 'WHERE live=1',
             )
 
@@ -156,19 +169,30 @@ class DeliveryLedger:
             db.execute('UPDATE harness_objects SET active=0 WHERE agent=? AND session=?',
                        (self.agent, self.session))
 
-    def begin(self, call: str, tool: str) -> None:
-        '''先登记归属，不保存输入正文。示例：ledger.begin(call_id, 'write_stdin')。'''
+    def begin(self, call: str, tool: str, action: str | None = None) -> None:
+        """登记外层工具与实际动作。恢复旧调用时默认同名。例如 begin(cid, '文档', 'read_file')。"""
+        if action is None:
+            action = tool
         with self.transaction() as db:
-            db.execute(
-                'INSERT OR IGNORE INTO harness_receipts(agent,session,generation,call,tool,task_scope) '
-                'VALUES(?,?,?,?,?,?)', (self.agent, self.session, self.generation, call, tool, self.task_scope),
-            )
+            inserted = db.execute(
+                'INSERT OR IGNORE INTO harness_receipts'
+                '(agent,session,generation,call,tool,task_scope,action) VALUES(?,?,?,?,?,?,?)',
+                (self.agent, self.session, self.generation, call, tool, self.task_scope, action),
+            ).rowcount
+            if not inserted:
+                previous = db.execute(
+                    'SELECT tool, action FROM harness_receipts '
+                    'WHERE agent=? AND session=? AND call=?',
+                    (self.agent, self.session, call),
+                ).fetchone()
+                if tuple(previous) != (tool, action):
+                    raise SandboxError('REQUEST_CONFLICT', '本次调用号已用于其他工具或操作')
 
     def result(self, call: str, reply: dict[str, object], *, resume: bool) -> None:
         '''持久提交公开回执及其续聊标记。示例：ledger.result(call, page, resume=True)。'''
         with self.transaction() as db:
             db.execute(
-                "UPDATE harness_receipts SET result=CASE WHEN tool IN ('powershell','wait_job') "
+                "UPDATE harness_receipts SET result=CASE WHEN action IN ('powershell','wait_job') "
                 "THEN ? ELSE NULL END, "
                 'digest=?,observed=?,resume=? WHERE agent=? AND session=? AND call=? AND digest IS NULL',
                 (json.dumps(reply, ensure_ascii=False), result_digest(reply), time(),
@@ -188,7 +212,7 @@ class DeliveryLedger:
         with self.transaction() as db:
             db.execute(
                 "UPDATE harness_receipts SET resume=1 WHERE agent=? AND session=? AND "
-                "acknowledged=0 AND result IS NOT NULL AND tool IN ('powershell','wait_job')",
+                "acknowledged=0 AND result IS NOT NULL AND action IN ('powershell','wait_job')",
                 (self.agent, self.session),
             )
 

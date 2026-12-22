@@ -3,7 +3,7 @@
 from unittest import TestCase
 
 from agent_org.host import Host
-from agent_org.sandbox.session import TOOL_OPERATIONS
+from sandbox_catalog import SANDBOX_NAMES
 from agent_org.harness.capabilities.tools import SkillSpec
 from agent_org.harness.context.messages import ToolCall
 
@@ -26,14 +26,14 @@ class CapabilityManagerTest(TestCase):
         self.assertIs(notes.engine, host.tools)
         first = host.tools.snapshot(state=quote)
         self.assertEqual(first.catalog, (("tax", "报价流程"),))
-        self.assertEqual(set(first.schemas()), {"skill", *TOOL_OPERATIONS})
+        self.assertEqual(set(first.schemas()), {"skill", *SANDBOX_NAMES})
         call = ToolCall("读取", "skill", {"name": "tax"})
         result, = host.tools.execute_tool_calls([call], state=quote, snapshot=first)
         self.assertEqual(result.content, guide.content)
         host.close_worker(quote)
         second = host.tools.snapshot(state=notes)
         self.assertEqual(second.catalog, ())
-        self.assertEqual(set(second.schemas()), {"skill", "view_image", *TOOL_OPERATIONS})
+        self.assertEqual(set(second.schemas()), {"skill", "view_image", *SANDBOX_NAMES})
         self.assertFalse(notes.active_skill_ids)
 
     def test_failed_setup_releases_worker(self) -> None:
@@ -45,7 +45,7 @@ class CapabilityManagerTest(TestCase):
             host.open_worker("报价", skills=[guide, guide])
         quote = host.open_worker("报价")
         self.assertEqual(quote.get_skill_descriptions(), [])
-        self.assertEqual(set(host.tools.snapshot(state=quote).schemas()), set(TOOL_OPERATIONS))
+        self.assertEqual(set(host.tools.snapshot(state=quote).schemas()), set(SANDBOX_NAMES))
 
     def test_foreign_mcp_worker(self) -> None:
         '''例如宿主 A 尝试给宿主 B 的 Worker 创建 MCP 服务，应在启动连接前拒绝。'''

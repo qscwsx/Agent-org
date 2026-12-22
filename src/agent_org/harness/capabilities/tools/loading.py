@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from contextlib import ExitStack
+from functools import wraps
 import inspect
 import json
 from pathlib import Path
@@ -19,6 +20,19 @@ from .registry import ToolRegistry
 
 
 CAPABILITIES_ROOT: Path = Path(__file__).resolve().parents[1]
+
+
+def _host_entry(function: Callable) -> Callable:
+    """显式传入的普通函数可由多个宿主共用，为每个宿主分开缓存参数约束。"""
+    if getattr(function, '_tool_backend', None) is not None:
+        # 有后端的声明在创建 ToolSpec 时会单独装配。
+        return function
+
+    @wraps(function)
+    def entry(*args: object, **kwargs: object) -> object:
+        return function(*args, **kwargs)
+
+    return entry
 
 
 class ToolCatalog:
@@ -46,7 +60,7 @@ class ToolCatalog:
                     not inspect.isfunction(f) or inspect.iscoroutinefunction(f) for f in functions
                 ):
                     raise TypeError('工具入口必须是同步函数')
-                self.plugins.register(functions)
+                self.plugins.register([_host_entry(function) for function in functions])
         except BaseException:
             self.close()
             raise

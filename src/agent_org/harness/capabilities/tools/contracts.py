@@ -8,6 +8,7 @@ from typing import Callable
 
 from ...context.messages import ToolCall
 from ...plugin_metadata import validate_plugin_metadata
+from .decorators import prepare_tool
 from .validation import RUNTIME_FIELDS, validate_call
 from .operation_contracts import internal_arguments, operation_schemas
 from .schema import function_to_tool, validation_schema
@@ -79,7 +80,7 @@ def transform_tool(function: Callable, transform: Callable[[Callable], Callable]
     published.runtime_invoke = invoke
     for name in (
         'accepts_auth', 'requires_sandbox', 'uses_binding_reader', 'scheduling_barrier',
-        'loads_skills', 'requires_worker',
+        'loads_skills', 'requires_worker', 'redact_arguments',
     ):
         if getattr(function, name, False):
             setattr(published, name, True)
@@ -141,6 +142,8 @@ class ToolSpec:
             raise ValueError('INVALID_TOOL_ID')
         if not inspect.isfunction(self.function) or inspect.iscoroutinefunction(self.function):
             raise TypeError('Tool entry must be a synchronous Python function')
+        # 每个定义分别装配，保留原函数供其他 Host 使用。换装扩展时不重复包装。
+        object.__setattr__(self, 'function', prepare_tool(self.function))
         if (not isinstance(self.instructions, str) or not isinstance(self.requires_tools, tuple)
                 or any(not isinstance(name, str) or not name for name in self.requires_tools)):
             raise ValueError('INVALID_TOOL_DOCUMENTATION')

@@ -98,6 +98,32 @@ class ManagerTests(TestCase):
         self.assertFalse(session.closed)
         self.assertEqual(session.receipt('存')['status'], 'written')
 
+    def test_decorated_file_operations(self) -> None:
+        """实机核对改名后的读取送达、动态写入路径及同批版本竞争。"""
+        from test_tool_decorator import read_document, save_document
+
+        session = self.manager.open_session(self.binding)
+        target = self.root / '报价.txt'
+        target.write_text('原始值', encoding='utf-8')
+        with Host(sandbox_directory=None) as host:
+            state = host.open_worker(self.binding.agent_id)
+            bound = state.attach_sandbox(self.manager, auth=session.session_id)
+            state.register_tools([read_document, save_document])
+            calls = [
+                ToolCall('读', 'read_document', {'path': target.name}),
+                ToolCall('写甲', 'save_document', {'name': '报价', 'content': '甲'}),
+                ToolCall('写乙', 'save_document', {'name': '报价', 'content': '乙'}),
+            ]
+            read, = host.tools.execute_tool_calls([calls[0]], state=state, auth=session.session_id)
+            self.assertEqual(read.content['content'], '原始值')
+            bound.confirm_result('读', read.content)
+            first, second = host.tools.execute_tool_calls(
+                calls[1:], state=state, auth={c.id: session.session_id for c in calls[1:]},
+            )
+            self.assertEqual(first.content['status'], 'written')
+            self.assertEqual(second.content['error']['code'], 'STALE_VERSION')
+            self.assertEqual(target.read_text(encoding='utf-8'), '甲')
+
     def test_host_owned_binding_and_stale_snapshot(self) -> None:
         '''从宿主挂载真实适配器。例如升级到可写后，旧快照、旧凭证均不能创建文件。'''
         reader = self.manager.open_session(replace(self.binding, profile_id=PermissionProfile.READ_ONLY))

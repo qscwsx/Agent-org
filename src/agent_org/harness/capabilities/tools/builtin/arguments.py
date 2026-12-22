@@ -1,6 +1,6 @@
-'''共享内置文件、命令和作业工具的参数约束及宿主调用协议。'''
+'''共享内置文件、命令和作业工具的业务参数约束。'''
 
-from typing import Annotated, Protocol
+from typing import Annotated
 
 PathArgument = Annotated[str, {
     'minLength': 1,
@@ -12,11 +12,3 @@ InteractionNumber = Annotated[int | None, {
     'description': '可选。指定作业当前明确交互的短编号，过期答复会被拒绝。',
 }]
 Reply = dict[str, object]
-
-
-class Invoke(Protocol):
-    '''具体工具调用的宿主入口。示例：invoke('list_jobs', {}, auth=sid)。'''
-
-    def __call__(self, name: str, arguments: dict[str, object], *, auth: str | None) -> Reply:
-        '''转交业务参数。例如 invoke('list_jobs', {}, auth=sid) 返回当前作业列表。'''
-        ...

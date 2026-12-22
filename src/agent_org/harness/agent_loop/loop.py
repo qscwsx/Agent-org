@@ -239,6 +239,10 @@ class AgentLoop:
             # 上一轮读取 Skill 后可能激活新工具，因此每轮重新绑定工具列表。
             selection = self.select_tools(step) if self.select_tools else None
             tool_snapshot = self.tool_adapter.snapshot(state=self.tool_state, selection=selection)
+            redacted = {
+                spec.name for spec in tool_snapshot.specs
+                if getattr(spec.function, 'redact_arguments', False)
+            }
             bind_snapshot = getattr(self.model, 'bind_snapshot', None)
             if bind_snapshot is not None:
                 bind_snapshot(tool_snapshot.model_tools())
@@ -494,7 +498,10 @@ class AgentLoop:
                 self._print("[ASSISTANT · TOOL CALLS]", flush=True)
                 self._print(json.dumps(
                     [
-                        {"id": call.id, "name": call.name, "arguments": diagnostic_arguments(call)}
+                        {
+                            "id": call.id, "name": call.name,
+                            "arguments": diagnostic_arguments(call, redact=call.name in redacted),
+                        }
                         for call in assistant_message.tool_calls
                     ],
                     ensure_ascii=False,
@@ -548,7 +555,8 @@ class AgentLoop:
                 purpose = value.strip() if isinstance(value, str) and value.strip() else None
                 self._emit(
                     'tool_start', id=call.id, name=call.name,
-                    arguments=diagnostic_arguments(call), purpose=purpose,
+                    arguments=diagnostic_arguments(call, redact=call.name in redacted),
+                    purpose=purpose,
                 )
             credentials = sandbox.credentials(calls, tool_snapshot) if sandbox is not None else None
             invalid_ids: set[str] = set()

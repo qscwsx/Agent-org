@@ -6,18 +6,17 @@ from contextlib import AbstractContextManager, ExitStack, contextmanager, nullco
 import json
 from pathlib import Path
 from threading import Lock
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypeAlias
 from weakref import WeakValueDictionary
 
 from agent_org.sandbox.contracts import SandboxError
-from agent_org.sandbox.session import TOOL_OPERATIONS as OPERATIONS
 
 from . import configuration as cfg
 from .context.messages import ToolCall, ToolMessage
 from .sandbox_delivery import DeliveryLedger, quiet_generation, result_digest, result_pages
 from .sandbox_scheduler import scheduler_for
 from .capabilities.tools.batch import BoundCall, CredentialHook
-from .capabilities.tools.builtin.arguments import Invoke
+from .capabilities.tools.builtin.sandbox import Invoke
 from .capabilities.tools.contracts import ToolSpec
 
 if TYPE_CHECKING:
@@ -45,6 +44,13 @@ PUBLIC_FIELDS = frozenset({
 # 同一进程的宿主通过状态目录独占所有权。一个绑定只允许所属 Worker 接管回合中断与审批等待。
 _owners: WeakValueDictionary[tuple[Path, str], SandboxTools] = WeakValueDictionary()
 _owner_lock = Lock()
+_Condition: TypeAlias = str | None | Callable[[str], str | None]
+
+
+def _needs_binding(spec: ToolSpec) -> bool:
+    """只用已注册定义的内部标记匹配，名称和模型参数不能申请凭证。"""
+    return (getattr(spec.function, 'requires_sandbox', False)
+            or getattr(spec.function, 'uses_binding_reader', False))
 
 
 @contextmanager
@@ -90,6 +96,8 @@ class SandboxTools:
         self._closing: bool = False
         self.detached = False
         self._owner_key = (session.manager.state_directory.resolve(), session.session_id)
+        self._builtins: frozenset[str] = frozenset()
+        self._readers: frozenset[str] = frozenset()
 
     def _release_owner(self) -> None:
         '''解除本次绑定的会话回调。示例：安装回滚或关闭后释放这一代的占用。'''
@@ -122,16 +130,22 @@ class SandboxTools:
                     raise ValueError('SANDBOX_ADAPTER_ALREADY_BOUND')
                 _owners[self._owner_key] = self
             preparing.callback(self._release_owner)
-            tool_ids = frozenset(
-                spec.id for spec in specs
-                if getattr(spec.function, 'requires_sandbox', False)
-                or getattr(spec.function, 'uses_binding_reader', False)
+            tool_ids = frozenset(spec.id for spec in specs if _needs_binding(spec))
+            self._builtins = frozenset(
+                spec.name for spec in specs if getattr(spec.function, 'builtin_sandbox', False)
+            )
+            self._readers = frozenset(
+                spec.name for spec in specs if getattr(spec.function, 'uses_binding_reader', False)
             )
             if operations['command.control'] == 'allow':
                 preparing.callback(self.session.subscribe_events(self.event))
             self.session.interrupt_agent = self.interrupt_agent
             self.session.approval_wait = lambda: self.scheduler.waiting('WAITING_APPROVAL')
-            hook = CredentialHook(tool_ids, self.before_tool_batch)
+            # Worker 可能在挂载后登记私有工具。独立调用方只允许指定目录。
+            hook = CredentialHook(
+                tool_ids, self.before_tool_batch,
+                accepts=_needs_binding if register is not None else None,
+            )
             if register is not None:
                 self._remove_hook = register(hook)
                 preparing.callback(self._detach_hook)
@@ -152,31 +166,16 @@ class SandboxTools:
         calls 为已解析的调用序列，snapshot 是原发布定义。仅依赖可信标记，不能仅凭
         同名函数取得内部凭证。返回值按调用 ID 索引，严禁写入模型参数或历史。
         """
-        targets = {
-            spec.name for spec in snapshot.specs
-            if getattr(spec.function, 'requires_sandbox', False)
-            or getattr(spec.function, 'uses_binding_reader', False)
-        }
+        targets = {spec.name for spec in snapshot.specs if _needs_binding(spec)}
         return {call.id: self.session.session_id for call in calls if call.name in targets}
 
-    def model_description(self, description: dict[str, object], visible: set[str]) -> str:
-        '''同时反映权限绑定与本轮发布目录。例如只勾选读取时显示实际可调用工具。'''
-        expected = set(OPERATIONS)
-        if expected <= visible:
-            return description['model_description']
-        labels = {'allow': '允许', 'ask': '需审批', 'deny': '禁止'}
-        enabled: list[str] = []
-        for name in sorted(visible & (set(OPERATIONS) | {'view_image'})):
-            operation = 'fs.read' if name == 'view_image' else OPERATIONS[name]
-            decision = description['operations'].get(operation)
-            if decision in labels:
-                enabled.append(f'{name}（{labels[decision]}）')
-        scope = description.get('model_scope') or description.get('scope') or 'Windows 本机沙箱'
-        text = f'{str(scope).rstrip("。")}。本轮发布的本机工具为{"、".join(enabled) or "无"}。'
-        if 'powershell' in visible:
-            text += ('可接收后端的明确交互请求。' if description.get('explicit_interactions')
-                     else '交互线索来自程序输出。')
-        return text
+    def model_description(self, specs: Sequence[ToolSpec]) -> str:
+        """按实际定义列出本步工具，权限由沙箱按操作描述，不根据工具名推断。"""
+        text = str(self.description()['model_description'])
+        visible = {spec.name for spec in specs if _needs_binding(spec)}
+        if self._builtins and self._builtins <= visible:
+            return text
+        return text + '本轮发布的本机工具为' + ('、'.join(sorted(visible)) or '无') + '。'
 
     def event(self, event: dict[str, object]) -> None:
         '''只按匹配身份的事件更新候选集。示例：JOB_NO_OUTPUT 在请求前再查当前代次。'''
@@ -281,16 +280,26 @@ class SandboxTools:
 
     def freeze(
         self, calls: Sequence[ToolCall], auth: Mapping[str, str | None],
-    ) -> dict[str, str | None | SandboxError]:
+    ) -> dict[str, _Condition | SandboxError]:
         '''在批次派发前固定修改条件。示例：两次覆盖同一文件均使用同一份旧版本。'''
-        fixed: dict[str, str | None | SandboxError] = {}
+        fixed: dict[str, _Condition | SandboxError] = {}
+        lookup: Callable[[str], str | None] | None = None
         for call in calls:
-            if (call.name != 'write_file' or not isinstance(call.arguments, dict)
-                    or not isinstance(call.arguments.get('path'), str)):
+            if call.name in self._readers:
+                continue
+            if call.name in self._builtins and call.name != 'write_file':
                 continue
             try:
                 with self.session.admission(auth.get(call.id)):
-                    fixed[call.id] = self.session.freeze_write(call.arguments['path'])
+                    if call.name in self._builtins:
+                        if not isinstance(call.arguments, dict):
+                            raise SandboxError('INVALID_ARGUMENT', '写入参数须为对象')
+                        fixed[call.id] = self.session.freeze_write(call.arguments['path'])
+                    else:
+                        # 自定义工具可能转换或计算路径，执行前只能固定本代版本集合。
+                        if lookup is None:
+                            lookup = self.session.freeze_writes()
+                        fixed[call.id] = lookup
             except SandboxError as exc:
                 fixed[call.id] = exc
         return fixed
@@ -303,9 +312,7 @@ class SandboxTools:
         quiet: dict[str, int] = {}
         def scope(call: ToolCall) -> AbstractContextManager[object]:
             '''仅为本地受保护工具提供调用元数据，例如第三方 MCP 继续独立派发。'''
-            if call.name in OPERATIONS or call.name == 'view_image':
-                return self.dispatch(call, fixed.get(call.id), quiet)
-            return nullcontext()
+            return self.dispatch(call, fixed.get(call.id), quiet)
 
         return scope
 
@@ -337,7 +344,7 @@ class SandboxTools:
 
     @contextmanager
     def dispatch(
-        self, call: ToolCall, condition: str | None | SandboxError, quiet_in_batch: dict[str, int],
+        self, call: ToolCall, condition: _Condition | SandboxError, quiet_in_batch: dict[str, int],
     ) -> Iterator[Invoke | ScreenshotReader]:
         """为 call 提供限本次使用的入口，携带原调用号、写入条件和批内静默进度。
 
@@ -345,22 +352,24 @@ class SandboxTools:
         截图有单独的读取接口，不走命令和作业派发。
         """
         with self._using_binding():
-            if call.name == 'view_image':
+            if call.name in self._readers:
                 yield self.read_screenshot
                 return
             active = True
 
             def invoke(
-                name: str, arguments: dict[str, object], *, auth: str | None,
+                action: str, arguments: dict[str, object], *, auth: str | None,
             ) -> dict[str, object]:
-                if not active or name != call.name:
-                    raise RuntimeError('沙箱入口已过期或目标与原调用不符')
+                if not active:
+                    raise RuntimeError('沙箱入口已过期')
                 if isinstance(condition, SandboxError):
                     return condition.result()
                 try:
                     # 作业编号和回执属于本代会话，使用前由沙箱核对本次凭证。
                     with self.session.admission(auth):
-                        return self._invoke(name, arguments, auth, call, condition, quiet_in_batch)
+                        return self._invoke(
+                            action, arguments, auth, call, condition, quiet_in_batch,
+                        )
                 except SandboxError as error:
                     return error.result()
 
@@ -391,7 +400,7 @@ class SandboxTools:
 
     def _invoke(
         self, name: str, arguments: dict[str, object], auth: str | None, call: ToolCall,
-        condition: str | None, quiet_in_batch: dict[str, int],
+        condition: _Condition, quiet_in_batch: dict[str, int],
     ) -> dict[str, object]:
         """在原会话内转换作业编号，保留调用号与后端回执。"""
         params = {key: value for key, value in arguments.items() if value is not None}
@@ -400,7 +409,15 @@ class SandboxTools:
         options: dict[str, object] = {}
         try:
             if name == 'write_file':
-                options['condition'] = condition
+                path = params.get('path')
+                if not isinstance(path, str):
+                    raise SandboxError('INVALID_ARGUMENT', '写入目标须为路径字符串')
+                if callable(condition):
+                    options['condition'] = condition(path)
+                else:
+                    if not isinstance(call.arguments, dict) or call.arguments.get('path') != path:
+                        raise SandboxError('TARGET_CHANGED', '写入目标与批次准备时不同')
+                    options['condition'] = condition
             if 'job_id' in params:
                 job = self.ledger.resolve('job', params['job_id'])
                 params['job_id'] = job['internal']
@@ -421,7 +438,7 @@ class SandboxTools:
                 options['cursors'] = {row['internal']: row['cursor'] for row in jobs}
         except LookupError as error:
             return {'success': False, 'error': {'code': 'UNKNOWN_REFERENCE', 'message': str(error)}}
-        self.ledger.begin(call.id, name)
+        self.ledger.begin(call.id, call.name, name)
         waiting = self.scheduler.waiting('WAITING_TOOL') if name == 'wait_job' else nullcontext()
         with waiting:
             raw = self.session.execute(name, params, call.id, auth=auth, **options)
@@ -441,14 +458,17 @@ class SandboxTools:
     def recovered(self, call: ToolCall) -> ToolMessage:
         '''只为原调用补配对回执，核对已启动、未派发和结果待确认。示例：recovered(call)。'''
         row = self.ledger.find_call(call.id)
-        if row is not None and row['tool'] == call.name and row['result'] is not None:
+        if row is not None and row['tool'] != call.name:
+            result = SandboxError('REQUEST_CONFLICT', '回执与原工具不匹配').result()
+        elif row is not None and row['result'] is not None:
             result = json.loads(row['result'])
         elif row is None or row['session'] == self.session.session_id:
             raw = self.session.receipt(call.id)
             if raw is not None:
                 result = self.project(raw, live=row is None or bool(row['live']))
-                self.ledger.begin(call.id, call.name)
-                self.ledger.result(call.id, result, resume=call.name in {'powershell', 'wait_job'})
+                action = row['action'] if row is not None else call.name
+                self.ledger.begin(call.id, call.name, action)
+                self.ledger.result(call.id, result, resume=action in {'powershell', 'wait_job'})
             elif row is not None and row['digest'] is not None:
                 result = {'success': False, 'status': 'result_unavailable', 'error': {
                     'code': 'RESULT_BODY_UNAVAILABLE', 'message': '已执行的原调用正文未保留，请重新读取。',
@@ -466,6 +486,6 @@ class SandboxTools:
         if (row is None or row['session'] != self.session.session_id
                 or row['acknowledged'] or row['digest'] != result_digest(value)):
             return
-        if row['tool'] == 'read_file':
+        if row['action'] == 'read_file':
             self.session.confirm_read(call_id)
         self.ledger.received(value, self.ledger.round(), call=call_id)

@@ -208,22 +208,36 @@ class ConversationSession:
     ) -> None:
         '''在原生协议要求的位置补齐未配对回执。示例：重启后依据原调用记录，不重放启动。'''
         # 普通工具保留原有中断语义。沙箱工具只能根据可信意图或原作业回执判断。
-        from .sandbox_tools import OPERATIONS
-
         bound = getattr(adapter, 'sandbox_tools', None)
         pending: dict[str, ToolCall] = {}
         repaired = []
 
         def settle() -> None:
             '''补齐同一助手批次。示例：挂起的 powershell 与同时完成的文件结果分别配对。'''
+            if not pending:
+                return
+            # 先恢复历史时可能还不能读取台账。旧记录没有宿主归属，沿用内置目录识别。
+            if adapter is None:
+                from .capabilities.tools.builtin import sandbox_definitions
+
+                specs = sandbox_definitions()
+            else:
+                specs = adapter.scope.registry.specs()
+            protected = {
+                spec.name for spec in specs if getattr(spec.function, 'requires_sandbox', False)
+            }
             for call in pending.values():
-                if call.name in OPERATIONS and bound is not None:
+                row = bound.ledger.find_call(call.id) if bound is not None else None
+                recorded = row is not None and row['tool'] == call.name
+                if bound is not None and (recorded or call.name in protected):
                     repaired.append(bound.recovered(call))
                 elif call.name.startswith(TOOL_PREFIX):
                     repaired.append(ToolMessage(call.id, unknown_result(
                         'MCP_CALL_UNCONFIRMED', '会话缺少原工具回执，发送和执行状态待核实。',
                     )))
-                elif call.name not in OPERATIONS or not defer_sandbox:
+                elif not defer_sandbox or (
+                    self._sandbox_agent is None and call.name not in protected
+                ):
                     repaired.append(ToolMessage(call.id, {
                         'success': False, 'status': 'cancelled', 'error': {'code': 'TASK_CANCELLED'},
                     }))

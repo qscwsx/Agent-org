@@ -18,7 +18,7 @@ from agent_org.harness.capabilities.tools.catalog import directory_tools
 from agent_org.harness.capabilities.tools.contracts import SkillSpec
 from agent_org.harness.capabilities.tools.presentation import PurposeExtension
 from agent_org.harness.capabilities.tools.strict_codec import _compile, decode_arguments, encode_arguments
-from agent_org.sandbox.session import TOOL_OPERATIONS
+from sandbox_catalog import SANDBOX_NAMES
 
 
 class BuiltinToolsTest(TestCase):
@@ -42,7 +42,7 @@ class BuiltinToolsTest(TestCase):
         '''检查包内清单、操作映射和可见性。例如未绑定时也完整发布已注册工具。'''
         entries = directory_tools(MANIFEST)
         names = [entry.id for entry in entries]
-        self.assertCountEqual(names, ["skill", "view_image", *TOOL_OPERATIONS])
+        self.assertCountEqual(names, ["skill", "view_image", *SANDBOX_NAMES])
         specs = self.state.scope.registry.specs()
         self.assertEqual([spec.name for spec in specs], names)
         for spec in specs:
@@ -50,7 +50,7 @@ class BuiltinToolsTest(TestCase):
                 self.assertTrue(
                     spec.function.__module__.startswith("agent_org.harness.capabilities.tools.builtin.")
                 )
-                protected = spec.name in TOOL_OPERATIONS
+                protected = spec.name in SANDBOX_NAMES
                 self.assertEqual(getattr(spec.function, "requires_sandbox", False), protected)
                 fields = spec.model_schema()["function"]["parameters"]["properties"]
                 self.assertFalse({"state", "invoke", "auth"}.intersection(fields))
@@ -87,9 +87,9 @@ class BuiltinToolsTest(TestCase):
             try:
                 state = host.open_worker("旧目录")
                 snapshot = host.tools.snapshot(state=state)
-                self.assertEqual(set(snapshot.schemas()), set(TOOL_OPERATIONS))
+                self.assertEqual(set(snapshot.schemas()), set(SANDBOX_NAMES))
                 names = {spec.name for spec in state.scope.registry.specs()}
-                self.assertEqual(names, set(TOOL_OPERATIONS))
+                self.assertEqual(names, set(SANDBOX_NAMES))
             finally:
                 host.close()
 

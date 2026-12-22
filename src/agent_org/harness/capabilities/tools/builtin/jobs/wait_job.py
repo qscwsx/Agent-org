@@ -5,10 +5,13 @@ from __future__ import annotations
 from typing import Annotated, Literal
 
 from agent_org.harness import configuration as cfg
-from ..arguments import Invoke, JobNumber, Reply
+from agent_org.sandbox import operations as sandbox
+from ...decorators import tool
+from ..arguments import JobNumber, Reply
 
 
-# 宿主调用示例：wait_job([1], 'all', invoke=run, auth=sid) 返回等待结果。
+# 已绑定的工具调用示例：wait_job([1], 'all') 返回等待结果。
+@tool(backend="sandbox")
 def wait_job(
     job_ids: Annotated[list[JobNumber], {
         'minItems': 1, 'uniqueItems': True, 'description': '本 Agent 要等待的作业短编号列表。',
@@ -20,11 +23,6 @@ def wait_job(
         'minimum': 1, 'maximum': cfg.JOB_MAX_WAIT_MS,
         'description': f'单次等待期限（毫秒），默认 {cfg.JOB_DEFAULT_WAIT_MS}。到期后作业继续运行。',
     }] = None,
-    *,
-    invoke: Invoke,
-    auth: str | None,
 ) -> Reply:
     '''有限等待已有作业并释放 Agent 执行名额。返回解除原因及各作业的当前结果。'''
-    return invoke('wait_job', {
-        'job_ids': job_ids, 'wait_mode': wait_mode, 'wait_timeout_ms': wait_timeout_ms,
-    }, auth=auth)
+    return sandbox.wait_job(job_ids, wait_mode, wait_timeout_ms)

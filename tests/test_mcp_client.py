@@ -16,7 +16,7 @@ import httpx
 import uvicorn
 
 from agent_org.host import Host
-from agent_org.sandbox.session import TOOL_OPERATIONS
+from sandbox_catalog import SANDBOX_NAMES
 from agent_org.harness.context.messages import ToolCall, ToolMessage
 from agent_org.harness.session import ConversationSession
 from agent_org.harness.agent_loop.loop import AgentLoop
@@ -118,7 +118,7 @@ class ClientTest(unittest.TestCase):
         self.services.configure(selected)
         other = self.host.open_worker("纪要")
         other_names = [s.name for s in self.adapter.snapshot(state=other).specs]
-        self.assertCountEqual(other_names, ["skill", "view_image", *TOOL_OPERATIONS])
+        self.assertCountEqual(other_names, ["skill", "view_image", *SANDBOX_NAMES])
         snapshot = self.adapter.snapshot(state=self.state)
         self.assertTrue(self.call("retire", {})["success"])
         deadline = monotonic() + 5
@@ -176,7 +176,7 @@ class ClientTest(unittest.TestCase):
         self.assertEqual(probe(bad).state, "failed")
         self.assertIn("connect", self.services.configure(bad).error)
         names = [s.name for s in self.adapter.snapshot(state=self.state).specs]
-        self.assertCountEqual(names, ["skill", "view_image", *TOOL_OPERATIONS])
+        self.assertCountEqual(names, ["skill", "view_image", *SANDBOX_NAMES])
 
     def test_interrupt_and_uncertain_outcome(self) -> None:
         '''验证本地取消和发送后断线。示例：临时回执中每个动作恰好出现一次。'''

@@ -65,6 +65,37 @@
 
 **字段与说明。** 本地工具按函数签名、文档字符串和 `Annotated` 约束生成 Schema。[运行时包装器](../../src/agent_org/harness/capabilities/tools/contracts.py)从发布签名移除内部参数，调用时由可信代码补齐，包装受保护工具时要保留注入路径。旧版常驻插件可在 `tool_instructions` 中将函数名映射到说明文件，直接注册时可用 `with_instructions(function, path)`。Skill 的说明写入正文。`tool-example` 块包含 `tool`、`intent`、`arguments`，按可见工具的 Schema 校验后渲染。旧版 WSL 操作契约只在注册对应函数后生效，内置清单没有 `wsl` 工具。[说明与示例渲染](../../src/agent_org/harness/capabilities/tools/documentation.py) · [兼容契约](../../src/agent_org/harness/capabilities/tools/operation_contracts.py)
 
+### 声明沙箱工具
+
+普通同步函数可以直接注册，也可以写 `@tool` 或 `@tool()`。[`@tool(backend="sandbox")`](../../src/agent_org/harness/capabilities/tools/decorators.py) 声明函数需要沙箱服务，保留原函数名和业务签名。装饰器不自动注册函数。只有可信来源的工具才应注册到宿主，工具的 Python 函数体在宿主进程内运行，沙箱权限约束通过[操作接口](../../src/agent_org/sandbox/operations.py)发起的请求。
+
+以下示例自定义一个读取工具，在没有挂载沙箱时检查拒绝回执。
+
+```python
+from agent_org.harness.capabilities.tools import tool
+from agent_org.harness.capabilities.tools.adapter import ToolAdapter
+from agent_org.harness.context.messages import ToolCall
+from agent_org.sandbox import operations as sandbox
+
+
+@tool(backend="sandbox")
+def read_document(path: str, offset: int = 0) -> dict[str, object]:
+    """读取一页文档，offset 为 UTF-8 字节偏移。"""
+    return sandbox.read_file(path, offset=offset)
+
+
+tools = ToolAdapter([read_document])
+call = ToolCall("doc-1", "read_document", {"path": "报价.txt"})
+result, = tools.execute_tool_calls([call])
+assert result.content["error"]["code"] == "PERMISSION_DENIED"
+```
+
+实际执行时，独立调用方按[接入示例](tool-adapter.md#直接接入沙箱)提供绑定和凭证。宿主中可用 `state.register_tools([read_document])` 注册，挂载后新增的工具也能使用本代绑定。业务函数不声明 `invoke`、`auth` 或 `sandbox` 参数。模型只能提交本步定义公开的字段。
+
+当参数约束依赖宿主配置时，可像[内置读取工具](../../src/agent_org/harness/capabilities/tools/builtin/filesystem/read_file.py)一样使用 `from __future__ import annotations` 延后解析注解。宿主装配时固定参数定义。Python 函数默认值在定义时求值，动态限额应放在延后解析的注解里。
+
+沙箱接口只在本次同步调用的执行线程内有效。一个工具调用最多发起一次沙箱操作。函数可以处理接口返回的内容，再返回自己的业务结果。第二次操作会在执行前被阻止，已经发生的第一次操作不会回滚。需要核对文件版本时，只有[完整送达的原始读取回执](windows-sandbox.md#文件读写)才能建立覆盖依据。调用退出后，保留下来的上下文不能再次访问该入口。
+
 ## 宿主批次前置处理器
 
 [宿主工具入口](tool-adapter.md#批次准备与派发)按 `ToolSpec.id` 选择处理器。每个处理器接收自己的 [`BatchInput`](../../src/agent_org/harness/capabilities/tools/batch.py)，其中包括 Worker、回合、步骤、批次标识，筛选后的调用和 Schema 副本，以及 `cancelled()`。处理器返回上下文管理器，进入后提供单次调用的上下文工厂或 `None`。输入不含完整快照或沙箱凭证。

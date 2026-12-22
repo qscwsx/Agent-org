@@ -57,7 +57,7 @@ assert result.content['success']
 | --- | --- | --- |
 | 发布本步工具 | [AgentLoop.run](../../src/agent_org/harness/agent_loop/loop.py) → [WorkerTools.snapshot](../../src/agent_org/harness/worker_tools.py) → [ToolScope.snapshot](../../src/agent_org/harness/capabilities/tools/scope.py) | 固定本步的注册身份、工具定义、说明数据及两套 Schema。环境说明由上层另行获取。 |
 | 接收模型调用 | [AgentLoop.run](../../src/agent_org/harness/agent_loop/loop.py) · [ModelAdapter._parse_tool_arguments](../../src/agent_org/harness/model/base.py) | 按调用序号拼接模型输出。ID 和名称须非空，同批 ID 须唯一，标识错误会抛出 `ValueError`。解析失败或参数不是 JSON 对象时保留原参数字符串，模型提供规范化方法时再调用它。 |
-| 校验与准备 | [WorkerTools.before_tool_batch](../../src/agent_org/harness/worker_tools.py) | 核对作用域与快照归属，复制调用，复查对象和 ID。按原快照调用工具的校验入口。只将校验通过、当前函数与快照一致且工具定义 ID 匹配的调用交给相应的批次钩子。 |
+| 校验与准备 | [WorkerTools.before_tool_batch](../../src/agent_org/harness/worker_tools.py) | 核对作用域与快照归属，复制调用，复查对象和 ID。按原快照校验。普通批次钩子按定义 ID 选择有效项，Worker 的沙箱钩子按可信注册定义的内部标记选择。 |
 | 逐项执行 | [dispatch_batch](../../src/agent_org/harness/capabilities/tools/dispatcher.py) · [InputExtension.dispatch](../../src/agent_org/harness/capabilities/tools/extensions.py) | 作用域复核撤权、取消和步骤，登记在途调用。扩展提取字段，由适配器转交目标函数。沙箱和 MCP 在各自入口复核操作资格。 |
 | 返回结果 | [dispatch_batch](../../src/agent_org/harness/capabilities/tools/dispatcher.py) → [AgentLoop.run](../../src/agent_org/harness/agent_loop/loop.py) | 按输入顺序返回带原调用 ID 的 `ToolMessage`。循环按 `invalid_ids` 统计纠错，经生命周期回调处理后，先写整批回执，再发出 `tool_end` 事件。 |
 
@@ -93,7 +93,7 @@ assert result.content['success']
 2. [派发器](../../src/agent_org/harness/capabilities/tools/dispatcher.py)安排并发顺序。每项执行前由作用域在锁内复核注册身份、回合、步骤及函数，登记在途调用。锁外执行业务，结束时解除登记。默认只并发执行连续的 `parallel_safe` 工具，分段调度时控制调用可使用独立线程池。`parallel=False` 串行，`True` 放宽并发限制但保留调度屏障。[沙箱回合名额](background-jobs.md#执行名额与等待)单独计算。
 3. [扩展](../../src/agent_org/harness/capabilities/tools/extensions.py)按注册顺序执行。输入扩展从业务参数中取出已校验的字段。拒绝回调须保留原 ID 和失败状态。未装用途扩展的直接调用若传入非字典参数，宿主入口保留兼容反馈“工具格式错误”。
 4. [工具执行入口](../../src/agent_org/harness/capabilities/tools/contracts.py)按声明重组操作参数，调用 `runtime_invoke` 或直接执行函数。适配器复制返回值并按可信定义标记执行能力。逐项资源和批次资源各自逆序退出。清理异常会保留已有结果，关闭受影响的作用域，在 [Worker 收尾时](host.md#关闭失败与重试)报告。
-5. [模型循环](../../src/agent_org/harness/agent_loop/loop.py)分离 `file_changes` 交给事件，按原 ID 保存回执，再向观察者交付副本。[诊断日志](../../src/agent_org/harness/log/recorder.py)与会话历史分开，诊断参数遮蔽 `write_stdin` 的输入正文及业务参数中的 `auth` 字段。缺失回执按[会话恢复规则](worker.md#补齐缺失的工具回执)处理。
+5. [模型循环](../../src/agent_org/harness/agent_loop/loop.py)分离 `file_changes` 交给事件，按原 ID 保存回执，再向观察者交付副本。[诊断参数](../../src/agent_org/harness/log/tool_arguments.py)遮蔽内置 `write_stdin` 的输入正文及业务参数中的 `auth` 字段。自定义沙箱工具可能用任意字段传入进程输入，诊断副本隐藏整份参数。原生会话历史保留业务调用。缺失回执按[会话恢复规则](worker.md#补齐缺失的工具回执)处理。
 
 ## 传递调用凭证
 

@@ -53,7 +53,7 @@ snapshot = host.tools.snapshot(state=state)
 | `call.id` | 在原绑定内配对结果、查找回执。独立会话之间可使用相同的调用号。 |
 | `session_id` | 沙箱为每代绑定生成，在同一状态库内以主键约束唯一。可信上层以内部字段 `auth` 逐次传入。模型不能提交凭证或用调用号代替凭证。 |
 
-例如 [`read_file`](../../src/agent_org/harness/capabilities/tools/builtin/filesystem/read_file.py) 只向模型公开业务参数和适用的扩展字段。准入后，[工具包装器](../../src/agent_org/harness/capabilities/tools/builtin/sandbox.py) 取得本次专用的 `invoke` 和显式传入的 `auth`。`invoke` 保留原调用号、用途和写入条件，调用结束后失效。工具将参数和凭证经该入口交给 [`SandboxSession.execute()`](../../src/agent_org/sandbox/session.py)。[`require_session()`](../../src/agent_org/sandbox/manager.py) 核实凭证指向预期会话对象，后端再检查状态、资源边界和具体操作权限。
+例如 [`read_file`](../../src/agent_org/harness/capabilities/tools/builtin/filesystem/read_file.py) 只向模型公开业务参数和适用的扩展字段。[工具包装器](../../src/agent_org/harness/capabilities/tools/builtin/sandbox.py)在当前调用上下文绑定入口和逐项传入的 `auth`，退出时解除绑定。工具函数调用 [`sandbox.read_file`](../../src/agent_org/sandbox/operations.py)，接入层携带原调用号、用途和写入条件请求 [`SandboxSession.execute()`](../../src/agent_org/sandbox/session.py)。[`require_session()`](../../src/agent_org/sandbox/manager.py) 核实凭证指向预期会话对象，后端再检查状态、资源边界和具体操作权限。工具名可不同于沙箱动作名。可信宿主的 `session.invoke()` 会自行使用本代身份，工具包装器不使用该入口。
 
 通过 [WorkerTools](tool-adapter.md#传递调用凭证) 直接调用时，挂载凭证不自动补入请求。未挂载会话时由 [unbound_tool](../../src/agent_org/sandbox/session.py) 返回 `PERMISSION_DENIED`，不能凭另一个会话的 ID 选择后端。已挂载时缺失、失效和跨会话的凭证也由沙箱拒绝。准备写入条件、访问作业编号和执行工具均使用对应调用的凭证。
 
@@ -102,13 +102,13 @@ snapshot = host.tools.snapshot(state=state)
 | `cancel_job` | `command.control` | 必填 `job_id`。请求停止作业，若进程组退出仍待确认，可继续查询。 |
 | `list_jobs` | `command.control` | 无业务参数。列出当前绑定下本 Agent 可访问的作业、命令摘要和交互状态。 |
 
-[内置清单](../../src/agent_org/harness/capabilities/tools/builtin/manifest.json) · [文件工具](../../src/agent_org/harness/capabilities/tools/builtin/filesystem/) · [PowerShell](../../src/agent_org/harness/capabilities/tools/builtin/shell/powershell.py) · [作业工具](../../src/agent_org/harness/capabilities/tools/builtin/jobs/) · [操作权限映射](../../src/agent_org/sandbox/session.py) · [Worker 绑定与调用](../../src/agent_org/harness/sandbox_tools.py)
+[内置清单](../../src/agent_org/harness/capabilities/tools/builtin/manifest.json) · [文件工具](../../src/agent_org/harness/capabilities/tools/builtin/filesystem/) · [PowerShell](../../src/agent_org/harness/capabilities/tools/builtin/shell/powershell.py) · [作业工具](../../src/agent_org/harness/capabilities/tools/builtin/jobs/) · [操作接口与权限类别](../../src/agent_org/sandbox/operations.py) · [Worker 绑定与调用](../../src/agent_org/harness/sandbox_tools.py)
 
 ## 文件读写
 
 1. **按字节读取。** `read_file` 返回 `exists`、`content`、`complete`、`offset`、`next_offset` 和 `total_bytes`。沿用返回的 `next_offset` 可避开跨页的 UTF-8 多字节字符。偏移落在字符内部会触发 `INVALID_TEXT_ENCODING`，一页装不下下个字符会触发 `PAGE_TOO_SMALL`。末页的 `next_offset` 为 `null`，从非零偏移开始的末页仍是 `complete=false`。
 2. **确认完整版本。** 只有从 0 开始的一次完整读取或确认文件不存在，才产生待确认的观测。Harness 核对实际送达的原工具结果后调用 `session.confirm_read(call_id)`。仅有摘要、拼接多页或读取失败均不能建立完整版本。超过 `FILE_READ_MAX_BYTES` 的已有文件无法通过一次 `read_file` 获得首次覆盖所需的版本。[送达确认](../../src/agent_org/harness/sandbox_notifications.py)
-3. **固定写入条件。** 批次派发前固定各次 `write_file` 的版本，同批后续写入不会沿用前一次写入刚产生的版本。未观测或已确认不存在时只允许新建。有版本时在目标锁内核对身份和版本，遇到 `STALE_VERSION` 应重新完整读取。成功写入刷新本会话的观测。每个会话按最近使用顺序限量保留版本，共享后端在最后一个请求退出后回收目标锁。[文件锁、观测与提交回执](../../src/agent_org/sandbox/files.py)
+3. **固定写入条件。** 批次派发前固定内置 `write_file` 的目标版本。自定义工具可以在函数体内计算路径，因此在批次准备时保留一份本代已确认的版本，实际写入时按沙箱核对的目标查找。同批后续写入不会沿用前一次写入刚产生的版本。未观测或已确认不存在时只允许新建。有版本时在目标锁内核对身份和版本，遇到 `STALE_VERSION` 应重新完整读取。成功写入刷新本会话的观测。每个会话按最近使用顺序限量保留版本，共享后端在最后一个请求退出后回收目标锁。[文件锁、观测与提交回执](../../src/agent_org/sandbox/files.py)
 4. **提交单个文件。** 后端固定真实目录链，拒绝设备名、备用数据流、重解析点和多硬链接目标。覆盖在 NTFS 事务的私有视图内写入原文件，保留所有者、DACL 和 MIC。提交后核对对象身份、保护属性及内容。`WRITE_STATE_UNKNOWN` 表示提交或回执仍待核实，旧观测失效，应先读回目标。事务不可用时发布失败。文件锁只协调经过同一后端的写请求，PowerShell 写盘不使用该锁和版本检查。[路径与对象版本](../../src/agent_org/sandbox/win_handles.py) · [Windows 文件发布](../../src/agent_org/sandbox/windows_files.py) · [Microsoft 关于 TxF 可用性的说明](https://learn.microsoft.com/en-us/windows/win32/fileio/deprecation-of-txf)
 
 ## 命令与作业

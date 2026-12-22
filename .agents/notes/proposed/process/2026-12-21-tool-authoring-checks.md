@@ -10,7 +10,7 @@ Status: proposed
 
 缺少函数描述时允许注册和发布。这项决定只针对函数描述，不改变[插件清单和设置目录](../../../../src/agent_org/harness/plugin_metadata.py)对显示名称、简介的要求，也不放宽[模型调用参数校验](../../../../src/agent_org/harness/capabilities/tools/validation.py)。
 
-本议题与 [`@tool` 的声明和包装](../architecture/2026-12-20-tool-business-signatures.md)分开推进。当前缺少函数描述不会触发警告，创建工具的 Skill 和检查脚本尚未实施。
+本议题与 [`@tool` 的声明和包装](../../implemented/architecture/2026-12-20-tool-business-signatures.md)分开推进。当前缺少函数描述不会触发警告，创建工具的 Skill 和检查脚本尚未实施。
 
 ## 建议方案与待定事项
 

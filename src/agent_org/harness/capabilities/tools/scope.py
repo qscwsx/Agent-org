@@ -28,6 +28,13 @@ if TYPE_CHECKING:
 T = TypeVar('T')
 
 
+def _matches(hook: BatchHook | CredentialHook, spec: ToolSpec) -> bool:
+    """入口匹配与重绑时的快照撤销使用同一判断。"""
+    if isinstance(hook, CredentialHook):
+        return hook.matches(spec)
+    return spec.id in hook.tool_ids
+
+
 def register_group(
     registry: ToolNamespace,
     functions: Sequence[ToolSpec | Callable],
@@ -194,7 +201,7 @@ class ToolScope:
             valid = self._eligible(snapshot)
             return {
                 spec.name for spec in snapshot.specs
-                if spec.id in hook.tool_ids and spec.name in valid
+                if spec.name in valid and _matches(hook, spec)
             }
 
     def _eligible(self, snapshot: WorkerSnapshot) -> set[str]:
@@ -277,7 +284,7 @@ class ToolScope:
         def renew_targets() -> None:
             """准备条件有变，旧调用不能绕过新处理器，也不能借用已撤下的处理器。"""
             self.registry.renew([
-                spec.name for spec in self.registry.specs() if spec.id in hook.tool_ids
+                spec.name for spec in self.registry.specs() if _matches(hook, spec)
             ])
 
         with self._lock:

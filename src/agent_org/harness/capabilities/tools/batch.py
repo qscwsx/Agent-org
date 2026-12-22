@@ -5,9 +5,12 @@ from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager
 from copy import deepcopy
 from dataclasses import dataclass
-from typing import TypeAlias
+from typing import TYPE_CHECKING, TypeAlias
 
 from ...context.messages import ToolCall
+
+if TYPE_CHECKING:
+    from .contracts import ToolSpec
 
 CallScope: TypeAlias = Callable[[ToolCall], AbstractContextManager[None]]
 BoundCall: TypeAlias = Callable[[ToolCall], AbstractContextManager[object]]
@@ -41,14 +44,22 @@ class BatchHook:
 class CredentialHook:
     """可信后端按原调用号准备逐项入口，普通钩子仍只接收 BatchInput。
 
-    tool_ids 限定可信定义，prepare 接收已校验的调用和对应凭证，返回批次上下文。
-    进入后用其工厂创建单项上下文，退出时释放资源。调用示例见独立适配器。
+    默认用 tool_ids 限定可信定义。宿主可设置 accepts，改用它判断动态注册的定义。
+    prepare 接收已校验的调用和对应凭证，返回批次上下文。进入后用其工厂创建
+    单项上下文，退出时释放资源。调用示例见独立适配器。
     """
 
     tool_ids: frozenset[str]
     prepare: Callable[
         [Sequence[ToolCall], Mapping[str, str | None]], AbstractContextManager[BoundCall],
     ]
+    accepts: Callable[[ToolSpec], bool] | None = None
+
+    def matches(self, spec: ToolSpec) -> bool:
+        """固定目录按 ID 匹配，动态作用域可按可信注册定义选择后续新增工具。"""
+        if self.accepts is not None:
+            return self.accepts(spec)
+        return spec.id in self.tool_ids
 
     def for_calls(
         self, selected: Sequence[ToolCall], credentials: Mapping[str, str | None],

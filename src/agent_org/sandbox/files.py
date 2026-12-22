@@ -125,6 +125,11 @@ class FileObservationStore:
         with self._guard:
             return key in self._sessions.get(session_id, {})
 
+    def snapshot(self, session_id: str) -> dict[str, str | None]:
+        """复制本代有限的已确认版本，供批次内动态确定写入目标的工具使用。"""
+        with self._guard:
+            return dict(self._sessions.get(session_id, {}))
+
     def record(self, session_id: str, key: str, version: str | None) -> None:
         '''登记已送达的完整读取或本请求已确认的提交，version=None 表示不存在。'''
         with self._guard:

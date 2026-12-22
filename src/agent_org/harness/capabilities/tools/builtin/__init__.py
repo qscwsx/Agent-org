@@ -7,9 +7,11 @@ from importlib import import_module
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from agent_org.harness import configuration as cfg
 from ..catalog import manifest_from_document, plugin_documents
 from ..contracts import ToolSpec
 from ..plugins import ToolPluginManifest
+from ..schema import function_to_tool
 
 if TYPE_CHECKING:
     from ..loading import ToolCatalog
@@ -20,21 +22,22 @@ MANIFEST: Path = Path(__file__).with_name('manifest.json')
 
 def _definitions(*, include_common: bool) -> Iterator[tuple[ToolPluginManifest, ToolSpec]]:
     """独立目录和宿主使用同一份清单、插件身份和包装函数。"""
-    from agent_org.sandbox.session import TOOL_OPERATIONS
-    from .sandbox import bind_sandbox_tool
-
     for row in plugin_documents(MANIFEST):
         manifest = manifest_from_document(row)
         name = manifest.tools[0].id
-        # 沙箱依赖由实际操作映射决定，目录名只说明工具的功能分组。
-        protected = name in TOOL_OPERATIONS
-        if not protected and not include_common:
-            continue
         module = import_module(f".{row['module']}", __package__)
         function = getattr(module, name)
-        if protected:
-            function = bind_sandbox_tool(function)
-        yield manifest, ToolSpec.from_function(function, plugin_id=manifest.id)
+        if not include_common and not getattr(function, 'requires_sandbox', False):
+            continue
+        spec = ToolSpec.from_function(function, plugin_id=manifest.id)
+        if getattr(function, 'requires_sandbox', False):
+            spec.function.builtin_sandbox = True
+            spec.function.redact_arguments = False
+        if name == 'powershell' and not cfg.JOB_NO_CHANGE_ENABLED:
+            schema = function_to_tool(spec.function)['function']['parameters']
+            schema['properties'].pop('no_change_timeout_seconds')
+            spec.function.mcp_input_schema = schema
+        yield manifest, spec
 
 
 def sandbox_definitions() -> tuple[ToolSpec, ...]:

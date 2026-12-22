@@ -8,7 +8,7 @@ Status: implemented
 
 ## 设计决定
 
-[宿主和独立调用方](../../../../documents/subsystems/tool-adapter.md#直接接入沙箱)共用[内置清单](../../../../src/agent_org/harness/capabilities/tools/builtin/manifest.json)和[装配入口](../../../../src/agent_org/harness/capabilities/tools/builtin/__init__.py)。以下八个工具通过 [bind_sandbox_tool](../../../../src/agent_org/harness/capabilities/tools/builtin/sandbox.py) 接受本次专用的 `invoke` 和显式提供的 `auth`。
+[宿主和独立调用方](../../../../documents/subsystems/tool-adapter.md#直接接入沙箱)共用[内置清单](../../../../src/agent_org/harness/capabilities/tools/builtin/manifest.json)和[装配入口](../../../../src/agent_org/harness/capabilities/tools/builtin/__init__.py)。以下八个工具的调用通过 [bind_sandbox_tool](../../../../src/agent_org/harness/capabilities/tools/builtin/sandbox.py) 绑定本次入口与凭证。
 
 | 类别 | 工具 | 迁移时保留的行为 |
 | --- | --- | --- |
@@ -22,13 +22,13 @@ Status: implemented
 
 沙箱工具直接依赖沙箱提供的调用接口。可信调用方提供目标入口、调用号和本次凭证，工具无需通过 `WorkerRuntime` 查找沙箱。沿用[工具适配器的职责与凭证传递](2026-12-16-tool-adapter-boundary.md)，通用适配器保持独立，业务参数与凭证分开。凭证缺失也交给沙箱裁定，不能用传入的凭证切换目标会话或借用默认身份。
 
-以 `read_file` 为例，工具继续通过 [Invoke](../../../../src/agent_org/harness/capabilities/tools/builtin/arguments.py) 转交读取参数。[单项入口](../../../../src/agent_org/harness/sandbox_tools.py)保留 [SandboxSession.execute](../../../../src/agent_org/sandbox/session.py) 对原调用号和凭证的处理。直接使用会自行补入会话凭证的 `SandboxSession.invoke` 会改变缺凭证时的行为。
+以 `read_file` 为例，函数直接调用[沙箱的读取接口](../../../../src/agent_org/sandbox/operations.py)。[单项入口](../../../../src/agent_org/harness/sandbox_tools.py)保留 [SandboxSession.execute](../../../../src/agent_org/sandbox/session.py) 对原调用号和凭证的处理。直接使用会自行补入会话凭证的 `SandboxSession.invoke` 会改变缺凭证时的行为。
 
 ## 影响
 
 独立调用方用 `sandbox_binding(session, specs)` 管理本代入口的生命周期。宿主继续通过 [WorkerRuntime.attach_sandbox](../../../../src/agent_org/harness/runtime.py) 核对归属并注册批次钩子。两条路径共用写入条件、作业短编号和回执转换。没有目标时由沙箱返回拒绝，凭证不能用于切换目标。
 
-当前入口要求工具名与沙箱动作名相同。解除这项限制见[工具直接调用沙箱操作接口](../../proposed/architecture/2026-12-21-sandbox-operation-interfaces.md)。业务函数仍显式接收内部参数，隐藏这些参数见[沙箱工具只声明业务参数](../../proposed/architecture/2026-12-20-tool-business-signatures.md)。
+`d78753d` 交付时，工具名与动作名必须一致，业务函数显式转交内部参数。后续[工具装饰器](2026-12-20-tool-business-signatures.md)将绑定移入包装层，允许不同名称的工具复用同一接口，保留逐次传入凭证和独立接入方式。
 
 ## 验证
 

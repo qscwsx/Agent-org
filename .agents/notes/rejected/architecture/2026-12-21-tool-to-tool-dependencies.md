@@ -4,7 +4,7 @@ Status: rejected — 工具检索和分步调用可以通过上层选择完成�
 
 ## 原方案
 
-在 [`@tool` 声明](../../proposed/architecture/2026-12-20-tool-business-signatures.md)中加入 `requires_tools`，或通过插件清单的 `tool_dependencies` 指定另一工具必须同时可用。例如让报价查询工具要求搜索工具始终在本步目录中。
+在 [`@tool` 声明](../../implemented/architecture/2026-12-20-tool-business-signatures.md)中加入 `requires_tools`，或通过插件清单的 `tool_dependencies` 指定另一工具必须同时可用。例如让报价查询工具要求搜索工具始终在本步目录中。
 
 ## 决定与理由
 

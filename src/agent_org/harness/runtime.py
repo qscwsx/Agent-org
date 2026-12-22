@@ -279,7 +279,7 @@ class WorkerRuntime:
         bound = self.sandbox_tools
         if bound is None:
             return ''
-        return bound.model_description(bound.description(), {spec.name for spec in snapshot.specs})
+        return bound.model_description(snapshot.specs)
 
     def validate_catalog(self) -> WorkerSnapshot:
         '''只试算配置和说明，不切换模型步骤。例如插件装配后调用 state.validate_catalog()。'''

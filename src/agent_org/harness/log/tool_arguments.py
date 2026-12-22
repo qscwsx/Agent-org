@@ -2,8 +2,10 @@
 from ..context.messages import ToolCall
 
 
-def diagnostic_arguments(call: ToolCall) -> dict[str, object] | str:
-    '''为诊断日志遮蔽标准输入，原生调用仍按原值执行。例如 diagnostic_arguments(stdin_call)。'''
+def diagnostic_arguments(call: ToolCall, *, redact: bool = False) -> dict[str, object] | str:
+    """为诊断日志遮蔽标准输入。redact=True 时隐藏全部参数，原生调用不变。"""
+    if redact:
+        return '[已省略工具参数]'
     if isinstance(call.arguments, str):
         if call.name == 'write_stdin':
             return '[已省略未解析的输入]'

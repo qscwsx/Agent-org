@@ -55,7 +55,7 @@ Agent-org/
 
 [内置清单](../../src/agent_org/harness/capabilities/tools/builtin/manifest.json)的 `plugins` 数组有 10 项，每项对应一个工具。`module` 是相对于 `agent_org.harness.capabilities.tools.builtin` 的模块名，`function_name` 是入口函数名。例如 `shell.powershell` 对应 [shell/powershell.py](../../src/agent_org/harness/capabilities/tools/builtin/shell/powershell.py)。工具开关使用清单中的 ID，例如 `builtin.skills` 和 `sandbox.powershell`。
 
-默认配置下，Worker 可发现 `common/` 中的 `skill`、`view_image` 和 8 个沙箱工具。[内置工具装配](../../src/agent_org/harness/capabilities/tools/builtin/__init__.py)按 [TOOL_OPERATIONS](../../src/agent_org/sandbox/session.py) 选择[透传凭证的包装器](../../src/agent_org/harness/capabilities/tools/builtin/sandbox.py)。独立调用方通过 [sandbox_definitions()](tool-adapter.md#直接接入沙箱) 取得相同的八个工具定义。沙箱挂载和权限不影响目录，具体操作由后端授权。
+默认配置下，Worker 可发现 `common/` 中的 `skill`、`view_image` 和 8 个沙箱工具。[内置工具装配](../../src/agent_org/harness/capabilities/tools/builtin/__init__.py)读取清单中指定的函数，根据 [`@tool` 声明](tool-usage.md#声明沙箱工具)识别沙箱工具。每个 Host 在装配时生成自己的定义并固定配置。独立调用方通过 [sandbox_definitions()](tool-adapter.md#直接接入沙箱) 取得相同的八个工具定义。沙箱挂载和权限不影响目录，具体操作由后端授权。
 
 ## 独立 Skill 目录
 

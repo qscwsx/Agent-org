@@ -14,6 +14,7 @@ from uuid import uuid4
 from agent_org.harness import configuration as cfg
 from .contracts import Operation, PermissionPolicy, PermissionProfile, SandboxError, SessionBinding
 from .files import FileRead, SandboxFileError
+from .operations import permission_for
 from .processes import ProcessError, validate_start
 
 if TYPE_CHECKING:
@@ -21,11 +22,6 @@ if TYPE_CHECKING:
     from .windows_security import SecurityContext
 
 
-TOOL_OPERATIONS = {
-    'read_file': 'fs.read', 'write_file': 'fs.write', 'powershell': 'command.run',
-    'read_job_output': 'command.control', 'list_jobs': 'command.control',
-    'wait_job': 'command.control', 'cancel_job': 'command.control', 'write_stdin': 'command.input',
-}
 _UNSET = object()
 
 
@@ -217,11 +213,23 @@ class SandboxSession:
 
     def freeze_write(self, path: str) -> str | None:
         '''批次派发前读取写条件。例如两个同批写入各自保留同一个旧版本。'''
+        target = self._write_target(path)
+        return self.manager.files.observations.get(self.session_id, target)
+
+    def freeze_writes(self) -> Callable[[str], str | None]:
+        """在准入后固定版本。工具选定操作后用 lookup(path) 核对实际目标。"""
+        versions = self.manager.files.observations.snapshot(self.session_id)
+
+        def lookup(path: str) -> str | None:
+            return versions.get(self._write_target(path))
+
+        return lookup
+
+    def _write_target(self, path: str) -> str:
         if self.policy.check('fs.write') == 'deny':
             raise SandboxError('PERMISSION_DENIED', '该绑定禁止写入文件')
         self.manager.check_boundary(self)
-        target = self.manager.files.target_key(self.context, self._file_path(path))
-        return self.manager.files.observations.get(self.session_id, target)
+        return self.manager.files.target_key(self.context, self._file_path(path))
 
     def confirm_read(self, call_id: str) -> None:
         '''仅确认真正送达的完整读取或缺失事实。例如部分页不会改变写入基线。'''
@@ -232,9 +240,9 @@ class SandboxSession:
 
     def _operation(self, name: str, fields: Mapping[str, object], cid: str) -> Operation:
         '''从宿主身份与业务参数生成不可变审批内容。例如脚本的读写集合均为未知。'''
-        op = TOOL_OPERATIONS.get(name)
+        op = permission_for(name)
         if op is None:
-            raise SandboxError('UNSUPPORTED_CAPABILITY', '该会话没有此工具')
+            raise SandboxError('UNSUPPORTED_CAPABILITY', '该会话没有此操作')
         if self.policy.check(op) == 'deny':
             raise SandboxError('PERMISSION_DENIED', '宿主绑定的操作策略禁止此调用')
         cwd = cast(Path, self.binding.cwd)
@@ -519,5 +527,7 @@ class SandboxSession:
             return runtime.read_output(*owner, jid, args.get('cursor', 0))
         if name == 'cancel_job':
             return runtime.cancel(*owner, jid)
-        return runtime.write_stdin(*owner, jid, _text(args, 'input', empty=True),
-                                   args.get('interaction_id'))
+        if name == 'write_stdin':
+            return runtime.write_stdin(*owner, jid, _text(args, 'input', empty=True),
+                                       args.get('interaction_id'))
+        raise SandboxError('UNSUPPORTED_CAPABILITY', '该会话没有此操作')

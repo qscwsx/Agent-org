@@ -32,7 +32,7 @@ from agent_org.harness.sandbox_delivery import DeliveryLedger
 from agent_org.harness.session import ConversationSession
 from agent_org.harness.runtime import WorkerRuntime
 from agent_org.sandbox.contracts import SandboxError
-from agent_org.sandbox.session import TOOL_OPERATIONS
+from agent_org.sandbox.operations import permission_for
 
 
 class _Binding:
@@ -135,6 +135,11 @@ class _Binding:
         '''获取已交付版本。示例：freeze_write('报价')。'''
         return self.condition
 
+    def freeze_writes(self) -> Callable[[str], str | None]:
+        """同一批次的动态写入沿用准备时的版本。"""
+        version = self.condition
+        return lambda path: version
+
     def confirm_read(self, call: str) -> None:
         '''观测随真实送达生效。示例：confirm_read('r')。'''
         self.reads.append(call)
@@ -163,9 +168,9 @@ class _Binding:
     ) -> dict[str, object]:
         '''记录真实入参并返回可控制的进程页。示例：invoke('read_job_output', args, call)。'''
         with self.admission(auth):
-            if self.operations[TOOL_OPERATIONS[name]] == 'unavailable':
+            if self.operations[permission_for(name)] == 'unavailable':
                 return SandboxError('BACKEND_UNAVAILABLE', '模拟后端不可用').result()
-            if self.operations[TOOL_OPERATIONS[name]] == 'deny':
+            if self.operations[permission_for(name)] == 'deny':
                 return SandboxError('PERMISSION_DENIED', '绑定禁止此操作').result()
         self.calls.append((name, args))
         if name == self.block:

@@ -11,7 +11,7 @@
 | 会话 | [ConversationSession](subsystems/worker.md) 管理消息历史、检查点和上下文策略，调用 AgentLoop 驱动单个回合。历史路径归属由所属宿主核对。 |
 | 执行后端 | [Windows 沙箱](subsystems/windows-sandbox.md)按工作区绑定核对文件与命令权限。[MCP 客户端](subsystems/mcp-client.md)按 Worker 管理服务连接和工具选择。两者分别授权。 |
 
-普通函数和沙箱工具也可以通过[独立适配器](subsystems/tool-adapter.md#独立调用)执行。沙箱调用方提供目标会话和逐项凭证，无须创建 Worker 或运行模型循环。
+普通函数和沙箱工具也可以通过[独立适配器](subsystems/tool-adapter.md#独立调用)执行。沙箱调用方提供目标会话和逐项凭证，无须创建 Worker 或运行模型循环。[沙箱工具](subsystems/tool-usage.md#声明沙箱工具)在函数体内选择实际操作。框架绑定本次入口，沙箱按操作鉴权，不依赖上层工具名。
 
 ## 从启动到回收
 

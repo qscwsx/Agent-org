@@ -17,7 +17,7 @@ from agent_org.harness.capabilities.tools.builtin.common.view_image import (
 )
 from agent_org.harness.context.messages import ToolCall
 from agent_org.harness.sandbox_tools import sandbox_binding
-from agent_org.sandbox.session import TOOL_OPERATIONS
+from sandbox_catalog import SANDBOX_NAMES
 
 from test_sandbox_harness import _Binding
 
@@ -48,7 +48,7 @@ class IndependentSandboxTest(TestCase):
         ]
         session = self.session
         snap = self.adapter.snapshot()
-        self.assertEqual(set(snap.schemas()), set(TOOL_OPERATIONS))
+        self.assertEqual(set(snap.schemas()), set(SANDBOX_NAMES))
         with (
             sandbox_binding(session, snap.specs) as binding,
             patch.object(session, 'execute', wraps=session.execute) as execute,
