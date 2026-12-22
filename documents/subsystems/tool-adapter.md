@@ -57,7 +57,7 @@ assert result.content['success']
 | --- | --- | --- |
 | 发布本步工具 | [AgentLoop.run](../../src/agent_org/harness/agent_loop/loop.py) → [WorkerTools.snapshot](../../src/agent_org/harness/worker_tools.py) → [ToolScope.snapshot](../../src/agent_org/harness/capabilities/tools/scope.py) | 固定本步的注册身份、工具定义、说明数据及两套 Schema。环境说明由上层另行获取。 |
 | 接收模型调用 | [AgentLoop.run](../../src/agent_org/harness/agent_loop/loop.py) · [ModelAdapter._parse_tool_arguments](../../src/agent_org/harness/model/base.py) | 按调用序号拼接模型输出。ID 和名称须非空，同批 ID 须唯一，标识错误会抛出 `ValueError`。解析失败或参数不是 JSON 对象时保留原参数字符串，模型提供规范化方法时再调用它。 |
-| 校验与准备 | [WorkerTools.before_tool_batch](../../src/agent_org/harness/worker_tools.py) | 核对作用域与快照归属，复制调用，复查对象和 ID。按原快照校验。普通批次钩子按定义 ID 选择有效项，Worker 的沙箱钩子按可信注册定义的内部标记选择。 |
+| 校验与准备 | [WorkerTools.before_tool_batch](../../src/agent_org/harness/worker_tools.py) | 核对作用域与快照归属，复制调用，复查对象和 ID。按原快照校验。普通批次钩子按定义 ID 选择有效项。可信凭证钩子按调用号接收匹配项的凭证和本步函数，沙箱据此区分截图读取、内置写入和自定义操作。 |
 | 逐项执行 | [dispatch_batch](../../src/agent_org/harness/capabilities/tools/dispatcher.py) · [InputExtension.dispatch](../../src/agent_org/harness/capabilities/tools/extensions.py) | 作用域复核撤权、取消和步骤，登记在途调用。扩展提取字段，由适配器转交目标函数。沙箱和 MCP 在各自入口复核操作资格。 |
 | 返回结果 | [dispatch_batch](../../src/agent_org/harness/capabilities/tools/dispatcher.py) → [AgentLoop.run](../../src/agent_org/harness/agent_loop/loop.py) | 按输入顺序返回带原调用 ID 的 `ToolMessage`。循环按 `invalid_ids` 统计纠错，经生命周期回调处理后，先写整批回执，再发出 `tool_end` 事件。 |
 

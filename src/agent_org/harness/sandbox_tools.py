@@ -98,7 +98,6 @@ class SandboxTools:
         self.detached = False
         self._owner_key = (session.manager.state_directory.resolve(), session.session_id)
         self._builtins: frozenset[str] = frozenset()
-        self._readers: frozenset[str] = frozenset()
 
     def _release_owner(self) -> None:
         '''解除本次绑定的会话回调。示例：安装回滚或关闭后释放这一代的占用。'''
@@ -134,9 +133,6 @@ class SandboxTools:
             tool_ids = frozenset(spec.id for spec in specs if _needs_binding(spec))
             self._builtins = frozenset(
                 spec.name for spec in specs if getattr(spec.function, 'builtin_sandbox', False)
-            )
-            self._readers = frozenset(
-                spec.name for spec in specs if getattr(spec.function, 'uses_binding_reader', False)
             )
             if operations['command.control'] == 'allow':
                 preparing.callback(self.session.subscribe_events(self.event))
@@ -284,18 +280,21 @@ class SandboxTools:
 
     def freeze(
         self, calls: Sequence[ToolCall], auth: Mapping[str, str | None],
+        entries: Mapping[str, Callable],
     ) -> dict[str, _Condition | SandboxError]:
         '''在批次派发前固定修改条件。示例：两次覆盖同一文件均使用同一份旧版本。'''
         fixed: dict[str, _Condition | SandboxError] = {}
         lookup: Callable[[str], str | None] | None = None
         for call in calls:
-            if call.name in self._readers:
+            function = entries[call.id]
+            if getattr(function, 'uses_binding_reader', False):
                 continue
-            if call.name in self._builtins and call.name != 'write_file':
+            builtin = getattr(function, 'builtin_sandbox', False)
+            if builtin and call.name != 'write_file':
                 continue
             try:
                 with self.session.admission(auth.get(call.id)):
-                    if call.name in self._builtins:
+                    if builtin:
                         if not isinstance(call.arguments, dict):
                             raise SandboxError('INVALID_ARGUMENT', '写入参数须为对象')
                         fixed[call.id] = self.session.freeze_write(call.arguments['path'])
@@ -310,26 +309,30 @@ class SandboxTools:
 
     def prepare_batch(
         self, calls: Sequence[ToolCall], auth: Mapping[str, str | None],
+        entries: Mapping[str, Callable],
     ) -> BoundCall:
-        '''固定批次内的写条件并共享静默事件进度。例如 scope = bound.prepare_batch(calls, auth)。'''
-        fixed = self.freeze(calls, auth)
+        """准备本批写条件和静默进度，按原调用号从 entries 选取实际入口。"""
+        fixed = self.freeze(calls, auth, entries)
         quiet: dict[str, int] = {}
+
         def scope(call: ToolCall) -> AbstractContextManager[object]:
             '''仅为本地受保护工具提供调用元数据，例如第三方 MCP 继续独立派发。'''
-            return self.dispatch(call, fixed.get(call.id), quiet)
+            reader = getattr(entries[call.id], 'uses_binding_reader', False)
+            return self.dispatch(call, fixed.get(call.id), quiet, reader=reader)
 
         return scope
 
     @contextmanager
     def before_tool_batch(
         self, calls: Sequence[ToolCall], auth: Mapping[str, str | None],
+        entries: Mapping[str, Callable],
     ) -> Iterator[BoundCall]:
         """在同一代内固定 calls 的写入条件，按调用号从 auth 取凭证。
 
-        例如 with bound.before_tool_batch(calls, auth) as enter 返回单项入口工厂。
+        entries 按调用号提供发布时的函数。调用示例见 sandbox_binding。
         """
         with self._using_binding():
-            yield self.prepare_batch(calls, auth)
+            yield self.prepare_batch(calls, auth, entries)
 
     def model_screenshot(self, path: Path, limit: int) -> bytes:
         """投递已确认的截图引用时，宿主以本代身份重新申请读取。"""
@@ -349,10 +352,11 @@ class SandboxTools:
     @contextmanager
     def dispatch(
         self, call: ToolCall, condition: _Condition | SandboxError, quiet_in_batch: dict[str, int],
+        *, reader: bool,
     ) -> Iterator[BoundTarget | ScreenshotReader]:
         """为 call 提供限本次使用的入口，携带原调用号、写入条件和批内静默进度。
 
-        例如 with bound.dispatch(call, condition, quiet) as target，退出后入口失效。
+        例如 with bound.dispatch(call, condition, quiet, reader=True) as read 取得截图入口。
         业务扩展和函数变换重复转发时，共用原调用的操作次数。截图读取也只允许一次。
         """
         with self._using_binding():
@@ -410,7 +414,7 @@ class SandboxTools:
                 )
 
             try:
-                if call.name in self._readers:
+                if reader:
                     yield read
                 else:
                     yield BoundTarget(invoke, complete)

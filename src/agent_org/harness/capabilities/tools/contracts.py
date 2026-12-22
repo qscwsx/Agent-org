@@ -80,7 +80,7 @@ def transform_tool(function: Callable, transform: Callable[[Callable], Callable]
     published.runtime_invoke = invoke
     for name in (
         'accepts_auth', 'requires_sandbox', 'uses_binding_reader', 'scheduling_barrier',
-        'loads_skills', 'requires_worker', 'redact_arguments',
+        'loads_skills', 'requires_worker', 'redact_arguments', 'builtin_sandbox',
     ):
         if getattr(function, name, False):
             setattr(published, name, True)

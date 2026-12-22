@@ -81,7 +81,8 @@ class ToolAdapter:
                 )
                 if selected:
                     try:
-                        enter = resources.enter_context(binding.for_calls(selected, credentials))
+                        batch = binding.for_calls(selected, credentials, functions)
+                        enter = resources.enter_context(batch)
                     except Exception:
                         # 只让依赖这个入口的项失败，仍须结算同批普通工具。
                         for call in selected:

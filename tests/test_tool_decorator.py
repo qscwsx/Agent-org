@@ -15,11 +15,14 @@ from typing import TYPE_CHECKING, Annotated
 from unittest import TestCase
 from unittest.mock import patch
 
+from PIL import Image
+
 from agent_org.host import Host
 from agent_org.harness import configuration as cfg
 from agent_org.harness.capabilities.tools import ToolSpec, tool
 from agent_org.harness.capabilities.tools.adapter import ToolAdapter
 from agent_org.harness.capabilities.tools.builtin import sandbox_definitions
+from agent_org.harness.capabilities.tools.builtin.common.view_image import bind_view_image
 from agent_org.harness.capabilities.tools.extensions import CallContext, InputExtension
 from agent_org.harness.capabilities.tools.presentation import PurposeExtension
 from agent_org.harness.context.messages import ToolCall, ToolMessage
@@ -305,6 +308,53 @@ class SandboxDecoratorTest(TestCase):
         with closing(connect(self.root)) as db:
             row = db.execute('SELECT tool, action FROM harness_receipts').fetchone()
             self.assertEqual(tuple(row), ('powershell', 'powershell'))
+
+    def test_reader_uses_current_definition(self) -> None:
+        """两种装配顺序都走受控读取，撤销后同名工具不能继承旧入口。"""
+        directory = self.root / 'screenshots'
+        directory.mkdir()
+        image = directory / 'sample.png'
+        Image.new('RGB', (1, 1)).save(image)
+        path = '/workspace/evidence/screenshots/sample.png'
+        call = ToolCall('图', 'view_image', {'path': path})
+
+        @tool(backend='sandbox')
+        def view_image(path: str) -> dict:
+            """同名替换为另一种沙箱工具，必须使用新定义对应的接口。"""
+            return sandbox.read_file(path)
+
+        for order in ('先注册', '先挂载'):
+            with self.subTest(order=order), Host(functions=[], sandbox_directory=None) as host:
+                state = host.open_worker(order)
+                state.context_directory = self.root
+                state.image_inputs_enabled = True
+                session = _Binding(self.root, order)
+                if order == '先注册':
+                    remove = state.register_tools([bind_view_image()])
+                bound = state.attach_sandbox(session.manager, auth=session.session_id)
+                if order == '先挂载':
+                    remove = state.register_tools([bind_view_image()])
+                snap = host.tools.snapshot(state=state)
+                auth = bound.credentials([call], snap)
+                with patch.object(
+                    session, 'read_image_bytes', wraps=session.read_image_bytes,
+                ) as read:
+                    denied, = host.tools.execute_tool_calls([call], state=state, auth=auth)
+                    self.assertEqual(denied.content['error']['code'], 'IMAGE_READ_DENIED')
+                    read.return_value = image.read_bytes()
+                    ok, = host.tools.execute_tool_calls([call], state=state, auth=auth)
+                    self.assertTrue(ok.content['success'])
+                    self.assertEqual(read.call_args.kwargs['auth'], session.session_id)
+                    remove()
+                    state.register_tools([view_image])
+                    stale, = host.tools.execute_tool_calls(
+                        [call], state=state, auth=auth, snapshot=snap,
+                    )
+                    self.assertEqual(stale.content['error']['code'], 'TOOL_REVOKED')
+                    fresh, = host.tools.execute_tool_calls([call], state=state, auth=auth)
+                    self.assertEqual(fresh.content.get('content'), '报价正文')
+                    self.assertEqual(read.call_count, 2)
+                    self.assertEqual([name for name, _ in session.calls], ['read_file'])
 
     def test_extensions_share_one_operation_per_call(self) -> None:
         """扩展重复转发或变换重复执行时，每个原调用至多发起一次操作。"""

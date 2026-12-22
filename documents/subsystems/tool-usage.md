@@ -36,7 +36,7 @@
 
 ### view_image
 
-[截图工具](../../src/agent_org/harness/capabilities/tools/builtin/common/view_image.py)接收运行目录、图片输入开关和可选的读取接口。宿主按调用提供这些输入。独立调用方可以使用 `bind_view_image(ScreenshotSource(root, True))` 创建工具，`root` 是包含 `screenshots/` 的运行目录。需要受控读取时，显式提供 `reader=session.read_image_bytes` 并传入本次凭证，或将该工具的定义纳入[独立沙箱绑定](tool-adapter.md#直接接入沙箱)。绑定提供的读取接口优先，读取被拒时不会回退到本地。
+[截图工具](../../src/agent_org/harness/capabilities/tools/builtin/common/view_image.py)接收运行目录、图片输入开关和可选的读取接口。Worker 按本次发布的函数定义选择读取接口，挂载沙箱之前和之后注册的截图工具都走受控读取。同名替换后，旧快照失效，新工具按自己的定义取得入口。独立调用方可以使用 `bind_view_image(ScreenshotSource(root, True))` 创建工具，`root` 是包含 `screenshots/` 的运行目录。需要受控读取时，显式提供 `reader=session.read_image_bytes` 并传入本次凭证，或将该工具的定义纳入[独立沙箱绑定](tool-adapter.md#直接接入沙箱)。绑定提供的读取接口优先，读取被拒时不会回退到本地。
 
 `view_image` 读取本次运行已保存的截图。模型调用示例为 `{"path":"/workspace/evidence/screenshots/page.png","purpose":"核对页面截图"}`。使用该前缀下的单个文件名，不接受宿主绝对路径或子目录。支持 PNG/JPEG，[默认限制](../../src/agent_org/harness/configuration.py)为文件小于 5,000,000 字节，宽高各不超过 6000 像素。[工具实现](../../src/agent_org/harness/capabilities/tools/builtin/common/view_image.py) · [路径检查](../../src/agent_org/harness/model/browser_paths.py)
 

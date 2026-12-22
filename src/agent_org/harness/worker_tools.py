@@ -135,7 +135,7 @@ class WorkerTools:
                         continue
                     try:
                         if isinstance(hook, CredentialHook):
-                            resource = hook.for_calls(selected, credentials)
+                            resource = hook.for_calls(selected, credentials, functions)
                         else:
                             batch = BatchInput(
                                 active.worker_id, snapshot.step_id, batch_id, deepcopy(selected),

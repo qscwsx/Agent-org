@@ -16,7 +16,7 @@ Status: implemented
 | 命令 | [powershell](../../../../src/agent_org/harness/capabilities/tools/builtin/shell/powershell.py) | 原调用号、审批和作业回执 |
 | 作业 | [read_job_output](../../../../src/agent_org/harness/capabilities/tools/builtin/jobs/read_job_output.py)、[write_stdin](../../../../src/agent_org/harness/capabilities/tools/builtin/jobs/write_stdin.py)、[wait_job](../../../../src/agent_org/harness/capabilities/tools/builtin/jobs/wait_job.py)、[cancel_job](../../../../src/agent_org/harness/capabilities/tools/builtin/jobs/cancel_job.py)、[list_jobs](../../../../src/agent_org/harness/capabilities/tools/builtin/jobs/list_jobs.py) | 作业归属、交互编号、续读游标、等待和取消 |
 
-[view_image](../../../../src/agent_org/harness/capabilities/tools/builtin/common/view_image.py) 通过 `ScreenshotSource` 取得运行目录、模型图片输入开关及可选的读取入口。有绑定时使用受控读取，投递时仍要复核。[skill](../../../../src/agent_org/harness/capabilities/tools/builtin/common/skill.py) 继续依赖会话技能目录。
+[view_image](../../../../src/agent_org/harness/capabilities/tools/builtin/common/view_image.py) 通过 `ScreenshotSource` 取得运行目录、模型图片输入开关及可选的读取入口。挂载时缓存名称会漏掉后注册的截图工具，也会把旧入口分给同名新函数。因此[批次准备](../../../../src/agent_org/harness/sandbox_tools.py)和单项派发都读取本步快照中匹配的函数标记。有绑定时使用受控读取，投递时仍要复核。[回归测试](../../../../tests/test_tool_decorator.py)覆盖两种注册顺序、权限拒绝和同名替换。[skill](../../../../src/agent_org/harness/capabilities/tools/builtin/common/skill.py) 继续依赖会话技能目录。
 
 ## 备选方案与取舍
 

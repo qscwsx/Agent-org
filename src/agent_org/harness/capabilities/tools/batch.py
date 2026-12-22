@@ -79,13 +79,14 @@ class CredentialHook:
     """可信后端按原调用号准备逐项入口，普通钩子仍只接收 BatchInput。
 
     默认用 tool_ids 限定可信定义。宿主可设置 accepts，改用它判断动态注册的定义。
-    prepare 接收已校验的调用和对应凭证，返回批次上下文。进入后用其工厂创建
+    prepare 接收已校验的调用、对应凭证和本步函数，返回批次上下文。进入后用其工厂创建
     单项上下文，退出时释放资源。调用示例见独立适配器。
     """
 
     tool_ids: frozenset[str]
     prepare: Callable[
-        [Sequence[ToolCall], Mapping[str, str | None]], AbstractContextManager[BoundCall],
+        [Sequence[ToolCall], Mapping[str, str | None], Mapping[str, Callable]],
+        AbstractContextManager[BoundCall],
     ]
     accepts: Callable[[ToolSpec], bool] | None = None
 
@@ -97,10 +98,12 @@ class CredentialHook:
 
     def for_calls(
         self, selected: Sequence[ToolCall], credentials: Mapping[str, str | None],
+        functions: Mapping[str, Callable],
     ) -> AbstractContextManager[BoundCall]:
-        """只复制已匹配的调用及其各自的凭证，不转交同批其他工具的输入。"""
+        """从发布快照 functions 中只选取匹配的函数，和凭证一起按原调用号配对。"""
         inputs = {call.id: credentials.get(call.id) for call in selected}
-        return self.prepare(deepcopy(selected), inputs)
+        entries = {call.id: functions[call.name] for call in selected}
+        return self.prepare(deepcopy(selected), inputs, entries)
 
 
 def preparation_failure() -> dict[str, object]:
