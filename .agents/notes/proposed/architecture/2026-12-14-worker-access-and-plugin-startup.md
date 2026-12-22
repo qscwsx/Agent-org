@@ -10,6 +10,8 @@ Status: proposed
 
 ## 交付范围与缺口
 
+共享目录、两个管理器的职责和 Worker 各自的加载状态见[SkillManager 与 PluginManager 的职责和 Worker 加载边界](2026-12-21-skill-and-plugin-managers.md)。本记录保留授权与插件启动方案。下文的模型工具和启动流程留待后续讨论，不属于两个管理器的首阶段验收范围。
+
 - [宿主](../../../../documents/subsystems/host.md)已管理进程内的 Worker 和共享能力。[插件开关和作用域](../../../../documents/subsystems/tool-usage.md#插件开关与作用域)支持按 Worker 过滤工具。缺省的开关可启用成员，`restrict_tools()` 只收紧工具名的范围，`selection` 只影响本步。尚无默认拒绝的三张权限表或 `CapabilityAccess`。
 - [目录扫描](../../../../documents/subsystems/skills-and-plugins.md#加载方式)索引插件及 Skill，宿主可显式装配可信工厂。读取带配套工具的内存或旧版 Skill 可以激活工具。模型没有 `plugin` 入口，默认目录不按需装配插件 Python 工具。
 - [Skill 隔离测试](../../../../tests/test_skill_catalog.py)检查禁用插件的技能不可读、独立技能仍可用且拒绝结果不泄露路径。未提供 `runtime_services` 时，禁用项可报 `SKILL_DISABLED`，未知名称的反馈不同。工具撤销还可报 `TOOL_REVOKED`。下文统一拒绝反馈仍待实现。
