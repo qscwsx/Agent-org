@@ -51,7 +51,21 @@ def read_document(path: str):
 
 以 [read_file](../../../../src/agent_org/harness/capabilities/tools/builtin/filesystem/read_file.py) 的 `offset` 为例，`int = 0` 表示省略时从 0 开始，`Annotated` 另行限定偏移不得为负。普通调用显式传入 `null` 会校验失败。使用[严格参数编解码](../../../../src/agent_org/harness/capabilities/tools/strict_codec.py)时，协议层先将该字段的占位 `null` 还原为省略，再按相同规则校验和执行。
 
-当前[参数生成逻辑](../../../../src/agent_org/harness/capabilities/tools/schema.py)仅为带 `Annotated` 的可选参数写入 `default`。迁移时统一从签名提取可用 JSON 表示的默认值，具体协议决定是否发送该字段。即使协议省略 `default`，执行时仍采用函数声明的默认值。
+当前[参数生成逻辑](../../../../src/agent_org/harness/capabilities/tools/schema.py)仅为带 `Annotated` 的可选参数写入 `default`。迁移时统一从签名提取可用 JSON 表示的默认值。具体协议决定是否在 Schema 中发送 `default` 字段。业务调用省略参数时，执行仍采用函数声明的默认值。
+
+### 严格模式下区分默认值与空值
+
+当参数允许 `None` 且声明了除 `None` 以外的默认值时，严格模式要求列全字段，模型要使用默认值就须显式填写该值。模型适配层在参数说明中写明默认值和 `null` 的含义，并将示例中省略的字段补为实际默认值。解码时保留显式传入的 `null`，不得将它替换为默认值。`@tool` 无需增加协议参数。
+
+以示意签名 `search(limit: int | None = 10)` 为例，假设该工具约定 `None` 表示不限制条数。模型适配层从签名取得默认值 10，从工具作者的说明取得“不限制条数”的业务含义。
+
+| 调用意图 | 普通模式参数 | 严格模式参数 | 函数收到的值 |
+| --- | --- | --- | --- |
+| 使用默认条数 | `{}` | `{"limit": 10}` | `10` |
+| 不限制条数 | `{"limit": null}` | `{"limit": null}` | `None` |
+| 指定条数 | `{"limit": 5}` | `{"limit": 5}` | `5` |
+
+当前[严格模式提示](../../../../src/agent_org/harness/capabilities/tools/presentation.py)将未使用的可选字段统一说明为填 `null`，[示例转换](../../../../src/agent_org/harness/capabilities/tools/documentation.py)也会把省略的 `limit` 编码成 `null`。此时解码器无法恢复调用意图。实施时须同步调整字段说明、通用提示和示例编码。对 `offset: int = 0` 这类不接受空值的可选参数，仍沿用上面的占位规则。
 
 ## 已确定的宿主配置生效时机
 
@@ -89,3 +103,4 @@ def read_document(path: str):
 8. 直接注册未加装饰器的普通函数，核对工具调用与直接调用的业务结果一致。工具调用缺少必填参数时，在进入函数体前返回校验错误。
 9. 分别调用示例中的两个工具，核对每次只执行对应函数体一次、只调用沙箱读取接口一次，回执按原调用号配对。让测试工具加工读取结果，确认调用方收到函数返回的结果。
 10. 保留[宿主配置隔离测试](../../../../tests/test_internal_tools.py) `test_builtin_limits_per_host`。同一进程的两个 Host 复用同一模块，分别核对文件读取、命令超时和作业等待上限。将读取上限分别设为 1,048,576 和 1,048,577 字节时，后一个 Host 的本地参数校验应接受 1,048,577，前一个应拒绝，二者发布的 Schema 与各自的校验结果一致。
+11. 对照[默认值与空值示例](#严格模式下区分默认值与空值)，核对普通模式和严格模式下函数收到的值一致。额外验证显式传入的 `0` 不会被默认值覆盖，并检查模型收到的参数说明、通用提示和示例相互一致。
