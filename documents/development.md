@@ -33,6 +33,7 @@ python -m agent_org --sandbox-directory "$stateDirectory" --worker 报价 --work
 ## 工具说明与验证
 
 - 依据[目录约定](subsystems/skills-and-plugins.md)放置内置工具、独立 Skill 和插件。私有工具通过 [Worker 注册和撤销](subsystems/tool-usage.md#宿主如何扩展工具目录)，远端工具按 [MCP 服务选择](subsystems/mcp-client.md#从目录发现到发布)更新。独立适配器和宿主工具入口的职责见[工具调用流程](subsystems/tool-adapter.md)。
+- 全项目不再新增工具之间的强制依赖。不得用 `requires_tools`、`tool_dependencies` 或等价检查要求另一工具同时注册、发布或保持启用。工具可通过插件开关成组管理，调用方可用 [`select_tools(step)`](subsystems/worker.md#运行配置与模型接入) 为每个模型步骤选择工具。已有声明仍按[快照规则](subsystems/tool-adapter.md#快照与调用资格)检查。
 - 工具调用说明优先写在工具和参数的 `description` 中。工具描述写清用途、适用时机、关键限制和返回结果，参数描述写清格式、单位和默认值。只有模型还需要额外说明时，才考虑通过 `ToolSpec.instructions` 补充到系统提示词中。避免在系统提示词或 few-shot 中重复已有描述。
 - 工具变更时，同步更新受影响的代码注释、Skill、README 和开发文档，使说明与实现和 Schema 一致。
 - 按实际会话提供工具启用状态、权限边界和旧运行的兼容规则。分别核对受影响模式下模型收到的可用工具、Schema 和权限说明，清理过时的字段、调用方式和权限描述。

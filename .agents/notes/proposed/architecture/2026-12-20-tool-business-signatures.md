@@ -29,7 +29,7 @@ def read_file(path: str, offset: int = 0):
 
 以 `read_file` 为例，[内置清单](../../../../src/agent_org/harness/capabilities/tools/builtin/manifest.json)用 `function_name` 定位函数，维护插件 ID `sandbox.read` 和显示名称“读取文件”。[ToolSpec.from_function](../../../../src/agent_org/harness/capabilities/tools/contracts.py) 用插件 ID 和函数名生成内部工具 ID `sandbox.read.read_file`。模型只用 `read_file` 发起调用。
 
-别名可以在 Python 函数改名后保留原调用名，但会让清单、工具依赖和调用路由需要区分两套名称。采用函数名后，重命名会改变模型调用名和自动生成的工具 ID，需要一起核对清单和引用方。
+别名可以在 Python 函数改名后保留原调用名，但会让清单和调用路由需要区分两套名称。采用函数名后，重命名会改变模型调用名和自动生成的工具 ID，需要一起核对清单和引用方。
 
 ## 已确定的模型 SDK 边界
 
@@ -45,11 +45,15 @@ def read_file(path: str, offset: int = 0):
 
 当前[参数生成逻辑](../../../../src/agent_org/harness/capabilities/tools/schema.py)仅为带 `Annotated` 的可选参数写入 `default`。迁移时统一从签名提取可用 JSON 表示的默认值，具体协议决定是否发送该字段。即使协议省略 `default`，执行时仍采用函数声明的默认值。
 
+## 已确定的工具依赖边界
+
+`@tool` 不提供 `requires_tools` 或其他要求同时发布某个工具的参数。工具可以声明需要沙箱等执行服务。工具检索和分步选择交给上层处理，详见[不新增工具间强制依赖的决定](../../rejected/architecture/2026-12-21-tool-to-tool-dependencies.md)。
+
 ## 校验职责建议
 
 缺少函数描述仍可注册。警告和创建工具的 Skill 检查另见[工具创建时的描述检查与警告](../process/2026-12-21-tool-authoring-checks.md)。
 
-建议 `@tool` 只声明并保留工具信息，复用现有校验入口。[注册系统](../../../../src/agent_org/harness/capabilities/tools/registry.py)在登记时核对冲突，[工具快照](../../../../src/agent_org/harness/capabilities/tools/snapshot.py)在发布时核对依赖和保留字段，[工具调用校验](../../../../src/agent_org/harness/capabilities/tools/validation.py)按本次发布的参数规则检查实际输入。这些检查依赖注册范围、当前工具集合或具体调用，定义函数时尚无完整信息。
+建议 `@tool` 只声明并保留工具信息，复用现有校验入口。[注册系统](../../../../src/agent_org/harness/capabilities/tools/registry.py)在登记时核对冲突，[工具快照](../../../../src/agent_org/harness/capabilities/tools/snapshot.py)在发布时检查保留字段冲突和已有依赖声明，[工具调用校验](../../../../src/agent_org/harness/capabilities/tools/validation.py)按本次发布的参数规则检查实际输入。这些检查依赖注册范围、当前工具集合或具体调用，定义函数时尚无完整信息。
 
 ## 后端声明的边界
 
