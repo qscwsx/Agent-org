@@ -1,24 +1,28 @@
 '''由函数签名和插件的 Annotated 约束生成模型及本地校验共用的工具定义。'''
 from copy import deepcopy
+from functools import wraps
 from .operation_contracts import operation_schemas
 import inspect
 import json
 import types
-from threading import RLock
-from weakref import WeakKeyDictionary
 from collections.abc import Callable, Mapping, Sequence
 from typing import Annotated, Any, Literal, Union, get_args, get_origin, get_type_hints
 
 
-_public_inputs: WeakKeyDictionary[Callable, dict[str, object]] = WeakKeyDictionary()
-_public_lock = RLock()
+def freeze_input(function: Callable) -> Callable:
+    """为本次注册固定业务字段。例如 freeze_input(read_file) 保留当前宿主的读取上限。
 
+    不修改原函数。显式远端定义和兼容操作分支继续由各自的契约提供字段。
+    """
+    if getattr(function, 'mcp_input_schema', None) is not None or operation_schemas(function):
+        return function
 
-def cache_public_input(function: Callable) -> None:
-    """固定本代公共业务字段，按函数身份释放。例如 cache_public_input(read_file)。"""
-    with _public_lock:
-        if function not in _public_inputs:
-            _public_inputs[function] = function_to_tool(function)['function']['parameters']
+    @wraps(function)
+    def registered(*args: object, **kwargs: object) -> object:
+        return function(*args, **kwargs)
+
+    registered._registered_input = function_to_tool(function)['function']['parameters']
+    return registered
 
 
 def annotation_schema(annotation):
@@ -64,10 +68,10 @@ def function_to_tool(function: Callable[..., object]) -> dict[str, object]:
             'name': function.__name__, 'description': inspect.getdoc(function) or '',
             'parameters': parameters,
         }}
-    with _public_lock:
-        base = _public_inputs.get(getattr(function, 'tool_business_function', function))
+    original = getattr(function, 'tool_business_function', function)
+    base = getattr(original, '_registered_input', None)
     if base is not None:
-        # 公共输入按定义建立一次；会话扩展只更新本次深拷贝，严格编码仍由协议处理。
+        # 每次发布只扩展副本，原始定义不随其他宿主的注册、配置或扩展开关变化。
         parameters = deepcopy(base)
         for extension in getattr(function, 'tool_input_extensions', {}).values():
             field = extension['field']

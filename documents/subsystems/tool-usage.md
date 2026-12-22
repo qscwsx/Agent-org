@@ -92,7 +92,7 @@ assert result.content["error"]["code"] == "PERMISSION_DENIED"
 
 实际执行时，独立调用方按[接入示例](tool-adapter.md#直接接入沙箱)提供绑定和凭证。宿主中可用 `state.register_tools([read_document])` 注册，挂载后新增的工具也能使用本代绑定。业务函数不声明 `invoke`、`auth` 或 `sandbox` 参数。模型只能提交本步定义公开的字段。
 
-当参数约束依赖宿主配置时，可像[内置读取工具](../../src/agent_org/harness/capabilities/tools/builtin/filesystem/read_file.py)一样使用 `from __future__ import annotations` 延后解析注解。宿主装配时固定参数定义。Python 函数默认值在定义时求值，动态限额应放在延后解析的注解里。
+当参数约束依赖宿主配置时，可像[内置读取工具](../../src/agent_org/harness/capabilities/tools/builtin/filesystem/read_file.py)一样使用 `from __future__ import annotations` 延后解析注解。公共目录、`state.register_tools()` 和独立适配器都在注册时固定本地函数的业务字段。后续快照和校验沿用本次登记的约束，撤销后重新注册才读取新配置。Python 函数默认值在定义时求值，动态限额应放在延后解析的注解里。
 
 沙箱接口只在本次同步调用的执行线程内有效。一个工具调用最多发起一次沙箱操作。函数可以处理接口返回的内容，再返回自己的业务结果。第二次操作会在执行前被阻止，已经发生的第一次操作不会回滚。需要核对文件版本时，只有[完整送达的原始读取回执](windows-sandbox.md#文件读写)才能建立覆盖依据。调用退出后，保留下来的上下文不能再次访问该入口。
 

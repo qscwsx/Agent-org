@@ -8,7 +8,7 @@ Status: implemented
 
 ## 已确定的声明方式
 
-**普通工具可以省略 `@tool`。** 只需业务参数的同步函数沿用[直接注册方式](../../../../documents/subsystems/tool-adapter.md#独立调用)。注册时框架为函数生成 `ToolSpec`，发布时从函数签名生成 Schema，调用时校验参数并执行原函数。函数仍可直接作为普通 Python 函数调用。
+**普通工具可以省略 `@tool`。** 只需业务参数的同步函数沿用[直接注册方式](../../../../documents/subsystems/tool-adapter.md#独立调用)。注册时框架为函数生成 `ToolSpec` 并固定业务参数，发布时按当前扩展生成 Schema，调用时校验参数并执行原函数。函数仍可直接作为普通 Python 函数调用。
 
 **沙箱工具在函数体中选择操作。** `@tool(backend="sandbox")` 声明工具需要沙箱服务。函数签名只包含模型可提供的业务参数。框架在调用时提供绑定本次凭证的沙箱接口，执行工具函数体并返回其业务结果。工具作者无需声明 `invoke` 或传递 `auth`。
 
@@ -77,7 +77,7 @@ def read_document(path: str) -> dict[str, object]:
 2. **装配工具时**，每个 Host 按自己的配置生成工具定义。模型可见的参数说明、范围和本地校验使用同一份配置。不同 Host 可以复用原始函数，但不能共用已经固定了某个 Host 配置的 Schema。
 3. **执行工具时**，框架才绑定本次调用的沙箱入口、调用号和凭证。
 
-[现有缓存](../../../../src/agent_org/harness/capabilities/tools/schema.py)以函数对象为键。[内置工具装配](../../../../src/agent_org/harness/capabilities/tools/builtin/__init__.py)为每个宿主分别包装沙箱工具，再由[能力管理器](../../../../src/agent_org/harness/capabilities/manager.py)缓存定义。将已包装的函数跨 Host 复用会使后装配的 Host 沿用旧上限。隔离实验中同一包装函数将两个上限都报为 1,048,576，分开装配后第二个 Host 正确接受 1,048,577 字节。
+仅在能力管理器初始化时缓存会遗漏 Worker 动态注册的工具。公共目录、动态注册和独立适配器统一在[注册入口](../../../../src/agent_org/harness/capabilities/tools/registry.py)为每次登记[固定本地业务字段](../../../../src/agent_org/harness/capabilities/tools/schema.py)。原始定义保留注册归属，参数约束随该登记的发布函数保存，每次添加输入扩展时只调整副本。两次注册同一函数或 `ToolSpec` 可以使用不同配置。[隔离测试](../../../../tests/test_tool_decorator.py)核对两个 Host 的上限分别保持为 100 和 101，重新登记时读取新配置，旧快照保持原值。
 
 ## 已确定的工具依赖边界
 

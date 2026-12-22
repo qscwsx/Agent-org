@@ -15,9 +15,10 @@ from unittest.mock import patch
 
 from agent_org.host import Host
 from agent_org.harness import configuration as cfg
-from agent_org.harness.capabilities.tools import tool
+from agent_org.harness.capabilities.tools import ToolSpec, tool
 from agent_org.harness.capabilities.tools.adapter import ToolAdapter
 from agent_org.harness.capabilities.tools.builtin import sandbox_definitions
+from agent_org.harness.capabilities.tools.presentation import PurposeExtension
 from agent_org.harness.context.messages import ToolCall
 from agent_org.harness.model.protocol_model import ProtocolModel
 from agent_org.harness.sandbox_delivery import DeliveryLedger
@@ -90,6 +91,46 @@ class DeclarationTest(TestCase):
                 self.assertEqual(props['length']['maximum'], limit)
                 call = ToolCall('读', name, {'length': 101})
                 self.assertEqual(snap.validate(call) is None, limit == 101)
+
+    def test_dynamic_registration_freezes_each_definition(self) -> None:
+        """同一组显式定义分两次注册，配置恢复和安装扩展后也应保持各自的限制。"""
+        @tool(backend='sandbox')
+        def read_page(size: Annotated[int, {'maximum': cfg.FILE_READ_MAX_BYTES}]) -> dict:
+            return sandbox.read_file('a', max_bytes=size)
+
+        def plain(size: Annotated[int, {'maximum': cfg.FILE_READ_MAX_BYTES}]) -> int:
+            return size
+
+        definitions = [ToolSpec.from_function(fn) for fn in (read_page, plain)]
+        with Host(sandbox_directory=None) as first, Host(sandbox_directory=None) as second:
+            a, b = first.open_worker('甲'), second.open_worker('乙')
+            with patch.object(cfg, 'FILE_READ_MAX_BYTES', 100):
+                remove = a.register_tools(definitions)
+                old = first.tools.snapshot(state=a, selection=['read_page', 'plain'])
+            with patch.object(cfg, 'FILE_READ_MAX_BYTES', 101):
+                b.register_tools(definitions)
+                current = first.tools.snapshot(state=a, selection=['read_page', 'plain'])
+                self.assertEqual(current.schemas(), old.schemas())
+            for host, state, maximum in ((first, a, 100), (second, b, 101)):
+                for extended in (False, True):
+                    if extended:
+                        state.extensions.add(PurposeExtension())
+                    for name in ('read_page', 'plain'):
+                        snap = host.tools.snapshot(state=state, selection=[name])
+                        fields = snap.model_tools()[0]['function']['parameters']['properties']
+                        self.assertEqual(fields['size']['maximum'], maximum)
+                        self.assertEqual('purpose' in fields, extended)
+                        args: dict[str, object] = {'size': 101}
+                        if extended:
+                            args['purpose'] = '测试'
+                        self.assertEqual(snap.validate(ToolCall('读', name, args)) is None,
+                                         maximum == 101)
+            remove()
+            with patch.object(cfg, 'FILE_READ_MAX_BYTES', 102):
+                a.register_tools(definitions)
+            new = first.tools.snapshot(state=a, selection=['plain'])
+            self.assertEqual(new.schemas()['plain']['properties']['size']['maximum'], 102)
+            self.assertEqual(old.schemas()['plain']['properties']['size']['maximum'], 100)
 
 
 class SandboxDecoratorTest(TestCase):

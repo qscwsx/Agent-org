@@ -9,8 +9,6 @@ from typing import TYPE_CHECKING
 from .. import configuration
 from .tools.builtin import register_builtins
 from .tools.loading import ToolCatalog
-from .tools.operation_contracts import operation_schemas
-from .tools.schema import cache_public_input
 
 if TYPE_CHECKING:
     from ..runtime import WorkerRuntime
@@ -49,10 +47,6 @@ class CapabilityManager:
                 self.catalog,
                 include_common=skills_directory is None and functions is None,
             )
-            for spec in self.catalog.registry.specs():
-                function = spec.function
-                if not operation_schemas(function) and not hasattr(function, 'mcp_input_schema'):
-                    cache_public_input(function)
         except BaseException:
             self.catalog.close()
             raise

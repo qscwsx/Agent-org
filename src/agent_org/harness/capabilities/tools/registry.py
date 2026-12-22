@@ -4,6 +4,7 @@ from threading import RLock
 from collections.abc import Callable, Collection, Sequence
 
 from .contracts import ToolSpec, tool_spec, transform_tool
+from .schema import freeze_input
 
 
 @dataclass(frozen=True, eq=False)
@@ -62,12 +63,14 @@ class ToolNamespace:
             for spec in specs:
                 existing = pending.get(spec.name) or occupied.get(spec.name)
                 if existing is not None:
-                    if spec.name not in self._common and existing.spec == spec:
+                    if spec.name not in self._common and existing.owner == spec:
                         continue
                     raise ValueError('Duplicate tool name: ' + spec.name)
                 if spec.id in ids:
                     raise ValueError('Duplicate tool ID: ' + spec.id)
-                pending[spec.name] = _Entry(spec, spec)
+                # 所有注册入口按本次配置创建发布函数。原始定义仍用于撤销和增量替换。
+                published = spec.with_function(freeze_input(spec.function))
+                pending[spec.name] = _Entry(published, spec)
                 ids.add(spec.id)
             self._entries.update(pending)
 
