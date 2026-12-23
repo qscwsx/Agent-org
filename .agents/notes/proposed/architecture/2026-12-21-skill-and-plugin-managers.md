@@ -4,22 +4,22 @@ Status: proposed
 
 ## 设计结论
 
-Host 统一装配和卸载插件，登记共享的 Skill 与工具定义。每个 Worker 独立维护本次对话的可见范围、已读 Skill 和已选工具。**一个插件工具在同一 Host 内只注册一次，多个 Skill 可以通过 `plugin.yaml` 引用它。** 例如财务与报价两个 Worker 都能使用 Office，但只读财务分析说明的 Worker 只需开放表格读取工具。
+Host 统一装配和卸载插件，登记共享的 Skill 与工具定义。**模型只能选择加载 Skill，Worker 根据 `plugin.yaml` 的绑定自动注入插件工具。** 一个插件工具在同一 Host 内只注册一次，多个 Skill 可以引用它。每个 Worker 独立维护本次对话的可见范围和已加载的 Skill。
 
-以下是目标架构。当前实现仍读 [`plugin.json`](../../../../documents/subsystems/skills-and-plugins.md#插件目录)，尚未接入 YAML 清单和模型侧插件选择入口。先明确两个管理器及其装配边界，后续再接入工具选择。示例中的 Office 插件用于说明设计。
+以下是目标架构。当前实现仍读 [`plugin.json`](../../../../documents/subsystems/skills-and-plugins.md#插件目录)，尚未接入 YAML 清单。先做两个管理器及其装配边界，后续再接入按 Skill 绑定发布工具的流程。示例中的 Office 插件用于说明设计。
 
 ### 已确定的行为
 
-- Host 共享目录。Worker 创建时分别限制独立 Skill、插件和内置工具。允许某个插件后，其中所有 Skill 和工具都可以按需加载，无须再次逐项授权。
-- 查看插件和成员摘要不触发加载。模型可以单独读取插件中的任一 Skill，也可以独立选择工具，无须先读某个 Skill。
-- 成功读取带绑定的 Skill 后，Worker 为本对话自动选中相应工具，最早在下一次模型请求中发布。没有绑定的 Skill 只交付说明。加载不会执行工具，也不会让同一插件下的其他 Skill 变为已读。
+- Host 在创建 Worker 时分别限制独立 Skill、插件和内置工具。允许插件后，模型可以按需读取其中的任一 Skill。插件获准或完成全局装配都不会直接向模型发布插件工具。
+- 查看插件和成员摘要不触发加载。模型不能按工具名要求装配、增减或替换工具，也不能通过启动整个插件绕过绑定。详见[插件工具的注入条件](2026-12-22-plugin-tools-via-skills.md)。
+- 成功加载带绑定的 Skill 后，Worker 最早在下一次模型请求中发布其配套工具。没有绑定的 Skill 只交付说明，不改变已有工具集合。加载不会执行工具，也不会让同一插件下的其他 Skill 变为已读。
 - SkillManager 负责读取。插件的绑定规则由 PluginManager 解析，由 Worker 应用。读取、重读和恢复都不向公共工具表注册或撤销函数。
 
 本议题接替[Worker 权限与插件启动](2026-12-14-worker-access-and-plugin-startup.md)中有关插件成员授权、加载方式和组件分工的早期设想。该记录继续讨论拒绝访问、撤权和错误反馈。
 
 ## 组件职责
 
-图中箭头表示调用方向。共享组件通过已有的数据结构交付定义，Worker 通过自己的作用域选取本步工具。
+图中箭头表示调用方向。共享组件通过已有的数据结构交付定义，Worker 通过自己的作用域确定本步可用工具。
 
 ```mermaid
 flowchart TD
@@ -31,17 +31,17 @@ flowchart TD
     W -->|查询与读取| C
     W --> T[ToolScope]
     T -->|读取注册定义| R
-    T -->|选择本步工具| A[ToolAdapter]
+    T -->|筛选本步工具| A[ToolAdapter]
 ```
 
 | 组件 | 负责的操作与数据 | 约束 |
 | --- | --- | --- |
-| PluginManager | 发现插件，解析清单和绑定，管理插件的装载、停用、卸载与资源释放，提供插件状态和成员归属 | 交付插件声明和贡献内容，不调用 SkillManager 或 ToolAdapter，不保存各对话的选择 |
+| PluginManager | 发现插件，解析清单和绑定，管理插件的装载、停用、卸载与资源释放，提供插件状态和成员归属 | 交付插件声明和贡献内容，不调用 SkillManager 或 ToolAdapter，不保存对话状态 |
 | SkillManager | 索引、登记、查询、撤销和按名读取独立及插件内的 Skill，定位资源 | 对两类 Skill 使用同一读取流程，不安装插件、不判断工具开关、不注册工具 |
 | ToolRegistry | 登记和查询工具定义，检查重名，返回按本次注册身份撤销的句柄 | 同一工具可供多个 Skill 引用，绑定不产生第二次注册 |
 | ToolAdapter | 根据工具定义提供 Schema，校验与转发调用，按调用 ID 返回结果 | 沿用[适配器边界](../../implemented/architecture/2026-12-16-tool-adapter-boundary.md)，不解析清单或判断 Skill 是否已读 |
 | CapabilityManager | 协调装配顺序，关联各组件返回的 ID，保留公共注册的撤销句柄，协调失败回滚和卸载 | 只协调公共操作。清单解析、正文读取和工具校验分别由相应组件负责 |
-| WorkerRuntime | 保存本实例的白名单、私有登记、已读 Skill、显式选择的工具及会话绑定，根据当前范围生成对话目录 | 读取成功后应用绑定。关闭只清理本 Worker，禁止用同名新 Worker 接管旧实例的状态 |
+| WorkerRuntime | 保存本实例的白名单、私有登记、已加载的 Skill 及会话绑定，根据有效的 Skill 绑定确定可注入的插件工具 | 读取成功后应用绑定。关闭只清理本 Worker，禁止用同名新 Worker 接管旧实例的状态 |
 | ToolScope | 管理本 Worker 的工具作用域、本步快照和在途调用 | 复核工具的注册身份与当前调用资格，维持[快照规则](../../../../documents/subsystems/tool-adapter.md#快照与调用资格) |
 
 Host 继续负责[创建、核对和回收 Worker](../../../../documents/subsystems/host.md#启动顺序)。图中省略已有的 `WorkerTools` 调用入口。ToolScope 通过[本 Worker 的工具命名空间](../../../../src/agent_org/harness/capabilities/tools/registry.py)读取定义。新增普通插件工具、修改业务参数或调整绑定都不要求改变 ToolAdapter 的接口。
@@ -72,9 +72,9 @@ skills:
 ```
 
 - `skills` 的键使用插件内的 Skill 名称。沿用[目录扫描](../../../../src/agent_org/harness/capabilities/skills/loader.py)得到的名称，外部按完整 ID 访问，例如 `office/excel-analysis`。独立的 `excel-analysis` 可以同时存在。归属以登记记录为准。
-- `skills` 只补充绑定，不决定哪些 Skill 存在。省略整个 `skills`、未列出某个已发现的 Skill、未填写 `tools` 或使用 `tools: []`，都表示相应 Skill 没有配套工具。没有绑定任何 Skill 的 `list_sheets` 仍可单独选用。
+- `skills` 只补充绑定，不决定哪些 Skill 存在。省略整个 `skills`、未列出某个已发现的 Skill、未填写 `tools` 或使用 `tools: []`，都表示相应 Skill 没有配套工具。`list_sheets` 虽已注册，但没有任何 Skill 绑定它，因此不会出现在模型的可调用工具中。
 - 装配时按插件 ID 核对实际提供的成员。清单引用不存在的 Skill、未知工具或其他插件的工具时拒绝本次装配，并指出插件、Skill 和出错的名称。不能仅凭其他插件碰巧注册了同名工具就认定绑定有效。
-- 绑定只描述读取一份 Skill 后选中哪些工具。它不要求两个工具同时可用，沿用[不新增工具之间强制依赖的决定](../../rejected/architecture/2026-12-21-tool-to-tool-dependencies.md)。
+- 绑定描述成功加载一份 Skill 后由 Worker 注入哪些工具。它不要求两个工具同时可用，沿用[不新增工具之间强制依赖的决定](../../rejected/architecture/2026-12-21-tool-to-tool-dependencies.md)。
 
 ## 从全局装配到单次对话
 
@@ -91,10 +91,10 @@ Host 创建 Worker 时决定授权上限。三类候选项都从同一 Host 的�
 | 白名单 | 配置时从哪里取得候选项 | 当前对话向模型提供什么 |
 | --- | --- | --- |
 | 独立 Skill | SkillManager 的独立条目 | 名称和简介，按名读取后返回正文及可用的资源位置 |
-| 插件 | PluginManager 的插件 ID、名称和简介 | 获准插件的摘要及可独立读取的 Skill 摘要。查看详情可获知成员、绑定和本 Worker 的选择状态 |
-| 内置工具 | [内置清单](../../../../src/agent_org/harness/capabilities/tools/builtin/manifest.json)装配到 ToolRegistry 的工具 | 本步选中的工具 Schema。内置工具只按这一类配置，避免内部插件开关 ID 引起重复授权 |
+| 插件 | PluginManager 的插件 ID、名称和简介 | 获准插件及其 Skill 的摘要。详情可展示绑定和 Skill 加载状态，只有已生效的绑定才能贡献插件工具 Schema |
+| 内置工具 | [内置清单](../../../../src/agent_org/harness/capabilities/tools/builtin/manifest.json)装配到 ToolRegistry 的工具 | 由宿主配置和本步筛选确定的工具 Schema。内置工具只按这一类配置，避免内部插件开关 ID 引起重复授权 |
 
-白名单决定能选哪些成员，Worker 记录实际选择，ToolScope 再按本步筛选生成快照。允许 Office 后，模型可以选择 `write_excel`，但只查看插件详情不会把它加入请求。执行写入仍须通过后端的操作授权。
+白名单限定可加载的 Skill 范围。Worker 取当前有效的已加载 Skill 所绑定工具的并集，ToolScope 只能在这个范围内进一步筛选插件工具。模型可以调用本步已发布的工具。调用未发布工具不能触发加载，实际操作仍须通过后端授权。
 
 ### 同一插件在不同对话中的加载结果
 
@@ -105,23 +105,23 @@ Host 创建 Worker 时决定授权上限。三类候选项都从同一 Host 的�
 | 报价 Worker 读取 `office/excel-analysis` | 仅表格分析 | `read_excel`、`write_excel` |
 | 财务 Worker 读取 `office/finance-analysis` | 仅财务分析 | `read_excel` |
 | 纪要 Worker 读取 `office/office-guide` | 仅办公指南 | 无 |
-| 直接选用 `list_sheets` | 无 | `list_sheets` |
+| 只查看 Office 详情 | 无 | 无 |
 
-模型可以用现有 `skill(name)` 按完整 ID 读取。后续插件入口支持查询和选择一个或多个成员，选中 Skill 时复用同一套读取流程，选中工具时无需先读取 Skill。两个入口都不能变更 Host 的插件配置或其他 Worker 的选择。
+模型通过 [`skill(name)`](../../../../src/agent_org/harness/capabilities/tools/builtin/common/skill.py) 按完整 ID 加载。财务 Worker 只加载 `office/finance-analysis` 时不能单独添加 `write_excel`。如果它随后加载同样获准的 `office/excel-analysis`，Worker 会按第二份 Skill 的绑定新增 `write_excel`。因此，整插件授权不能保证财务 Worker 始终只读。
 
 ### 读取与发布的顺序
 
 1. Worker 按当前归属和白名单检查完整 ID。列目录、查详情、读取正文、查询资源位置及恢复历史都遵守同一范围。被禁用的插件不能通过猜测 ID 访问。
 2. SkillManager 读取指定正文并复核文件归属。内存 Skill 无文件位置。工具示例由[现有文档渲染逻辑](../../../../src/agent_org/harness/capabilities/tools/documentation.py)按获准的已登记定义校验，在交付时按模型协议渲染，校验过程无须把工具提前发布给模型。
 3. Worker 在提交结果前复核当前资格。正文和示例都能交付时，才记录已读 ID 并应用清单绑定。读失败不增加可见工具，重读失败保留上次成功状态。新增工具只进入下一步的候选集合。
-4. 建议按集合合并显式选择和仍有效的 Skill 绑定。例如同一 Worker 先读财务分析、再读表格分析，`read_excel` 只出现一次。若以后支持解除单项选择，移除表格分析后仍保留财务分析需要的 `read_excel`。无需维护工具引用计数。
+4. 同一 Worker 先读财务分析、再读表格分析，`read_excel` 只出现一次。若表格分析的绑定失效，仍保留财务分析需要的 `read_excel`。无需维护工具引用计数。
 
 ## 停用、卸载与恢复
 
 | 操作或故障 | 处理边界 |
 | --- | --- |
-| Worker 停用 Office | 只移除本对话对 Office 的访问和选择。未获准的正文、资源路径和工具都不可再取得。已交付的历史消息无法收回 |
-| Host 停用或卸载插件 | 先暂停该插件的新调用并核对受影响的 Worker、在途调用和停用条件。检查被拒时恢复接收调用，保留原有注册、选择和撤销句柄，允许重试。确认在途调用已结束后统一撤回成员，使旧快照中对应的工具失效，再释放插件持有的资源 |
+| Worker 停用 Office | 只撤销本对话对 Office 的访问，移除相应绑定注入的工具。已交付的历史消息无法收回 |
+| Host 停用或卸载插件 | 先暂停该插件的新调用并核对受影响的 Worker、在途调用和停用条件。检查被拒时恢复接收调用，保留原有注册、有效绑定和撤销句柄，允许重试。确认在途调用已结束后统一撤回成员，使旧快照中对应的工具失效，再释放插件持有的资源 |
 | 文件丢失、为空或路径越界 | 拒绝本次读取。返回资源位置不授予读文件或运行脚本的权限。建议沿用索引在重启时刷新、正文在显式重读时更新的规则 |
 | 读取时撤权、卸载或关闭 Worker | 若变更先完成，迟到的读取结果不得写回正文或重新开放工具。重新挂载同名插件不能使旧快照恢复资格 |
 | Worker 关闭或同名重开 | 释放私有登记与执行资源，不改变其他 Worker 和公共定义。同名新实例不继承旧实例的运行状态 |
@@ -142,7 +142,7 @@ Host 创建 Worker 时决定授权上限。三类候选项都从同一 Host 的�
 | 阶段 | 可观察的验收结果 |
 | --- | --- |
 | 先做共享管理器和清单 | 同一 Host 的两个 Worker 复用一份索引，不同 Host 互相隔离。用临时目录和模拟贡献验证 YAML、无绑定、共享引用、重名、未知成员及失败回滚。查列表和详情不改变已读 ID 或工具集合 |
-| 再接入对话选择与发布 | 用模拟模型逐行回放 Office 示例，另测同一 Worker 连读两份 Skill、重复读取、直接选工具及本步过滤。另一 Worker 的目录与快照不受影响。新增工具或更改参数只修改插件及相关示例，ToolAdapter 接口保持不变 |
+| 再接入绑定与发布 | 用模拟模型逐行回放 Office 示例，验证[按名加载工具被拒、重复加载去重和本步过滤](2026-12-22-plugin-tools-via-skills.md#验收条件)。另一 Worker 的目录与快照不受影响。新增工具或更改参数只修改插件及相关示例，ToolAdapter 接口保持不变 |
 | 验证卸载和恢复 | 模拟停用被拒、在途调用、成功重试、同名重挂、失效快照和检查点恢复。失败前后的目录保持一致，成功后旧调用被拒，无会话资源泄漏 |
 
 现有[目录发现](../../../../tests/test_skill_catalog.py)、[正文交付](../../../../tests/test_skill_delivery.py)、[插件装卸](../../../../tests/test_tool_scope.py)和[共享工具](../../../../tests/test_shared_tools.py)用例可用于核对兼容性。现行接口与限制仍以[子系统文档](../../../../documents/subsystems/skills-and-plugins.md)为准。
@@ -151,4 +151,4 @@ Host 创建 Worker 时决定授权上限。三类候选项都从同一 Host 的�
 
 - **清单和接口迁移**以 `plugin.yaml` 为目标。旧 `plugin.json`、[显式目录](../../../../documents/subsystems/skills-and-plugins.md#显式目录与函数列表)和内存 Skill 的配套工具字段是否保留过渡期，尚未决定。建议同一插件同时出现两份清单时明确报错。内置工具的 `manifest.json` 不在本次迁移范围。
 - **装配时机**可以先按启动成本评估。建议 Host 启动时装配已启用的可信插件，依赖账号或工作区的资源按 Worker 延迟创建。是否支持运行中首次装配仍待确定。
-- **重新启用与续聊**时建议保留可核对的已读记录，撤权后重新启用时要求显式重选。若要跨重启恢复工具选择，需先确认当前插件和绑定仍匹配，防止仅靠旧 Skill 名称激活后来新增的工具。
+- **重新启用与续聊**时建议保留可核对的已读记录，撤权后重新启用时要求重新加载 Skill。若要跨重启恢复有效绑定，需先确认当前插件和绑定仍匹配，防止仅靠旧 Skill 名称激活后来新增的工具。
