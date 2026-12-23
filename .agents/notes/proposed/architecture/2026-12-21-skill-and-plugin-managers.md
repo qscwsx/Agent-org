@@ -10,6 +10,7 @@ Host 统一装配和卸载插件，登记共享的 Skill 与工具定义。**模
 
 ### 已确定的行为
 
+- **公共工具定义只由 Host 持有。** Worker 通过只读引用访问公共注册表，只保存自身状态和私有工具，不持久保存公共工具定义或注册条目的副本。详见[公共工具的所有权与快照失效](#公共工具的所有权与快照失效)。
 - Host 在创建 Worker 时分别限制独立 Skill、插件和内置工具。允许插件后，模型可以按需读取其中的任一 Skill。插件获准或完成全局装配都不会直接向模型发布插件工具。
 - 查看插件和成员摘要不触发加载。模型不能按工具名要求装配、增减或替换工具，也不能通过启动整个插件绕过绑定。详见[插件工具的注入条件](2026-12-22-plugin-tools-via-skills.md)。
 - 成功加载带绑定的 Skill 后，Worker 最早在下一次模型请求中发布其配套工具。没有绑定的 Skill 只交付说明，不改变已有工具集合。加载不会执行工具，也不会让同一插件下的其他 Skill 变为已读。
@@ -30,7 +31,7 @@ flowchart TD
     C --> R[ToolRegistry]
     W -->|查询与读取| C
     W --> T[ToolScope]
-    T -->|读取注册定义| R
+    T -->|只读访问公共定义| R
     T -->|筛选本步工具| A[ToolAdapter]
 ```
 
@@ -38,13 +39,26 @@ flowchart TD
 | --- | --- | --- |
 | PluginManager | 发现插件，解析清单和绑定，管理插件的装载、停用、卸载与资源释放，提供插件状态和成员归属 | 交付插件声明和贡献内容，不调用 SkillManager 或 ToolAdapter，不保存对话状态 |
 | SkillManager | 索引、登记、查询、撤销和按名读取独立及插件内的 Skill，定位资源 | 对两类 Skill 使用同一读取流程，不安装插件、不判断工具开关、不注册工具 |
-| ToolRegistry | 登记和查询工具定义，检查重名，返回按本次注册身份撤销的句柄 | 同一工具可供多个 Skill 引用，绑定不产生第二次注册 |
+| ToolRegistry | 由 Host 持有，维护公共工具定义及各自的注册身份，检查重名并返回撤销句柄 | 多个 Worker 和 Skill 共享同一份公共定义，只有 Host 可以变更公共注册表 |
 | ToolAdapter | 根据工具定义提供 Schema，校验与转发调用，按调用 ID 返回结果 | 沿用[适配器边界](../../implemented/architecture/2026-12-16-tool-adapter-boundary.md)，不解析清单或判断 Skill 是否已读 |
 | CapabilityManager | 协调装配顺序，关联各组件返回的 ID，保留公共注册的撤销句柄，协调失败回滚和卸载 | 只协调公共操作。清单解析、正文读取和工具校验分别由相应组件负责 |
 | WorkerRuntime | 保存本实例的白名单、私有登记、已加载的 Skill 及会话绑定，根据有效的 Skill 绑定确定可注入的插件工具 | 读取成功后应用绑定。关闭只清理本 Worker，禁止用同名新 Worker 接管旧实例的状态 |
-| ToolScope | 管理本 Worker 的工具作用域、本步快照和在途调用 | 复核工具的注册身份与当前调用资格，维持[快照规则](../../../../documents/subsystems/tool-adapter.md#快照与调用资格) |
+| ToolScope | 管理本 Worker 的私有工具、逐工具权限版本、本步快照和在途调用 | 按工具复核注册身份、权限版本和当前调用资格，维持[快照规则](../../../../documents/subsystems/tool-adapter.md#快照与调用资格) |
 
 Host 继续负责[创建、核对和回收 Worker](../../../../documents/subsystems/host.md#启动顺序)。图中省略已有的 `WorkerTools` 调用入口。ToolScope 通过[本 Worker 的工具命名空间](../../../../src/agent_org/harness/capabilities/tools/registry.py)读取定义。新增普通插件工具、修改业务参数或调整绑定都不要求改变 ToolAdapter 的接口。
+
+### 公共工具的所有权与快照失效
+
+Worker 根据白名单和有效的 Skill 绑定得到可见工具名。生成快照时，ToolScope 按名称从 Host 的公共注册表读取当前定义，另行合入本 Worker 的私有工具。Worker 本地只保留包装规则、钩子和会话绑定等状态，不能把包装后的公共工具写入私有表。关闭 Worker 只释放本地资源和引用。
+
+每步快照可以临时引用本步使用的定义，保存本步 Schema。对每个公共工具，快照同时记录下列两个标识。定义和注册身份必须来自同一次登记，防止生成快照期间同名重挂导致旧函数配上新身份。
+
+| 标识 | 由谁维护 | 何时失效 |
+| --- | --- | --- |
+| 公共工具注册身份 | Host 按工具维护 | 撤销后原身份失效。替换或同名重新注册时，即使复用同一函数也分配新身份，所有 Worker 的旧调用均不能借用新定义 |
+| Worker 权限版本 | ToolScope 按 Worker 和工具分别维护 | 本 Worker 的工具启停、执行包装或匹配的批次钩子发生变化时，只更新受影响工具的版本。禁用后再启用也不能恢复旧调用资格 |
+
+准备批次和执行前，ToolScope 都要复核本步归属、当前可见范围和两个标识。公共定义已撤销或任一标识不匹配时，拒绝该工具尚未准入的旧调用。其他工具和其他 Worker 未发生变化的调用仍有效。Host 撤销公共注册后，所有 Worker 的后续查询立即排除该定义，旧快照中的引用不能延长调用资格。在途调用按下文的卸载流程收尾。
 
 ### 装配时交换的数据
 
@@ -132,6 +146,7 @@ Host 创建 Worker 时决定授权上限。三类候选项都从同一 Host 的�
 以下是基于 `42c850e` 代码和内存隔离实验确认的迁移约束，尚未验证目标架构。
 
 - [公共目录](../../../../src/agent_org/harness/capabilities/tools/loading.py)已由 Host 共享，但 [WorkerRuntime](../../../../src/agent_org/harness/runtime.py) 仍各自创建 SkillManager 和 PluginBindings。前者持有 Worker 的锁和已读状态，后者复制公共插件表。共享管理器之前需要把这些私有状态留在 Worker，并确保卸载对已创建的 Worker 生效。
+- [`ToolNamespace.renew()`](../../../../src/agent_org/harness/capabilities/tools/registry.py) 复制注册条目，仍引用原 `ToolSpec`。`restrict(transform=...)` 会把包装后的定义写入私有表。隔离实验中，直接撤销公共注册后，经历过启停或包装的 Worker 仍能查到工具，旧快照也通过了[准入检查](../../../../src/agent_org/harness/capabilities/tools/scope.py)。迁移时两条路径都要避免私有条目遮蔽公共表的变更。
 - [SkillManager](../../../../src/agent_org/harness/capabilities/skills/manager.py) 的旧版读取路径会安装插件，[PluginBindings](../../../../src/agent_org/harness/capabilities/plugins/manager.py) 又会调用 Skill 校验。两个 Skill 各自携带同一工具时，工厂装配报重名。改为插件统一提供一次工具后，两个 Skill 都可读取。
 - 已登记且启用的工具即使未被本步选中，引用它的示例也能读取。缺少定义时，现有渲染会报 `TOOL_DOCUMENTATION_DEPENDENCY_MISSING`。迁移时保留示例正确性检查，避免把“尚未发布”当作“缺少定义”。
 - [工厂会话的撤销逻辑](../../../../src/agent_org/harness/capabilities/tools/plugins.py)会先取走撤销句柄。模拟 `before_disable` 拒绝后，两个 Skill 已消失，工具仍可调用，重试也未清除。停用检查必须发生在消耗撤销句柄之前。
@@ -142,6 +157,7 @@ Host 创建 Worker 时决定授权上限。三类候选项都从同一 Host 的�
 | 阶段 | 可观察的验收结果 |
 | --- | --- |
 | 先做共享管理器和清单 | 同一 Host 的两个 Worker 复用一份索引，不同 Host 互相隔离。用临时目录和模拟贡献验证 YAML、无绑定、共享引用、重名、未知成员及失败回滚。查列表和详情不改变已读 ID 或工具集合 |
+| 验证公共定义与局部变更 | 让 A 禁用再启用同一工具，B 保持不变，C 对该工具应用包装。三者私有表均无该公共条目。只有 A、C 对应工具的旧调用失效，B 和无关工具不受影响。三者重新取得快照后由 Host 撤销工具，所有 Worker 均查不到该工具，撤销前的快照在同名重挂后仍不能调用它 |
 | 再接入绑定与发布 | 用模拟模型逐行回放 Office 示例，验证[按名加载工具被拒、重复加载去重和本步过滤](2026-12-22-plugin-tools-via-skills.md#验收条件)。另一 Worker 的目录与快照不受影响。新增工具或更改参数只修改插件及相关示例，ToolAdapter 接口保持不变 |
 | 验证卸载和恢复 | 模拟停用被拒、在途调用、成功重试、同名重挂、失效快照和检查点恢复。失败前后的目录保持一致，成功后旧调用被拒，无会话资源泄漏 |
 
