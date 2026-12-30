@@ -54,4 +54,4 @@ class CapabilityManagerTest(TestCase):
         other = Host(sandbox_directory=None)
         self.addCleanup(other.close)
         with self.assertRaisesRegex(ValueError, "WORKER_SCOPE_MISMATCH"):
-            host.capabilities.open_mcp(other.open_worker("纪要"))
+            host.open_mcp(other.open_worker("纪要"))

@@ -11,19 +11,16 @@ from typing import TYPE_CHECKING, TypeVar
 from uuid import uuid4
 import sys
 
-from ...log import record
-from .adapter import ToolAdapter
-from .batch import BatchHandler, BatchHook, CredentialHook
-from .contracts import SkillSpec, ToolSpec, tool_spec
-from .extensions import ToolExtensions
-from .presentation import tool_instructions
-from .registry import ToolNamespace
-from .schema import function_to_tool
-from .snapshot import ToolSnapshot
-from .validation import RUNTIME_FIELDS
+from .log import record
+from .capabilities.tools.adapter import ToolAdapter
+from .capabilities.tools.batch import BatchHandler, BatchHook, CredentialHook
+from .capabilities.tools.contracts import SkillSpec, ToolSpec, tool_spec
+from .capabilities.tools.extensions import ToolExtensions
+from .capabilities.tools.registry import ToolNamespace, register_group
+from .capabilities.tools.snapshot import ToolSnapshot
 
 if TYPE_CHECKING:
-    from ...runtime import WorkerRuntime
+    from .runtime import WorkerRuntime
 
 T = TypeVar('T')
 
@@ -33,21 +30,6 @@ def _matches(hook: BatchHook | CredentialHook, spec: ToolSpec) -> bool:
     if isinstance(hook, CredentialHook):
         return hook.matches(spec)
     return spec.id in hook.tool_ids
-
-
-def register_group(
-    registry: ToolNamespace,
-    functions: Sequence[ToolSpec | Callable],
-    extensions: ToolExtensions,
-) -> Callable[[], None]:
-    '''检查公开接口后整组注册。例如 remove = register_group(registry, [echo], extensions)。'''
-    specs = tuple(tool_spec(function) for function in functions)
-    extensions.tools([spec.function for spec in registry.specs()])
-    for function in extensions.tools([spec.function for spec in specs]):
-        fields = function_to_tool(function)['function']['parameters']['properties']
-        if RUNTIME_FIELDS.intersection(fields):
-            raise ValueError('TOOL_RUNTIME_FIELD_COLLISION: ' + function.__name__)
-    return registry.register(specs)
 
 
 @dataclass(frozen=True)
@@ -324,3 +306,29 @@ class ToolScope:
                     worker_id=self.worker_id,
                     error_type=type(error).__name__,
                 )
+
+
+def tool_instructions(
+    snapshot: 'WorkerSnapshot', *, strict: bool = False, environment: str = '',
+) -> str:
+    '''以冻结的声明生成模型说明。例如 tool_instructions(snapshot, strict=True)。'''
+    from .capabilities.tools.documentation import render_documentation
+
+    schemas = {
+        item['function']['name']: item['function']['parameters'] for item in snapshot.model_tools()
+    }
+    sections = ['## 本轮已启用的工具与 Skill']
+    if environment:
+        sections.append(environment)
+    if strict:
+        sections.append(
+            '当前为严格参数模式。声明字段须列全。可空字段有非空默认值时，'
+            '按字段说明填写默认值，null 表示明确指定空值。其余未使用的可选字段填 null。'
+            '下列示例已转换为本轮格式。'
+        )
+    for spec in snapshot.specs:
+        if spec.instructions:
+            sections.append(f'### {spec.name}\n' + render_documentation(spec.instructions, schemas, strict=strict))
+    if snapshot.catalog:
+        sections.append('## 当前可加载 Skill 目录\n' + '\n'.join(f'- {name}：{description}' for name, description in snapshot.catalog))
+    return '\n\n'.join(sections)

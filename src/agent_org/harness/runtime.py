@@ -17,12 +17,12 @@ from .capabilities.tools.contracts import SkillSpec, ToolSpec, tool_spec
 from .capabilities.tools.extensions import ToolExtensions
 from .capabilities.tools.plugins import ToolPluginManifest
 from .capabilities.tools.registry import ToolNamespace
-from .capabilities.tools.scope import ToolNotes, ToolScope, WorkerSnapshot
+from .tool_scope import ToolNotes, ToolScope, WorkerSnapshot
 
 if TYPE_CHECKING:
     from agent_org.sandbox import SandboxManager
     from .capabilities import CapabilityManager
-    from .capabilities.mcp.client import MCPServices
+    from .mcp_services import MCPServices
     from .sandbox_tools import SandboxTools
     from .worker_tools import WorkerTools
 
@@ -34,6 +34,7 @@ class WorkerRuntime:
         self,
         worker_id: str,
         capabilities: CapabilityManager,
+        engine: WorkerTools,
         claim_history: Callable[[WorkerRuntime, Path], None],
         *,
         skills: Sequence[SkillSpec] = (),
@@ -43,7 +44,7 @@ class WorkerRuntime:
     ) -> None:
         '''由 host.open_worker('报价') 创建。装配失败只撤销当前 Worker 的私有资源。'''
         self.capabilities: CapabilityManager = capabilities
-        self.engine: WorkerTools = capabilities.tools
+        self.engine: WorkerTools = engine
         self._claim_history: Callable[[WorkerRuntime, Path], None] = claim_history
         self.worker_id: str = worker_id
         # 每个 Worker 只派生自己的工具作用域，共享宿主传入的公共定义。
@@ -272,7 +273,7 @@ class WorkerRuntime:
                 self.context_directory, self.image_inputs_enabled,
                 cast(ScreenshotReader | None, target),
             )
-        return self if getattr(function, 'requires_worker', False) else target
+        return target
 
     def environment_for(self, snapshot: WorkerSnapshot) -> str:
         """单独生成本步的环境说明。例如 state.environment_for(snapshot)，未挂载返回空串。"""

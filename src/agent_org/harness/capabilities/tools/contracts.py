@@ -45,7 +45,7 @@ def runtime_tool(
 ) -> Callable:
     """发布业务签名，在最终执行时由可信运行时补齐内部参数。
 
-    示例：runtime_tool(skill, ('state',), worker_arguments) 发布仅含 name 的函数。
+    示例：runtime_tool(lookup, ('auth',), supply) 从公开参数中隐藏凭证。
     """
     # 在包装函数隐藏原始入口类型之前检查实际接收参数的函数。
     validate_tool_entry(function)
@@ -82,22 +82,10 @@ def transform_tool(function: Callable, transform: Callable[[Callable], Callable]
     published.runtime_invoke = invoke
     for name in (
         'accepts_auth', 'requires_sandbox', 'uses_binding_reader', 'scheduling_barrier',
-        'loads_skills', 'requires_worker', 'redact_arguments', 'builtin_sandbox',
+        'loads_skills', 'redact_arguments', 'builtin_sandbox',
     ):
         if getattr(function, name, False):
             setattr(published, name, True)
-    return published
-
-
-def worker_tool(function: Callable) -> Callable:
-    """仅向声明需要会话的内置工具注入状态。例如用 @worker_tool 修饰 skill。"""
-    if 'auth' in inspect.signature(function).parameters:
-        published = runtime_tool(
-            function, ('state', 'auth'), lambda state, auth: {'state': state, 'auth': auth},
-        )
-    else:
-        published = runtime_tool(function, ('state',), lambda state, auth: {'state': state})
-    published.requires_worker = True
     return published
 
 
@@ -202,3 +190,10 @@ class SkillSpec:
             or not self.content.strip()
         ):
             raise ValueError('INVALID_PLUGIN_SKILL')
+
+
+@dataclass(frozen=True)
+class SkillRequest:
+    '''按完整名称请求一份技能正文。例如 SkillRequest('office/quote') 不携带会话对象。'''
+
+    name: str

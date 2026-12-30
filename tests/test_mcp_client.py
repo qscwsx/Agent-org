@@ -22,9 +22,10 @@ from agent_org.harness.session import ConversationSession
 from agent_org.harness.agent_loop.loop import AgentLoop
 from agent_org.harness.model.protocol_model import ProtocolModel
 from agent_org.harness.capabilities.mcp.client import (
-    HttpEndpoint, MCPServices, ServiceSelection, StdioEndpoint, test_connection as probe,
+    HttpEndpoint, ServiceSelection, StdioEndpoint, test_connection as probe,
 )
-from agent_org.harness.capabilities.tools.scope import WorkerSnapshot
+from agent_org.harness.mcp_services import MCPServices
+from agent_org.harness.tool_scope import WorkerSnapshot
 from agent_org.harness.capabilities.tools.presentation import PurposeExtension
 from agent_org.harness.capabilities.tools.strict_codec import decode_arguments, encode_arguments
 
@@ -39,7 +40,7 @@ class ClientTest(unittest.TestCase):
         self.adapter = self.host.tools
         self.state = self.host.open_worker("报价员")
         self.state.extensions.add(PurposeExtension())
-        self.services = self.host.capabilities.open_mcp(self.state)
+        self.services = self.host.open_mcp(self.state)
         fixture = Path(__file__).parent / "fixtures" / "mcp_quotes.py"
         self.config = ServiceSelection(
             id="quotes", endpoint=StdioEndpoint(command=sys.executable, args=("-s", str(fixture))),

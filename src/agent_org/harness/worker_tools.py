@@ -4,7 +4,6 @@ from __future__ import annotations
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager, ExitStack
 from copy import deepcopy
-from functools import partial
 from uuid import uuid4
 
 from .context.messages import ToolCall, ToolMessage
@@ -14,9 +13,9 @@ from .capabilities.tools.adapter import ToolAdapter, credentials_for
 from .capabilities.tools.batch import (
     BatchInput, BoundCall, BoundTarget, CallScope, CredentialHook, finish_call, preparation_failure,
 )
-from .capabilities.tools.contracts import invoke_tool
+from .capabilities.tools.contracts import SkillRequest, invoke_tool
 from .capabilities.tools.dispatcher import dispatch_batch
-from .capabilities.tools.scope import ToolScope, WorkerSnapshot
+from .tool_scope import ToolScope, WorkerSnapshot
 from .capabilities.tools.validation import copy_calls
 
 
@@ -34,7 +33,7 @@ class WorkerTools:
     __slots__ = ('_owns_scope',)
 
     def __init__(self, owns_scope: Callable[[ToolScope], bool]) -> None:
-        '''由能力管理器注入作用域归属检查。例如 WorkerTools(host.owns_scope)。'''
+        '''由宿主注入作用域归属检查。例如 WorkerTools(host.owns_scope)。'''
         self._owns_scope: Callable[[ToolScope], bool] = owns_scope
 
     def worker_state(self, state: WorkerRuntime | ToolScope | None) -> WorkerRuntime:
@@ -287,7 +286,15 @@ def run_batch(
                         target = value
                 context = target.context if isinstance(target, BoundTarget) else target
                 inputs = state.context.tool_context(registry[call.name], context)
-                invoke_bound = partial(invoke_tool, context=inputs)
+                def invoke_bound(
+                    function: Callable, arguments: dict[str, object], auth: str | None,
+                ) -> object:
+                    """只有原技能入口可以提交读取请求，具体会话由当前作用域选择。"""
+                    result = invoke_tool(function, arguments, auth, context=inputs)
+                    if getattr(function, 'loads_skills', False) and isinstance(result, SkillRequest):
+                        return state.context.read_skill(result.name, include_location=True)
+                    return result
+
                 message = state.extensions.dispatch(call, registry, execute, cancelled=stopped())
                 return finish_call(message, target)
         except LogWriteError:

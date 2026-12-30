@@ -4,7 +4,9 @@ from threading import RLock
 from collections.abc import Callable, Collection, Sequence
 
 from .contracts import ToolSpec, tool_spec, transform_tool
-from .schema import freeze_input
+from .schema import function_to_tool
+from .extensions import ToolExtensions
+from .validation import RUNTIME_FIELDS
 
 
 @dataclass(frozen=True, eq=False)
@@ -144,3 +146,18 @@ class ToolRegistry(ToolNamespace):
     def fork(self) -> ToolNamespace:
         """引用公共定义且只存储会话增量。例如 scope = registry.fork()。"""
         return ToolNamespace(self._entries)
+
+
+def register_group(
+    registry: ToolNamespace,
+    functions: Sequence[ToolSpec | Callable],
+    extensions: ToolExtensions,
+) -> Callable[[], None]:
+    '''检查公开接口后整组注册。例如 remove = register_group(registry, [echo], extensions)。'''
+    specs = tuple(tool_spec(function) for function in functions)
+    extensions.tools([spec.function for spec in registry.specs()])
+    for function in extensions.tools([spec.function for spec in specs]):
+        fields = function_to_tool(function)['function']['parameters']['properties']
+        if RUNTIME_FIELDS.intersection(fields):
+            raise ValueError('TOOL_RUNTIME_FIELD_COLLISION: ' + function.__name__)
+    return registry.register(specs)

@@ -5,17 +5,22 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack
 from pathlib import Path
+from typing import TYPE_CHECKING
 from threading import Condition, Lock, RLock
 
 from agent_org.harness import configuration
 from agent_org.harness.capabilities import CapabilityManager
 from agent_org.harness.capabilities.tools import SkillSpec
 from agent_org.harness.worker_tools import WorkerTools
-from agent_org.harness.capabilities.tools.scope import ToolScope
+from agent_org.harness.tool_scope import ToolScope
 from agent_org.harness.context.history import HistoryBindings
 from agent_org.harness.runtime import WorkerRuntime
 from agent_org.router import Router
 from agent_org.sandbox import ApprovalPort, SandboxError, SandboxManager, SessionBinding
+
+
+if TYPE_CHECKING:
+    from agent_org.harness.mcp_services import MCPServices
 
 
 DEFAULT_SANDBOX_DIRECTORY: Path = Path.home() / '.agent-org' / 'sandbox'
@@ -53,8 +58,8 @@ class Host:
         self.closed: bool = False
         self.sandbox: SandboxManager | None = None
         with ExitStack() as rollback:
+            self.tools: WorkerTools = WorkerTools(self.owns_scope)
             self.capabilities: CapabilityManager = CapabilityManager(
-                self.owns_scope,
                 skills_directory,
                 max_workers=max_workers,
                 functions=functions,
@@ -68,10 +73,14 @@ class Host:
             self.router.start()
             rollback.pop_all()
 
-    @property
-    def tools(self) -> WorkerTools:
-        '''取得本宿主的共享工具适配器。例如会话使用 adapter=host.tools。'''
-        return self.capabilities.tools
+    def open_mcp(self, state: WorkerRuntime) -> MCPServices:
+        """给已登记的 state 挂载一个 MCP 客户端，跨宿主或重复挂载时拒绝。
+
+        例如 services = host.open_mcp(quote)，关闭 quote 时自动回收连接。
+        """
+        from agent_org.harness.mcp_services import MCPServices
+
+        return MCPServices(self.tools, state=state)
 
     def owns_scope(self, scope: ToolScope) -> bool:
         '''按对象身份核对已登记的作用域。例如 host.owns_scope(quote.scope)。'''
@@ -122,6 +131,7 @@ class Host:
                 state = WorkerRuntime(
                     worker_id,
                     self.capabilities,
+                    self.tools,
                     self._claim_history,
                     skills=skills,
                     plugins=plugins,
