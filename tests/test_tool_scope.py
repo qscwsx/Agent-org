@@ -18,13 +18,13 @@ from agent_org.harness.context.messages import ToolCall, ToolMessage, UserMessag
 from agent_org.harness.session import ConversationSession, SessionStateError
 from agent_org.harness.capabilities.tools.batch import BatchInput
 from agent_org.harness.capabilities.tools.contracts import SkillSpec, ToolSpec
+from agent_org.harness.plugin_session import ToolPluginSession
 from agent_org.harness.capabilities.tools.plugins import (
     ToolContribution,
     ToolPluginContext,
     ToolPluginManifest,
     ToolPluginRegistration,
     ToolPluginRegistry,
-    ToolPluginSession,
 )
 from agent_org.harness.capabilities.tools.validation import (
     ToolFormatRecoveryExhausted,
@@ -217,6 +217,35 @@ class ToolScopeTest(TestCase):
                 snapshot=snapshot,
             )
             self.assertFalse(result.content['success'])
+
+    def test_retry_private_plugin_detach(self) -> None:
+        """旧工厂拒绝停用时保留 Skill 与工具，下一次撤销仍能释放。"""
+        blocked = True
+
+        def check() -> None:
+            if blocked:
+                raise ValueError('拒绝停用')
+
+        def create(context: ToolPluginContext, config: dict[str, object]) -> ToolContribution:
+            return ToolContribution(
+                tools=(echo,), skills=(SkillSpec('tax', '税费', '核对税率'),), before_disable=check,
+            )
+
+        registry = ToolPluginRegistry()
+        manifest = ToolPluginManifest('quote.echo', '回显', '回显报价内容')
+        registry.register(ToolPluginRegistration(manifest, create))
+        plugins = ToolPluginSession(registry)
+        self.addCleanup(plugins.close)
+        with plugins.mount([{'id': manifest.id}], {}):
+            detach = plugins.attach(self.host.tools, state=self.worker)
+        with self.assertRaisesRegex(ValueError, '拒绝停用'):
+            detach()
+        self.assertEqual(self.worker.read_skill('tax'), '核对税率')
+        self.assertIn('echo', self.host.tools.snapshot(scope=self.scope).schemas())
+        blocked = False
+        detach()
+        self.assertNotIn('echo', self.host.tools.snapshot(scope=self.scope).schemas())
+        self.assertNotIn('tax', self.worker.active_skill_ids)
 
     def test_directory_skill(self) -> None:
         '''读取临时目录 Skill。示例，报价激活后仍应与纪要的激活状态相互独立。'''

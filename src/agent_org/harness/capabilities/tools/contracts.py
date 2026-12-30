@@ -11,7 +11,7 @@ from ...plugin_metadata import validate_plugin_metadata
 from .decorators import prepare_tool, validate_tool_entry
 from .validation import RUNTIME_FIELDS, validate_call
 from .operation_contracts import internal_arguments, operation_schemas
-from .schema import function_to_tool, validation_schema
+from .schema import freeze_input, function_to_tool, validation_schema
 
 
 def invoke_tool(
@@ -197,3 +197,34 @@ class SkillRequest:
     '''按完整名称请求一份技能正文。例如 SkillRequest('office/quote') 不携带会话对象。'''
 
     name: str
+
+
+def prepare_definitions(
+    definitions: tuple[ToolSpec, ...],
+) -> tuple[tuple[ToolSpec, ToolSpec], ...]:
+    '''核对一批 definitions 的名称和 ID，返回原定义与固定输入约束的发布定义。
+
+    例如 prepare_definitions((spec,)) 产生一对定义。重名或 ID 冲突时拒绝整批。
+    '''
+    pending: dict[str, ToolSpec] = {}
+    ids: set[str] = set()
+    for spec in definitions:
+        if spec.name in pending:
+            if pending[spec.name] == spec:
+                continue
+            raise ValueError('Duplicate tool name: ' + spec.name)
+        if spec.id in ids:
+            raise ValueError('Duplicate tool ID: ' + spec.id)
+        pending[spec.name] = spec
+        ids.add(spec.id)
+    return tuple(
+        (spec, spec.with_function(freeze_input(spec.function))) for spec in pending.values()
+    )
+
+
+def check_tool_fields(functions: list[Callable]) -> None:
+    '''校验函数的公开字段。调用 check_tool_fields([echo])，保留字段冲突时拒绝登记。'''
+    for function in functions:
+        fields = function_to_tool(function)['function']['parameters']['properties']
+        if RUNTIME_FIELDS.intersection(fields):
+            raise ValueError('TOOL_RUNTIME_FIELD_COLLISION: ' + function.__name__)

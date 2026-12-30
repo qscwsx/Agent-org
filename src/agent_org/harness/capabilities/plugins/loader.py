@@ -2,33 +2,17 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from ..sources import DirectoryEntry
 import json
+from collections.abc import Iterator
 from pathlib import Path
 
 from ...plugin_metadata import validate_plugin_metadata
-from ..tools.catalog import manifest_from_document
+from ..tools.catalog import manifest_from_document, plugin_documents
 from ..tools.plugins import ToolPluginManifest
 
 
-@dataclass(frozen=True)
-class _Plugin:
-    '''已校验的目录插件；示例：read_plugin(path) 返回该索引记录。'''
-
-    id: str
-    name: str
-    description: str
-    root: Path
-    skill: Path | None
-    registry_path: Path | None
-    function_names: tuple[str, ...]
-    instructions: tuple[tuple[str, Path], ...] = ()
-    dependencies: tuple[tuple[str, tuple[str, ...]], ...] = ()
-    manifest: ToolPluginManifest | None = None
-    before_disable: str = ''
-
-
-def read_plugin(path: Path, *, is_common: bool = False, document: dict | None = None) -> _Plugin:
+def read_plugin(path: Path, *, is_common: bool = False, document: dict | None = None) -> DirectoryEntry:
     '''读取且校验目录元数据；示例：read_plugin(path, is_common=True)。'''
     data = document if document is not None else json.loads(path.read_text(encoding="utf-8"))
     fields = ("id",)
@@ -100,7 +84,7 @@ def read_plugin(path: Path, *, is_common: bool = False, document: dict | None = 
                 skills=() if is_common else (data['id'],),
             )
         )
-    return _Plugin(
+    return DirectoryEntry(
         id=data["id"],
         name=data["name"],
         description=data["description"],
@@ -115,11 +99,34 @@ def read_plugin(path: Path, *, is_common: bool = False, document: dict | None = 
     )
 
 
-def plugin_file(root: Path, path: Path) -> Path:
-    '''按已解析的目录核对文件归属。例如 plugin_file(plugin.root, path) 返回真实文件。'''
-    resolved = path.resolve()
-    if not resolved.is_relative_to(root):
-        raise ValueError(f"Plugin file is outside its root: {path}")
-    if not resolved.is_file():
-        raise FileNotFoundError(path)
-    return resolved
+def legacy_entries(root: Path) -> Iterator[tuple[bool, DirectoryEntry]]:
+    '''解析显式的可信目录 root。例如 legacy_entries(root) 生成常驻标记和条目。'''
+    common = sorted((root / "common").glob("*/plugin.json"))
+    common_manifest = root / "common" / "plugin.json"
+    if common_manifest.is_file():
+        common.insert(0, common_manifest)
+    optional = sorted(
+        path
+        for path in root.glob("*/plugin.json")
+        if path.parent.name != "common"
+    )
+    seen: set[str] = set()
+    for paths, is_common in ((common, True), (optional, False)):
+        for path in paths:
+            documents = plugin_documents(path) if is_common else [None]
+            for document in documents:
+                plugin = read_plugin(path, is_common=is_common, document=document)
+                if plugin.id in seen:
+                    raise ValueError(f"Duplicate plugin ID: {plugin.id}")
+                seen.add(plugin.id)
+                yield is_common, plugin
+
+
+def directory_source(directory: str | Path | None) -> Path | None:
+    '''校验可选的显式目录。例如 directory_source(None) 表示使用默认发现。'''
+    if directory is None:
+        return None
+    root = Path(directory).resolve()
+    if not root.is_dir():
+        raise FileNotFoundError(directory)
+    return root

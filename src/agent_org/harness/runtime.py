@@ -10,8 +10,10 @@ from typing import TYPE_CHECKING, cast
 from uuid import uuid4
 
 from . import configuration
-from .capabilities.plugins.manager import PluginBindings
-from .capabilities.skills.manager import SkillManager
+from .worker_plugins import PluginBindings
+from .capabilities.plugins.legacy import load_local
+from .capabilities.sources import DirectoryEntry
+from .worker_skills import SkillState
 from .capabilities.tools.batch import BatchHandler
 from .capabilities.tools.contracts import SkillSpec, ToolSpec, tool_spec
 from .capabilities.tools.extensions import ToolExtensions
@@ -35,10 +37,14 @@ class WorkerRuntime:
         worker_id: str,
         capabilities: CapabilityManager,
         engine: WorkerTools,
+        max_workers: int,
         claim_history: Callable[[WorkerRuntime, Path], None],
         *,
         skills: Sequence[SkillSpec] = (),
         plugins: Mapping[str, bool] | None = None,
+        allowed_skills: Collection[str] | None = None,
+        allowed_plugins: Collection[str] | None = None,
+        allowed_builtins: Collection[str] | None = None,
         runtime_services: object | None = None,
         sandbox_skill_tools: Mapping[str, Sequence[Callable]] | None = None,
     ) -> None:
@@ -48,8 +54,7 @@ class WorkerRuntime:
         self._claim_history: Callable[[WorkerRuntime, Path], None] = claim_history
         self.worker_id: str = worker_id
         # 每个 Worker 只派生自己的工具作用域，共享宿主传入的公共定义。
-        catalog = capabilities.catalog
-        self.scope: ToolScope = ToolScope(self, catalog.registry.fork(), capabilities.max_workers)
+        self.scope: ToolScope = ToolScope(self, capabilities.registry.fork(), max_workers)
         self._lock = self.scope._lock
         self._close_lock = Lock()
         self._cleanup: ExitStack = ExitStack()
@@ -62,8 +67,17 @@ class WorkerRuntime:
         self.context_facts: Callable[[], dict[str, object]] | None = None
         self.image_inputs_enabled: bool = False
         self.runtime_services: object | None = runtime_services
-        self.plugins: PluginBindings = PluginBindings(catalog, self)
-        self.skills: SkillManager = SkillManager(self)
+        self.allowed_skills: frozenset[str] | None = (
+            None if allowed_skills is None else frozenset(allowed_skills)
+        )
+        self.allowed_plugins: frozenset[str] | None = (
+            None if allowed_plugins is None else frozenset(allowed_plugins)
+        )
+        self.allowed_builtins: frozenset[str] | None = (
+            None if allowed_builtins is None else frozenset(allowed_builtins)
+        )
+        self.plugins: PluginBindings = PluginBindings(self)
+        self.skills: SkillState = SkillState(self)
         self._cleanup.callback(self.plugins.close)
         self._cleanup.callback(self.skills.close)
         try:
@@ -76,8 +90,8 @@ class WorkerRuntime:
                         for key, values in sandbox_skill_tools.items()
                     }
                 )
-            for plugin in catalog.session_plugins:
-                self.plugins.install(plugin)
+            for plugin in capabilities.session_plugins:
+                self.add_cleanup(self.install_local(plugin))
             if skills:
                 self.add_cleanup(self.register_skills(skills))
             if plugins is not None:
@@ -233,14 +247,15 @@ class WorkerRuntime:
 
     def get_tools(self) -> list[Callable]:
         """取得全部已登记和启用的函数。例如 state.get_tools() 不查询沙箱。"""
-        with self._lock:
+        with self._lock, self.capabilities.domain.lock:
             return self.available_tools()
 
     def available_tools(self) -> list[Callable]:
         """在作用域锁内应用开关、上层策略和输入扩展。"""
+        hidden = self.plugins.hidden(self.active_skill_ids)
         functions = [
             spec.function for spec in self.scope.registry.specs()
-            if spec.name not in self.scope.disabled
+            if spec.name not in self.scope.disabled and spec.name not in hidden
         ]
         policy = getattr(self, 'execution_policy', None)
         if policy is not None and getattr(policy, 'id', None) not in self.extensions:
@@ -293,6 +308,31 @@ class WorkerRuntime:
     def active_skill_ids(self) -> frozenset[str]:
         '''保存检查点时读取 state.active_skill_ids。'''
         return self.skills.active_skill_ids
+
+    def install_local(
+        self, entry: DirectoryEntry, content: str | None = None,
+    ) -> Callable[[], None]:
+        """装配显式目录的私有入口。entry 为可信清单，content 可选，用于校验配套正文。
+
+        例如 undo = state.install_local(entry)，撤销时同步释放导入资源。
+        """
+        offer = load_local(entry, shared=False)
+        if offer is None:
+            raise ValueError('TOOL_PLUGIN_ENTRY_REQUIRED')
+        with ExitStack() as rollback:
+            rollback.callback(offer.release)
+            if offer.bind is not None:
+                offer.bind(self)
+            if content is not None:
+                self.skills.validate_content(content, offer.specs)
+            if entry.manifest is None:
+                remove = self.register_tools(offer.specs)
+            else:
+                remove = self.register_plugin(
+                    entry.manifest, offer.specs, before_disable=offer.before_disable,
+                )
+            rollback.callback(remove)
+            return rollback.pop_all().close
 
     def register_plugin(
         self,
@@ -374,6 +414,11 @@ class WorkerRuntime:
         """委派给 skills。示例 state.release_skill_tools(bindings)。"""
         return self.skills.release_skill_tools(bindings)
 
+    def plugin_details(self) -> dict[str, dict[str, object]]:
+        """返回获准目录插件的摘要、成员和绑定。例如 state.plugin_details() 不触发加载。"""
+        with self._lock, self.capabilities.domain.lock:
+            return self.plugins.details()
+
     def get_skill_descriptions(self) -> list[dict[str, str]]:
         """委派给 skills。示例 state.get_skill_descriptions()。"""
         return self.skills.get_skill_descriptions()
@@ -388,4 +433,9 @@ class WorkerRuntime:
 
     def on_skill_read(self, skill_id: str) -> None:
         """委派给 skills。示例 state.on_skill_read('tax')。"""
-        self.skills.on_skill_read(skill_id)
+        with self._lock, self.capabilities.domain.lock:
+            if not any(
+                row.gated and row.bindings.get(skill_id)
+                for row in self.capabilities.plugins.entries.values()
+            ):
+                self.skills.on_skill_read(skill_id)

@@ -2,7 +2,7 @@
 
 Status: proposed
 
-**未实现，已由[能力层边界与装配](2026-12-30-capability-boundaries.md)接替。** 本稿对上层接口隔离、所有同级组件的调用限制、实例唯一性和协调器规模的约束不够完善。保留原稿供追溯，以下设计和迁移观察对应当时的代码。
+**未实现，已由[能力层边界与装配](../../implemented/architecture/2026-12-30-capability-boundaries.md)接替。** 本稿对上层接口隔离、所有同级组件的调用限制、实例唯一性和协调器规模的约束不够完善。保留原稿供追溯，以下设计和迁移观察对应当时的代码。
 
 ## 设计结论
 
@@ -147,8 +147,8 @@ Host 创建 Worker 时决定授权上限。三类候选项都从同一 Host 的�
 
 以下是基于 `42c850e` 代码和内存隔离实验确认的迁移约束，尚未验证目标架构。
 
-- [公共目录](../../../../src/agent_org/harness/capabilities/tools/loading.py)已由 Host 共享，但 [WorkerRuntime](../../../../src/agent_org/harness/runtime.py) 仍各自创建 SkillManager 和 PluginBindings。前者持有 Worker 的锁和已读状态，后者复制公共插件表。共享管理器之前需要把这些私有状态留在 Worker，并确保卸载对已创建的 Worker 生效。
-- [`ToolNamespace.renew()`](../../../../src/agent_org/harness/capabilities/tools/registry.py) 复制注册条目，仍引用原 `ToolSpec`。`restrict(transform=...)` 会把包装后的定义写入私有表。隔离实验中，直接撤销公共注册后，经历过启停或包装的 Worker 仍能查到工具，旧快照也通过了[准入检查](../../../../src/agent_org/harness/capabilities/tools/scope.py)。迁移时两条路径都要避免私有条目遮蔽公共表的变更。
+- [公共目录](../../../../src/agent_org/harness/capabilities/manager.py)已由 Host 共享，但 [WorkerRuntime](../../../../src/agent_org/harness/runtime.py) 仍各自创建 SkillManager 和 PluginBindings。前者持有 Worker 的锁和已读状态，后者复制公共插件表。共享管理器之前需要把这些私有状态留在 Worker，并确保卸载对已创建的 Worker 生效。
+- [`ToolNamespace.renew()`](../../../../src/agent_org/harness/capabilities/tools/registry.py) 复制注册条目，仍引用原 `ToolSpec`。`restrict(transform=...)` 会把包装后的定义写入私有表。隔离实验中，直接撤销公共注册后，经历过启停或包装的 Worker 仍能查到工具，旧快照也通过了[准入检查](../../../../src/agent_org/harness/tool_scope.py)。迁移时两条路径都要避免私有条目遮蔽公共表的变更。
 - [SkillManager](../../../../src/agent_org/harness/capabilities/skills/manager.py) 的旧版读取路径会安装插件，[PluginBindings](../../../../src/agent_org/harness/capabilities/plugins/manager.py) 又会调用 Skill 校验。两个 Skill 各自携带同一工具时，工厂装配报重名。改为插件统一提供一次工具后，两个 Skill 都可读取。
 - 已登记且启用的工具即使未被本步选中，引用它的示例也能读取。缺少定义时，现有渲染会报 `TOOL_DOCUMENTATION_DEPENDENCY_MISSING`。迁移时保留示例正确性检查，避免把“尚未发布”当作“缺少定义”。
 - [工厂会话的撤销逻辑](../../../../src/agent_org/harness/capabilities/tools/plugins.py)会先取走撤销句柄。模拟 `before_disable` 拒绝后，两个 Skill 已消失，工具仍可调用，重试也未清除。停用检查必须发生在消耗撤销句柄之前。

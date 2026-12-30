@@ -3,7 +3,7 @@
 from collections.abc import Iterator
 from pathlib import Path
 
-from ..plugins.loader import _Plugin, plugin_file
+from ..sources import DirectoryEntry, plugin_file
 
 
 def _metadata(path: Path) -> tuple[str, str]:
@@ -27,7 +27,7 @@ def _metadata(path: Path) -> tuple[str, str]:
     return name, fields.get('description') or name
 
 
-def directory_skills(root: Path, *, plugin_id: str | None = None) -> Iterator[_Plugin]:
+def directory_skills(root: Path, *, plugin_id: str | None = None) -> Iterator[DirectoryEntry]:
     '''只检索直接子目录中的 SKILL.md。例如插件 office 下的 quote 发布为 office/quote。
 
     文件型技能复用现有正文读取和路径检查。只索引文档，不导入目录中的 Python 文件。
@@ -39,7 +39,7 @@ def directory_skills(root: Path, *, plugin_id: str | None = None) -> Iterator[_P
             raise ValueError(f'技能目录超出指定范围：{path.parent}')
         name, description = _metadata(plugin_file(directory, path))
         identifier = f'{plugin_id}/{name}' if plugin_id is not None else name
-        yield _Plugin(
+        yield DirectoryEntry(
             id=identifier,
             name=name,
             description=description,

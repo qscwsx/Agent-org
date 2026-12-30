@@ -1,10 +1,10 @@
 # Worker 运行与恢复
 
-[Host](host.md) 通过[能力管理器](../../src/agent_org/harness/capabilities/manager.py) 为同一宿主内的 Worker 提供公共工具目录和共享调用入口 `host.tools`（[WorkerTools](../../src/agent_org/harness/worker_tools.py)）。调用方指定 Worker ID、系统指令、会话记录路径和模型，显式创建或恢复[ConversationSession](../../src/agent_org/harness/session.py)。只有调用 `run` 才会进入[AgentLoop](../../src/agent_org/harness/agent_loop/loop.py)，由它在本回合中交替请求模型和执行工具。恢复一份记录不会自动继续任务。
+[Host](host.md) 通过[能力管理器](../../src/agent_org/harness/capabilities/manager.py) 为同一宿主内的 Worker 提供公共工具目录，并直接创建共享调用入口 `host.tools`（[WorkerTools](../../src/agent_org/harness/worker_tools.py)）。调用方指定 Worker ID、系统指令、会话记录路径和模型，显式创建或恢复[ConversationSession](../../src/agent_org/harness/session.py)。只有调用 `run` 才会进入[AgentLoop](../../src/agent_org/harness/agent_loop/loop.py)，由它在本回合中交替请求模型和执行工具。恢复一份记录不会自动继续任务。
 
 ## 运行时、工具作用域与历史
 
-[宿主](host.md#启动顺序)登记的 [WorkerRuntime](../../src/agent_org/harness/runtime.py) 持有插件开关、Skill 激活状态、MCP 连接和沙箱绑定。它的 [ToolScope](../../src/agent_org/harness/capabilities/tools/scope.py) 管理私有定义、扩展、批次钩子、可见范围和当前步骤。参见[注册私有工具](tool-usage.md#宿主如何扩展工具目录)和[宿主直接调用](tool-adapter.md#宿主直接调用)。
+[宿主](host.md#启动顺序)登记的 [WorkerRuntime](../../src/agent_org/harness/runtime.py) 持有插件开关、Skill 激活状态、MCP 连接和沙箱绑定。它的 [ToolScope](../../src/agent_org/harness/tool_scope.py) 管理私有定义、扩展、批次钩子、可见范围和当前步骤。参见[注册私有工具](tool-usage.md#宿主如何扩展工具目录)和[宿主直接调用](tool-adapter.md#宿主直接调用)。
 
 **历史归属。** 带 Worker 的 `restore` 或首次 `run` 会向[宿主的历史路径索引](../../src/agent_org/harness/context/history.py)登记解析后的 JSONL 路径。同一 Worker 只能重复登记原路径，其他 Worker 不能认领此路径。[Host](../../src/agent_org/host/application.py) 完成该 Worker 的回收后释放登记。索引只属于这个 Host 实例，不提供跨宿主或跨进程文件锁。
 
@@ -91,7 +91,7 @@ with Host(sandbox_directory=None) as host:
 
 [Skill 正文](tool-usage.md#skill)保存在原工具消息中。恢复时须分别处理历史内容和本次运行的激活状态。
 
-`restore` 先取检查点中的 `active_skills`，再按调用号从检查点后的字符串回执补充已读 ID。没有该字段时扫描全部历史。旧调用可从 `query` 去掉首尾空格后识别，旧版仅作沙箱文档说明的回执除外。下一次 `run` 才会对照 `state.get_skill_descriptions()`，重新激活当前目录仍允许且尚未激活的项。撤权不会抹去原工具消息。请求视图会用当前系统指令和工具说明替换旧系统消息中的动态内容。若旧记录只有加载确认或压缩后缺少正文，模型需按 `name` 重读。[新旧记录、重读与撤权测试](../../tests/test_skill_delivery.py)
+`restore` 先取检查点中的 `active_skills`，再按调用号从检查点后的字符串回执补充已读 ID。没有该字段时扫描全部历史。旧调用可从 `query` 去掉首尾空格后识别，旧版仅作沙箱文档说明的回执除外。下一次 `run` 才会对照 `state.get_skill_descriptions()`，对仍允许且尚未激活的项尝试恢复。带 YAML 工具绑定的 Skill 必须显式重读成功才能开放对应工具，旧 ID 不能激活新绑定。撤权不会抹去原工具消息。请求视图会用当前系统指令和工具说明替换旧系统消息中的动态内容。若旧记录只有加载确认或压缩后缺少正文，模型需按 `name` 重读。[新旧记录、重读与撤权测试](../../tests/test_skill_delivery.py)
 
 ## 模型、上下文与诊断
 

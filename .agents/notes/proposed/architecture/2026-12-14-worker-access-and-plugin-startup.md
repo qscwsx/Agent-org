@@ -10,6 +10,8 @@ Status: proposed
 
 ## 交付范围与缺口
 
+[能力层边界与装配](../../implemented/architecture/2026-12-30-capability-boundaries.md)已实现三类可选白名单、目录插件绑定和显式读取。当前接口见[目录插件与工具绑定](../../../../documents/subsystems/skills-and-plugins.md#目录插件与工具绑定)。下列差异对应早期方案，统一拒绝反馈仍待讨论。
+
 目标架构在[Worker 白名单与模型可见范围](2026-12-21-skill-and-plugin-managers.md#worker-白名单与模型可见范围)中定义三类授权。[插件工具只随 Skill 绑定注入](2026-12-22-plugin-tools-via-skills.md)。下文由模型启动插件、逐项授权和单独设置 `CapabilityAccess` 的方案仅供追溯。
 
 - [宿主](../../../../documents/subsystems/host.md)已管理进程内的 Worker 和共享能力。[插件开关和作用域](../../../../documents/subsystems/tool-usage.md#插件开关与作用域)支持按 Worker 过滤工具。缺省的开关可启用成员，`restrict_tools()` 只收紧工具名的范围，`selection` 只影响本步。尚无默认拒绝的三张权限表或 `CapabilityAccess`。

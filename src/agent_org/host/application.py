@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from contextlib import ExitStack
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -10,6 +10,8 @@ from threading import Condition, Lock, RLock
 
 from agent_org.harness import configuration
 from agent_org.harness.capabilities import CapabilityManager
+from agent_org.harness.capabilities.domain import CapabilityDomain
+from agent_org.harness.capabilities.plugins.manager import PluginFactory
 from agent_org.harness.capabilities.tools import SkillSpec
 from agent_org.harness.worker_tools import WorkerTools
 from agent_org.harness.tool_scope import ToolScope
@@ -41,13 +43,20 @@ class Host:
         skills_directory: str | Path | None = None,
         functions: Sequence[Callable] | None = None,
         max_workers: int = configuration.PLUGIN_TOOL_WORKERS,
+        plugin_factories: Mapping[str, PluginFactory] | None = None,
     ) -> None:
         '''先建立宿主状态，再初始化共享能力、沙箱和 Router。失败时按相反顺序清理。
 
+        关键字 sandbox_directory 默认为私有状态目录，None 关闭沙箱，approval 为可选审批端。
+        skills_directory 和 functions 可选，指定旧目录或常驻函数。max_workers 为正整数，
+        默认取配置。plugin_factories 按目录插件 ID 提供受信工厂，默认不导入插件脚本。
         例如 Host(sandbox_directory=None) 用于无需本机沙箱的隔离测试。
         启动宿主不会自动创建业务任务、发起模型请求或授权任何工作区。
         '''
         self._lock = RLock()
+        if type(max_workers) is not int or max_workers < 1:
+            raise ValueError('max_workers must be a positive integer')
+        self.max_workers: int = max_workers
         self._shutdown_lock = Lock()
         self._opened: Condition = Condition(self._lock)
         self._opening: set[str] = set()
@@ -60,8 +69,8 @@ class Host:
         with ExitStack() as rollback:
             self.tools: WorkerTools = WorkerTools(self.owns_scope)
             self.capabilities: CapabilityManager = CapabilityManager(
-                skills_directory,
-                max_workers=max_workers,
+                CapabilityDomain(), skills_directory,
+                plugin_factories=plugin_factories,
                 functions=functions,
             )
             rollback.callback(self.capabilities.close)
@@ -106,12 +115,19 @@ class Host:
         *,
         skills: Sequence[SkillSpec] = (),
         plugins: Mapping[str, bool] | None = None,
+        allowed_skills: Collection[str] | None = None,
+        allowed_plugins: Collection[str] | None = None,
+        allowed_builtins: Collection[str] | None = None,
         binding: SessionBinding | None = None,
         runtime_services: object | None = None,
         sandbox_skill_tools: Mapping[str, Sequence[Callable]] | None = None,
     ) -> WorkerRuntime:
         '''按需创建并登记独立的 Worker 运行状态，完成初始化后才允许工具调用。
 
+        worker_id 必填且不能重用活动身份。关键字 skills 默认空，plugins 可选，设置初始开关。
+        allowed_skills、allowed_plugins、allowed_builtins 分别限制独立技能 ID、插件 ID 和内置
+        工具名。默认 None 沿用可用目录，空集合禁止整类，开关不能放宽上限。binding 默认为空，
+        runtime_services 和 sandbox_skill_tools 可选，为显式目录提供私有服务与配套工具。
         例如 host.open_worker('报价', skills=[guide], binding=quote_binding) 只为报价
         注册流程并绑定指定工作区。装配失败时撤销本次创建的资源，允许复用该身份。
         '''
@@ -131,10 +147,13 @@ class Host:
                 state = WorkerRuntime(
                     worker_id,
                     self.capabilities,
-                    self.tools,
+                    self.tools, self.max_workers,
                     self._claim_history,
                     skills=skills,
                     plugins=plugins,
+                    allowed_skills=allowed_skills,
+                    allowed_plugins=allowed_plugins,
+                    allowed_builtins=allowed_builtins,
                     runtime_services=runtime_services,
                     sandbox_skill_tools=sandbox_skill_tools,
                 )

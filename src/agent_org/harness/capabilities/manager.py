@@ -1,63 +1,131 @@
-'''为应用宿主装配共享能力目录和 Worker 工具入口，按需接入已有 Worker 的 MCP 服务。'''
-
-from __future__ import annotations
-
-from collections.abc import Callable, Sequence
+'''协调能力组件的装配顺序、数据交接、回滚与释放。'''
+from collections.abc import Callable, Mapping, Sequence
+from contextlib import ExitStack
 from pathlib import Path
-from typing import TYPE_CHECKING
 
-from .. import configuration
-from .tools.builtin import register_builtins
-from .tools.loading import ToolCatalog
-
-if TYPE_CHECKING:
-    from ..runtime import WorkerRuntime
-    from .mcp.client import MCPServices
-    from ..worker_tools import WorkerTools
-    from .tools.scope import ToolScope
+from .domain import CapabilityDomain
+from .plugins.legacy import load_local
+from .plugins.loader import directory_source, legacy_entries
+from .plugins.manager import PluginFactory, PluginManager, describe_plugin
+from .plugins.packages import Package, packages
+from .skills.manager import SkillManager
+from .sources import DirectoryEntry
+from .tools import loading
+from .tools.builtin import builtin_definitions
+from .tools.contracts import ToolSpec, check_tool_fields, tool_spec
+from .tools.plugins import ToolPluginContext, ToolPluginManifest
+from .tools.registry import ToolRegistry
 
 
 class CapabilityManager:
-    '''宿主共享的能力入口。例如 manager = CapabilityManager(host.owns_scope)，
-    manager.tools.snapshot(state=quote) 取得已注册 Worker 的快照。'''
+    '''协调一个 domain 的公共目录，失败时逆序回收。每个域只能创建一次。
+
+    skills_directory 默认 None，扫描包内目录。可选关键字 functions 替换默认常驻来源。
+    plugin_factories 仅为默认目录提供显式受信的工厂，默认不导入插件实现。
+    例如 cm = CapabilityManager(CapabilityDomain())，使用完毕后调用 cm.close()。
+    '''
 
     def __init__(
         self,
-        owns_scope: Callable[[ToolScope], bool],
+        domain: CapabilityDomain,
         skills_directory: str | Path | None = None,
         *,
-        max_workers: int = configuration.PLUGIN_TOOL_WORKERS,
         functions: Sequence[Callable] | None = None,
+        plugin_factories: Mapping[str, PluginFactory] | None = None,
     ) -> None:
-        '''从包内清单和宿主给定的可信来源建立公共目录，失败时撤销已完成的注册。
-
-        示例：CapabilityManager(host.owns_scope, functions=[echo]) 使用显式常驻函数。
-        '''
-        # 仅宿主创建管理器时加载 Worker 入口，读取协议和工具契约无需初始化运行时。
-        from ..worker_tools import WorkerTools
-
-        if type(max_workers) is not int or max_workers < 1:
-            raise ValueError('max_workers must be a positive integer')
-        self.max_workers: int = max_workers
-        self.tools: WorkerTools = WorkerTools(owns_scope)
-        self.catalog: ToolCatalog = ToolCatalog(skills_directory, functions)
+        domain.claim('capabilities')
+        self.domain: CapabilityDomain = domain
+        self.skills: SkillManager = SkillManager(domain)
+        self.plugins: PluginManager = PluginManager(domain)
+        self.registry: ToolRegistry = ToolRegistry(domain)
+        self._resources: ExitStack = ExitStack()
+        self._packages: dict[str, ExitStack] = {}
+        self.session_plugins: list[DirectoryEntry] = []
+        self.builtin_names: frozenset[str]
+        self._resources.callback(self.registry.release)
+        self._resources.callback(self.skills.close)
         try:
-            # 显式函数或旧目录替换常驻项，沙箱定义始终从包内清单取得。
-            register_builtins(
-                self.catalog,
-                include_common=skills_directory is None and functions is None,
-            )
+            self._discover(skills_directory, functions, plugin_factories)
         except BaseException:
-            self.catalog.close()
+            self.close()
             raise
 
-    def open_mcp(self, state: WorkerRuntime) -> MCPServices:
-        '''为指定 Worker 创建 MCP 客户端。例如 open_mcp(state).configure(selection)。'''
-        from .mcp.client import MCPServices
+    def _discover(
+        self,
+        skills_directory: str | Path | None,
+        functions: Sequence[Callable] | None,
+        plugin_factories: Mapping[str, PluginFactory] | None,
+    ) -> None:
+        directory = directory_source(skills_directory)
+        default = functions is None and directory is None
+        if functions is not None:
+            self._publish(self._resources, tuple(tool_spec(value) for value in functions))
+        elif directory is not None:
+            self._legacy(directory)
+        builtins = tuple(builtin_definitions(include_common=default))
+        self.builtin_names = frozenset(spec.name for _, spec in builtins)
+        for manifest, spec in builtins:
+            self._register(manifest, (spec,))
+        if default:
+            root = loading.CAPABILITIES_ROOT
+            self.skills.index(root / 'skills')
+            for package in packages(root / 'plugins'):
+                factory = self.plugins.factory_for(package, plugin_factories)
+                self._mount(package, factory)
+        self.plugins.verify_sources(plugin_factories)
 
-        # MCPServices 核对运行域，并将连接清理登记到所属 Worker。
-        return MCPServices(self.tools, state=state)
+    def _publish(self, owner: ExitStack, tools: tuple[ToolSpec, ...]) -> None:
+        check_tool_fields([spec.function for spec in tools])
+        owner.callback(self.registry.register(tools))
+
+    def _register(
+        self, manifest: ToolPluginManifest, tools: tuple[ToolSpec, ...],
+        skills: tuple[str, ...] = (),
+    ) -> None:
+        record = describe_plugin(manifest, tools, (), None, skills)
+        self._resources.callback(self.plugins.register(record))
+        self._publish(self._resources, tools)
+
+    def _legacy(self, directory: Path) -> None:
+        for common, entry in legacy_entries(directory):
+            if not common:
+                self._resources.callback(self.skills.register((entry,)))
+                if entry.manifest is not None:
+                    self._register(entry.manifest, (), (entry.id,))
+                continue
+            offer = load_local(entry, shared=True)
+            if offer is None:
+                self.session_plugins.append(entry)
+            else:
+                self._resources.callback(offer.release)
+                if entry.manifest is not None:
+                    self._register(entry.manifest, offer.specs)
+
+    def _mount(self, package: Package, factory: PluginFactory | None) -> None:
+        identifier = package.manifest.id
+        with ExitStack() as rollback:
+            context = ToolPluginContext({})
+            rollback.callback(context.close)
+            ids = self.skills.index(package.root, identifier)
+            rollback.callback(self.skills.revoke, ids)
+            record, specs = self.plugins.prepare(package, ids, factory, context)
+            rollback.callback(self.plugins.register(record))
+            self._publish(rollback, specs)
+            resources = rollback.pop_all()
+            self._packages[identifier] = resources
+            self._resources.callback(resources.close)
+
+    def unload_plugin(self, identifier: str) -> None:
+        '''撤销 identifier 的公共成员再释放资源。在途或停用被拒时可重试。
+
+        例如 unload_plugin('office') 成功后，同域的所有查询均不再返回该插件。
+        '''
+        with self.domain.lock:
+            self.plugins.check_unload(identifier, set(self.domain.inflight))
+            self._packages.pop(identifier).close()
 
     def close(self) -> None:
-        '''宿主收回所有 Worker 后释放公共定义。例如 manager.close()。'''
-        self.catalog.close()
+        '''所有私有作用域结束后调用。例如 cm.close() 逆序回收目录与资源。'''
+        self._resources.close()
+        self._packages.clear()
+        self.session_plugins.clear()

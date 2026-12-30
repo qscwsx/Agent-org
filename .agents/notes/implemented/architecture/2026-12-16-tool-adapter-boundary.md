@@ -21,7 +21,7 @@ Status: implemented
 
 采用 DSH 按定义和注册身份逐项复核的做法。参照 `deepseek-ai/deepseek-harness` 的 [fcc0ad4](https://github.com/deepseek-ai/deepseek-harness/blob/fcc0ad462172522aaf5c93a7b2e01f6b9f0b0159/packages/core/tools/src/index.ts#L264-L297)，同名重挂即使复用函数也不接管旧请求。整份快照失效会误拒无关工具，只按最新名称派发又可能调用替换后的实现。
 
-[作用域](../../../../src/agent_org/harness/capabilities/tools/scope.py)已逐项复核登记对象、函数和依赖，回合和步骤仍独立核对。[目录回归](../../../../tests/test_tool_scope.py)覆盖重挂和间接依赖，[MCP 回归](../../../../tests/test_mcp_client.py)覆盖保留勾选项的旧调用。
+[作用域](../../../../src/agent_org/harness/tool_scope.py)已逐项复核登记对象、函数和依赖，回合和步骤仍独立核对。[目录回归](../../../../tests/test_tool_scope.py)覆盖重挂和间接依赖，[MCP 回归](../../../../tests/test_mcp_client.py)覆盖保留勾选项的旧调用。
 
 ## 影响
 

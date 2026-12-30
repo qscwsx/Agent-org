@@ -1,6 +1,6 @@
 # Skill 与插件目录
 
-目录以 [src/agent_org/harness/capabilities/](../../src/agent_org/harness/capabilities/) 为基准。独立 Skill 放在 `skills/`，插件及其 Skill 和工具放在 `plugins/`，内置工具放在 `tools/builtin/`。宿主默认扫描前两个目录中的文档和清单，不会自动导入插件工具。
+目录以 [src/agent_org/harness/capabilities/](../../src/agent_org/harness/capabilities/) 为基准。独立 Skill 放在 `skills/`，插件及其 Skill 和工具放在 `plugins/`，内置工具放在 `tools/builtin/`。宿主默认扫描前两个目录中的文档和清单。只有宿主显式提供的工厂才能贡献目录插件工具。
 
 ## 目录结构
 
@@ -19,14 +19,14 @@ Agent-org/
     │       │   ├── <技能名>/
     │       │   │   └── SKILL.md
     │       │   ├── loader.py                # 发现技能文件和名称
-    │       │   └── manager.py               # Worker 的 Skill 读取与激活
+    │       │   └── manager.py               # 公共 Skill 索引与读取
     │       ├── plugins/
     │       │   ├── <插件 ID>/
-    │       │   │   ├── plugin.json
+    │       │   │   ├── plugin.yaml 或 plugin.json
     │       │   │   ├── skills/<技能名>/SKILL.md
     │       │   │   └── tools/               # 工具存放约定，不自动装配
     │       │   ├── loader.py                # 路径校验和旧版插件清单解析
-    │       │   └── manager.py               # 工具装配和 Worker 插件开关
+    │       │   └── manager.py               # 公共插件登记和绑定校验
     │       └── tools/
     │           ├── builtin/
     │           │   ├── manifest.json        # 内置工具清单
@@ -46,7 +46,7 @@ Agent-org/
     │           │       ├── cancel_job.py
     │           │       └── list_jobs.py
     │           ├── adapter.py               # 工具调用入口
-    │           ├── loading.py               # 默认目录扫描和旧版目录装配
+    │           ├── loading.py               # 包内能力目录位置
     │           └── ...
     └── sandbox/                             # Windows 沙箱底层实现
 ```
@@ -84,7 +84,7 @@ description: 审查代码变更时核对行为差异、风险和回归测试。
 
 ```text
 office/
-├── plugin.json
+├── plugin.yaml 或 plugin.json
 ├── skills/
 │   ├── excel-analysis/
 │   │   ├── SKILL.md
@@ -99,7 +99,7 @@ office/
     └── word.py
 ```
 
-在插件根目录创建 `plugin.json`，按需添加同级的 `skills/` 和 `tools/`。清单的 `id`、`name` 和 `description` 均为非空字符串，[`description` 最多 80 个字符](../../src/agent_org/harness/plugin_metadata.py)。以下是 `office/plugin.json` 的最小示例。
+文档型插件可以在根目录创建 `plugin.json`，按需添加同级的 `skills/` 和 `tools/`。清单的 `id`、`name` 和 `description` 均为非空字符串，[`description` 最多 80 个字符](../../src/agent_org/harness/plugin_metadata.py)。以下是 `office/plugin.json` 的最小示例。
 
 ```json
 {
@@ -119,11 +119,34 @@ office/
 
 ## 加载方式
 
+### 目录插件与工具绑定
+
+在插件根目录使用 `plugin.yaml` 声明绑定。下例要求目录包含 `excel-analysis` 和 `word-writing` 两份技能。一个目录同时存在两种清单时拒绝启动。
+
+```yaml
+id: office
+name: Office
+description: 表格与文档处理
+skills:
+  excel-analysis:
+    tools: [read_excel, write_excel]
+  word-writing:
+    tools: []
+```
+
+宿主在启动时用 `Host(plugin_factories={'office': create})` 显式传入可信工厂。`create(context)` 接收 [ToolPluginContext](../../src/agent_org/harness/capabilities/tools/plugins.py)，返回 `ToolContribution(tools=(read_excel, write_excel))`。资源通过 `context.own(...)` 登记。目录插件的 Skill 来自文件，工厂只提供工具、资源和可选的 `before_disable` 检查。工具定义只登记一次，可供多份 Skill 引用。绑定引用未知 Skill、其他插件或缺少实现的工具、清单重名、工具重名时，启动失败并按逆序释放资源。
+
+`host.open_worker()` 的 `allowed_skills`、`allowed_plugins` 和 `allowed_builtins` 分别接受独立 Skill 的完整 ID、插件 ID 和内置工具名集合。省略或传入 `None` 沿用目录范围，空集合禁止该类。插件开关只能在上限内生效。允许一个目录插件后，该插件的所有技能都可读。只读业务仍需后端禁止写操作。
+
+`state.plugin_details()` 只提供获准目录插件的简介、成员和绑定。模型只能用 `skill(name)` 选择技能。成功读取后，下次请求可包含所有有效绑定的工具并集，宿主还能按步筛选。未声明绑定、工具列表为空或仅在正文中提到工具都不会增加可调用工具。首次失败不开放工具，重读失败保留上次成功状态。禁用后再启用、重新打开会话或恢复历史时，带绑定的技能须重新读取。
+
+`host.capabilities.unload_plugin('office')` 卸载公共目录插件。在途调用或停用检查拒绝时保留登记与资源，调用方可重试。成功时所有 Worker 的旧快照均失去该插件的调用资格。再次装配目录插件需要重启宿主。[隔离用例](../../tests/test_capability_packages.py)覆盖跨会话隔离、装配失败、历史恢复和撤销。
+
 ### 默认扫描与按名读取
 
-1. 创建默认宿主时，[`ToolCatalog`](../../src/agent_org/harness/capabilities/tools/loading.py) 扫描 `skills/*/SKILL.md` 和 `plugins/*/plugin.json`，再扫描每个清单所在目录下的 `skills/*/SKILL.md`。每个 `*` 只匹配一级子目录。扫描只登记插件元数据和技能索引，不执行脚本，也不按旧版清单字段导入 Python 工具。
+1. 创建默认宿主时，[能力管理器](../../src/agent_org/harness/capabilities/manager.py) 协调扫描 `skills/*/SKILL.md` 及插件下的 [YAML 或 JSON 清单](../../src/agent_org/harness/capabilities/plugins/packages.py)，再扫描每个清单所在目录下的 `skills/*/SKILL.md`。每个 `*` 只匹配一级子目录。扫描只登记插件元数据和技能索引，不执行脚本，也不按旧版清单字段导入 Python 工具。
 2. 完整技能名必须唯一。独立的 `quote` 和插件的 `office/quote` 可以并存，两个独立技能都声明 `quote` 会导致宿主初始化失败。新增条目或修改名称、简介后需重启宿主。
-3. [`SkillManager`](../../src/agent_org/harness/capabilities/skills/manager.py) 根据所属插件、配套工具开关和服务绑定筛选目录。文件型 Skill 每次按名读取时从磁盘加载正文。[模型调用与返回格式](tool-usage.md#skill)说明资源定位和精确名称要求。
+3. [会话技能状态](../../src/agent_org/harness/worker_skills.py)根据所属插件、配套工具开关和服务绑定筛选目录。共享 [SkillManager](../../src/agent_org/harness/capabilities/skills/manager.py) 每次按名读取文件型 Skill 时从磁盘加载正文。[模型调用与返回格式](tool-usage.md#skill)说明资源定位和精确名称要求。
 
 ### 配套工具与激活
 
@@ -140,6 +163,6 @@ office/
 
 ### 显式插件工厂
 
-[`ToolPluginRegistry.discover()`](../../src/agent_org/harness/capabilities/tools/plugins.py) 可从 `agent_org.tools` 入口点发现工厂。`ToolPluginSession.mount()` 通过上下文向工厂提供声明的服务。[插件登记](../../src/agent_org/harness/capabilities/plugins/manager.py)核对插件 ID、常驻工具、按需工具和 Skill 的归属，拒绝重复 ID 和成员冲突。`attach()` 将插件装配到指定 Worker，试算失败时撤销新增内容。调用返回的 `detach` 可解除本次装配。工厂会话由持有方负责关闭，按逆序撤销装配并释放上下文资源。
+[`ToolPluginRegistry.discover()`](../../src/agent_org/harness/capabilities/tools/plugins.py) 可从 `agent_org.tools` 入口点发现工厂。[`ToolPluginSession.mount()`](../../src/agent_org/harness/plugin_session.py) 通过上下文向工厂提供声明的服务。[插件登记](../../src/agent_org/harness/capabilities/plugins/manager.py)核对插件 ID、常驻工具、按需工具和 Skill 的归属，拒绝重复 ID 和成员冲突。`attach()` 将插件装配到指定 Worker，试算失败时撤销新增内容。调用返回的 `detach` 可解除本次装配。工厂会话由持有方负责关闭，按逆序撤销装配并释放上下文资源。
 
 宿主如何配置可见范围见[插件开关与作用域](tool-usage.md#插件开关与作用域)。默认目录扫描不提供模型侧的 `plugin` 启动工具。

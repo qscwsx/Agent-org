@@ -1,4 +1,5 @@
 '''将 MCP 目录变化发布到指定运行时，管理连接、取消和回收。'''
+
 from __future__ import annotations
 
 import asyncio
@@ -14,7 +15,11 @@ from . import configuration
 from .worker_tools import WorkerTools
 from .runtime import WorkerRuntime
 from .capabilities.mcp.client import (
-    ServiceSelection, ServiceStatus, diagnostic, open_session, read_catalog,
+    ServiceSelection,
+    ServiceStatus,
+    diagnostic,
+    open_session,
+    read_catalog,
 )
 from .capabilities.mcp import unknown_result
 from .capabilities.mcp.remote_tools import RemoteTool, remote_spec
@@ -25,7 +30,10 @@ class _Binding:
     '''一个会话内某个服务的连接及已发布定义。示例：binding.apply(catalog) 更新选择。'''
 
     def __init__(
-        self, worker: WorkerRuntime, portal: BlockingPortal, config: ServiceSelection,
+        self,
+        worker: WorkerRuntime,
+        portal: BlockingPortal,
+        config: ServiceSelection,
     ) -> None:
         '''在宿主后台事件循环中构造。例如 _Binding(worker, portal, config)。'''
         self.worker: WorkerRuntime = worker
@@ -46,8 +54,11 @@ class _Binding:
         if self.session is not None and self.ready.done():
             state = "connected"
         return ServiceStatus(
-            id=self.config.id, state=state, selected=self.config.tools,
-            catalog=self.catalog, error=self.error,
+            id=self.config.id,
+            state=state,
+            selected=self.config.tools,
+            catalog=self.catalog,
+            error=self.error,
         ).model_copy(deep=True)
 
     def apply(self, catalog: tuple[RemoteTool, ...]) -> None:
@@ -55,7 +66,8 @@ class _Binding:
         # 同一目录只修改勾选时，保住未变工具的身份，使在途快照继续有效。
         existing = {spec.name: spec for spec in self.specs} if catalog is self.catalog else {}
         specs = tuple(
-            existing.get(tool.public_name) or remote_spec(tool, self.invoke) for tool in catalog
+            existing.get(tool.public_name) or remote_spec(tool, self.invoke)
+            for tool in catalog
             if tool.name in self.config.tools and tool.issue is None
         )
         if specs != self.specs:
@@ -81,8 +93,12 @@ class _Binding:
             or not any(current is tool for current in self.catalog)
         ):
             return {
-                "success": False, "status": "not_started",
-                "error": {"code": "MCP_TOOL_UNAVAILABLE", "message": "工具未获本次准入，请求未发出。"},
+                "success": False,
+                "status": "not_started",
+                "error": {
+                    "code": "MCP_TOOL_UNAVAILABLE",
+                    "message": "工具未获本次准入，请求未发出。",
+                },
             }
         request = asyncio.create_task(self.session.call_tool(tool.name, args))
         self.pending.add(request)
@@ -103,14 +119,20 @@ class _Binding:
         except Exception as error:
             self.error = diagnostic("call_tool", error)
             await self.stop()
-            reason = "等待远端回执超时。" if isinstance(error, TimeoutError) else "MCP 调用异常中断。"
-            return {**unknown_result("MCP_CALL_UNCONFIRMED", reason), "reason": type(error).__name__}
+            reason = (
+                "等待远端回执超时。" if isinstance(error, TimeoutError) else "MCP 调用异常中断。"
+            )
+            return {
+                **unknown_result("MCP_CALL_UNCONFIRMED", reason),
+                "reason": type(error).__name__,
+            }
         finally:
             self.pending.discard(request)
         if any(block.type != "text" for block in result.content):
             return {"success": False, "error": {"code": "MCP_CONTENT_UNSUPPORTED"}}
         return {
-            "success": not result.isError, "isError": result.isError,
+            "success": not result.isError,
+            "isError": result.isError,
             "content": [{"type": "text", "text": block.text} for block in result.content],
             "structuredContent": result.structuredContent,
         }
@@ -153,7 +175,11 @@ class _Binding:
 
 
 class MCPServices:
-    '''宿主会话的出站服务管理入口。示例：services = MCPServices(adapter, state=state)，再调用 services.configure(saved)。'''
+    '''宿主出站服务入口。adapter 负责核对关键字 state 所指定的会话。
+
+    例如 services = MCPServices(adapter, state=state)，再调用 services.configure(saved)。
+    关闭会话时自动回收连接和线程。
+    '''
 
     def __init__(self, adapter: WorkerTools, *, state: WorkerRuntime) -> None:
         '''创建专用事件循环并登记会话清理。示例：MCPServices(adapter, state=state)。'''
@@ -212,6 +238,7 @@ class MCPServices:
 
     def interrupt(self) -> None:
         '''请求中断在途调用，连接仍可供下一回合使用。示例：services.interrupt()。'''
+
         def cancel() -> None:
             '''在 SDK 所属线程取消请求。示例：由事件循环调度 cancel()。'''
             for binding in self._bindings.values():

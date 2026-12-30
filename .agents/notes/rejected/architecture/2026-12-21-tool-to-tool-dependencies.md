@@ -14,10 +14,10 @@ Status: rejected — 工具检索和分步调用可以通过上层选择完成�
 
 ## 检索如何工作
 
-[工具发现](../../implemented/architecture/2026-12-16-tool-adapter-boundary.md#已确定的工具发现规则)提供当前范围内已注册、已启用的目录。[模型循环](../../../../src/agent_org/harness/agent_loop/loop.py)每步取得调用方的选择，再由[工具作用域](../../../../src/agent_org/harness/capabilities/tools/scope.py)按当前目录生成快照。调用方可以在请求前匹配名称和描述，直接选出报价查询工具。也可以先向模型提供搜索工具，记录命中项，下一步只发布报价查询工具。搜索结果不授予调用权限。
+[工具发现](../../implemented/architecture/2026-12-16-tool-adapter-boundary.md#已确定的工具发现规则)提供当前范围内已注册、已启用的目录。[模型循环](../../../../src/agent_org/harness/agent_loop/loop.py)每步取得调用方的选择，再由[工具作用域](../../../../src/agent_org/harness/tool_scope.py)按当前目录生成快照。调用方可以在请求前匹配名称和描述，直接选出报价查询工具。也可以先向模型提供搜索工具，记录命中项，下一步只发布报价查询工具。搜索结果不授予调用权限。
 
 ## 现状与验证
 
-现有[快照检查](../../../../src/agent_org/harness/capabilities/tools/snapshot.py)和[执行前复核](../../../../src/agent_org/harness/capabilities/tools/scope.py)仍处理已有依赖声明。本次决定约束后续开发，不删除兼容字段或改变旧配置的行为。
+现有[快照检查](../../../../src/agent_org/harness/capabilities/tools/snapshot.py)和[执行前复核](../../../../src/agent_org/harness/tool_scope.py)仍处理已有依赖声明。本次决定约束后续开发，不删除兼容字段或改变旧配置的行为。
 
 在 `ad650da` 上用[模拟模型](../../../../tests/test_skill_delivery.py)和临时会话做了两组隔离回放。宿主按描述匹配时，目录中没有搜索工具，报价查询成功。分步方式先只发布搜索工具，再只发布报价查询工具，同样按原调用号返回结果。两组中停用报价工具后，旧选择均无法重新发布它。验证使用临时的关键词匹配逻辑，只证明现有接口可以实现这两种流程。

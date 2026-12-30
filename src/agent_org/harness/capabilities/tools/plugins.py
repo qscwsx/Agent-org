@@ -3,25 +3,19 @@
 工作空间和模型只选择已注册标识与 JSON 配置；工厂同步运行，异步操作由插件服务拥有。
 '''
 from collections.abc import Callable, Mapping
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field
 from importlib.metadata import entry_points
 import inspect
 import json
 import re
-from threading import Event, RLock
+from threading import Event
 from types import MappingProxyType
-from typing import TYPE_CHECKING
-
-if TYPE_CHECKING:
-    from ...worker_tools import WorkerTools
-    from ...runtime import WorkerRuntime
-
 from jsonschema import Draft7Validator
 
 from ...plugin_metadata import validate_plugin_metadata
-from .contracts import SkillSpec, ToolInfo, ToolSpec, tool_spec
+from .contracts import SkillSpec, ToolInfo, ToolSpec
 
 API_VERSION = 1
 
@@ -117,7 +111,7 @@ class ToolPluginRegistry:
 
     def __init__(self) -> None:
         '''建立空目录；示例：registry = ToolPluginRegistry()。'''
-        self._plugins: dict[str, ToolPluginRegistration] = {}
+        self._registrations: dict[str, ToolPluginRegistration] = {}
 
     def register(self, plugin: ToolPluginRegistration) -> None:
         '''校验元数据与配置协议后登记；示例：registry.register(registration)。'''
@@ -126,7 +120,7 @@ class ToolPluginRegistry:
             manifest.api_version != API_VERSION
             or not re.fullmatch(r'[a-z][a-z0-9_.-]{0,95}', manifest.id)
             or not manifest.version
-            or manifest.id in self._plugins
+            or manifest.id in self._registrations
             or not callable(plugin.create)
             or inspect.iscoroutinefunction(plugin.create)
             or len(set(manifest.requires)) != len(manifest.requires)
@@ -138,7 +132,9 @@ class ToolPluginRegistry:
         declared = [tool.id for tool in manifest.tools if isinstance(tool, ToolInfo)]
         if len(declared) != len(manifest.tools) or len(set(declared)) != len(declared):
             raise ValueError('INVALID_TOOL_CATALOG')
-        existing = {tool.id for item in self._plugins.values() for tool in item.manifest.tools}
+        existing = {
+            tool.id for item in self._registrations.values() for tool in item.manifest.tools
+        }
         if existing.intersection(declared):
             raise ValueError('DUPLICATE_TOOL_CATALOG_NAME')
         if (
@@ -148,7 +144,7 @@ class ToolPluginRegistry:
         ):
             raise ValueError('INVALID_SKILL_CATALOG')
         Draft7Validator.check_schema(plugin.config_schema)
-        self._plugins[manifest.id] = plugin
+        self._registrations[manifest.id] = plugin
 
     def discover(self):
         for entry in entry_points(group='agent_org.tools'):
@@ -156,7 +152,7 @@ class ToolPluginRegistry:
 
     def catalog(self):
         return [{**asdict(plugin.manifest), 'config_schema': deepcopy(plugin.config_schema)}
-                for plugin in self._plugins.values()]
+                for plugin in self._registrations.values()]
 
     def resolve(self, selections, services):
         """Validate the complete composition before a factory acquires resources."""
@@ -166,7 +162,7 @@ class ToolPluginRegistry:
             if identifier in seen:
                 raise ValueError('DUPLICATE_TOOL_PLUGIN: ' + identifier)
             seen.add(identifier)
-            plugin = self._plugins.get(identifier)
+            plugin = self._registrations.get(identifier)
             if plugin is None:
                 raise ValueError('UNKNOWN_TOOL_PLUGIN: ' + identifier)
             if selection.get('version') not in (None, plugin.manifest.version):
@@ -181,206 +177,3 @@ class ToolPluginRegistry:
                 raise ValueError('INVALID_TOOL_PLUGIN_CONFIG: ' + identifier)
             resolved.append((plugin, {'id': identifier, 'version': plugin.manifest.version, 'config': config}))
         return resolved
-
-
-@dataclass
-class _Mounted:
-    context: ToolPluginContext
-    contribution: ToolContribution
-    selection: dict
-    manifest: ToolPluginManifest
-
-
-class ToolPluginSession:
-    """One conversation's plugins; adapters borrow their contributed functions.
-
-    Start/close are host lifecycle operations and must occur outside tool
-    dispatch. The host drains calls before close. request_cancel is the prompt
-    nonblocking signal while calls are in flight.
-    """
-    def __init__(self, registry):
-        self.registry = registry
-        self._mounted = {}
-        self._lock = RLock()
-        self._closing = RLock()
-        self._cleanup_error = None
-        self._attachments = {}
-
-    def state(self, identifier):
-        with self._lock:
-            mounted = self._mounted.get(identifier)
-            return mounted.contribution.state if mounted else None
-
-    @contextmanager
-    def mount(self, selections, services):
-        """Retain resources across adapters; roll back new mounts on setup failure."""
-        if self._cleanup_error is not None:
-            raise RuntimeError('TOOL_PLUGIN_CLEANUP_UNCONFIRMED') from self._cleanup_error
-        resolved = self.registry.resolve(selections, services)
-        selected = {row['id'] for _, row in resolved}
-        if set(self._mounted) - selected:
-            raise ValueError('TOOL_PLUGIN_COMPOSITION_CHANGED')
-        created = []
-        try:
-            for plugin, selection in resolved:
-                identifier = plugin.manifest.id
-                existing = self._mounted.get(identifier)
-                if existing:
-                    if existing.selection != selection:
-                        raise ValueError('TOOL_PLUGIN_COMPOSITION_CHANGED: ' + identifier)
-                    continue
-                context = ToolPluginContext({key: services[key] for key in plugin.manifest.requires})
-                try:
-                    contribution = plugin.create(context, deepcopy(selection['config']))
-                    if not isinstance(contribution, ToolContribution):
-                        raise TypeError('INVALID_TOOL_PLUGIN_CONTRIBUTION: ' + identifier)
-                    # Normalize and validate before publication, including lazy tools.
-                    contribution = ToolContribution(
-                        tuple(tool_spec(tool, plugin_id=identifier) for tool in contribution.tools),
-                        MappingProxyType({key: tuple(tool_spec(tool, plugin_id=identifier) for tool in values)
-                                          for key, values in contribution.skill_tools.items()}), contribution.state,
-                        tuple(SkillSpec(skill.id, skill.description, skill.content,
-                                        tuple(tool_spec(tool, plugin_id=identifier) for tool in skill.tools))
-                              for skill in contribution.skills), contribution.before_disable)
-                    actual = {spec.name for spec in (
-                        *contribution.tools,
-                        *(spec for values in contribution.skill_tools.values() for spec in values),
-                        *(spec for skill in contribution.skills for spec in skill.tools),
-                    )}
-                    if plugin.manifest.tools and actual != {tool.id for tool in plugin.manifest.tools}:
-                        raise ValueError('TOOL_CATALOG_MISMATCH: ' + identifier)
-                    actual_skills = {*contribution.skill_tools, *(skill.id for skill in contribution.skills)}
-                    if plugin.manifest.skills and actual_skills != set(plugin.manifest.skills):
-                        raise ValueError('SKILL_CATALOG_MISMATCH: ' + identifier)
-                except BaseException as startup_error:
-                    try:
-                        context.close()
-                    except Exception as cleanup_error:
-                        self._cleanup_error = cleanup_error
-                        raise BaseExceptionGroup('TOOL_PLUGIN_SETUP_AND_CLEANUP_FAILED', [startup_error, cleanup_error])
-                    raise
-                with self._lock:
-                    self._mounted[identifier] = _Mounted(context, contribution, selection, plugin.manifest)
-                created.append(identifier)
-            # Check duplicates across eager/lazy contributions before creating an adapter.
-            names, skills = set(), set()
-            for mounted in self._mounted.values():
-                contribution = mounted.contribution
-                for skill_id in (*contribution.skill_tools, *(skill.id for skill in contribution.skills)):
-                    if skill_id in skills:
-                        raise ValueError('DUPLICATE_TOOL_PLUGIN_SKILL: ' + skill_id)
-                    skills.add(skill_id)
-                for spec in (*contribution.tools, *(spec for values in contribution.skill_tools.values() for spec in values),
-                             *(spec for skill in contribution.skills for spec in skill.tools)):
-                    if spec.name in names:
-                        raise ValueError('Duplicate tool name: ' + spec.name)
-                    names.add(spec.name)
-            # The host has drained the previous adapter before resuming. Do not
-            # clear cancellation until the entire composition has been checked.
-            for mounted in self._mounted.values():
-                mounted.context.cancel.clear()
-            yield self
-        except BaseException as startup_error:
-            try:
-                self._close_ids(created)
-            except Exception as cleanup_error:
-                raise BaseExceptionGroup('TOOL_PLUGIN_SETUP_AND_CLEANUP_FAILED', [startup_error, cleanup_error])
-            raise
-
-    def skill_tools(self):
-        return {key: specs for mounted in self._mounted.values()
-                for key, specs in mounted.contribution.skill_tools.items()}
-
-    def attach(
-        self, adapter: "WorkerTools", *, state: "WorkerRuntime",
-    ) -> Callable[[], None]:
-        '''按适配器增量装配，失败只撤销新内容；示例：新插件启用后再次 attach(adapter, state=state)。'''
-        worker = adapter.worker_state(state)
-        key = worker
-        existing = self._attachments.get(key, {})
-        handles = {}
-        with ExitStack() as stack:
-            for identifier, mounted in self._mounted.items():
-                if identifier in existing:
-                    continue
-                contribution = mounted.contribution
-                with ExitStack() as owned:
-                    worker.bind_skill_tools(contribution.skill_tools)
-                    owned.callback(worker.release_skill_tools, contribution.skill_tools)
-                    owned.callback(worker.register_skills(contribution.skills))
-                    owned.callback(worker.register_plugin(
-                        mounted.manifest, contribution.tools,
-                        before_disable=contribution.before_disable,
-                        lazy_tools=tuple(spec for values in contribution.skill_tools.values() for spec in values)
-                                   + tuple(spec for skill in contribution.skills for spec in skill.tools),
-                        skill_ids=(*contribution.skill_tools, *(skill.id for skill in contribution.skills)),
-                    ))
-                    handles[identifier] = owned.pop_all().close
-                    stack.callback(handles[identifier])
-            # 全部插件到位后核对说明与依赖，失败时撤销整次装配。
-            worker.validate_catalog()
-            with self._lock:
-                self._attachments[key] = {**existing, **handles}
-            def detach():
-                with self._lock:
-                    remaining = self._attachments.pop(key, {})
-                with ExitStack() as cleanup:
-                    for remove in remaining.values():
-                        cleanup.callback(remove)
-            if not existing:
-                stack.callback(lambda: self._attachments.pop(key, None))
-                worker.add_cleanup(detach)
-            stack.pop_all()
-            return detach
-
-    def request_cancel(self):
-        with self._lock:
-            contexts = [item.context for item in self._mounted.values()]
-        errors = []
-        for context in contexts:
-            try:
-                context.request_cancel()
-            except Exception as error:
-                errors.append(error)
-        if errors:
-            raise ExceptionGroup('TOOL_PLUGIN_CANCEL_FAILED', errors)
-
-    def close_transient(self):
-        self._close_ids([key for key, item in self._mounted.items() if item.manifest.restart_on_stop])
-
-    def close(self):
-        self._close_ids(list(self._mounted))
-
-    def _close_ids(self, identifiers):
-        with self._closing:
-            self._close_serial(identifiers)
-
-    def _close_serial(self, identifiers):
-        if self._cleanup_error is not None:
-            # Still attempt cleanup of all other resources before reporting it.
-            previous = self._cleanup_error
-        else:
-            previous = None
-        errors = []
-        for identifier in reversed(identifiers):
-            with self._lock:
-                mounted = self._mounted.pop(identifier, None)
-                removals = [remove for handles in self._attachments.values()
-                            if (remove := handles.pop(identifier, None)) is not None]
-            for remove in removals:
-                try:
-                    remove()
-                except Exception as error:
-                    errors.append(error)
-            if mounted:
-                try:
-                    mounted.context.close()
-                except Exception as error:
-                    errors.append(error)
-        with self._lock:
-            self._attachments = {key: handles for key, handles in self._attachments.items() if handles}
-        if errors:
-            self._cleanup_error = ExceptionGroup('TOOL_PLUGIN_CLEANUP_FAILED', errors)
-            raise self._cleanup_error
-        if previous is not None:
-            raise RuntimeError('TOOL_PLUGIN_CLEANUP_UNCONFIRMED') from previous

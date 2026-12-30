@@ -7,6 +7,12 @@ $env:PYTHONPATH = (Resolve-Path -LiteralPath src).Path
 python -s -m unittest discover -s tests -v
 ```
 
+## 能力层边界
+
+执行 `python -s tests/check_capabilities.py` 单独检查整个能力包，失败会给出路径和行号。全量回归还运行[依赖与实例测试](test_capability_boundaries.py)和[共享插件与快照测试](test_capability_packages.py)。前者包含违规源码反例、全包独立导入和同域并发构造，后者使用临时 YAML、受控工厂和固定模型响应。
+
+[检查脚本](check_capabilities.py)解析包括条件分支和类型注解的语法树，限制上层依赖、同级组件访问和协调器调用。按语法节点计算，协调器最多 10 个方法、85 条语句、单方法 8 个分支节点，其他类上限分别为 15、120 和 16。超过上限须审查职责划分。静态分析不能证明任意动态代码和运行时注入都满足约束，新增组件与反射调用需复核[依赖方向](../documents/architecture.md#能力层必须遵循的原则)。
+
 ## 宿主与工具
 
 | 检查范围 | 用例与边界 |

@@ -11,8 +11,7 @@ from ...context.messages import ToolCall, ToolMessage
 from ...log import LogWriteError, observed, record
 from ...log.tool_arguments import diagnostic_arguments
 from .batch import BoundTarget, CredentialHook, finish_call, preparation_failure
-from .contracts import ToolSpec, invoke_tool
-from .registry import ToolRegistry
+from .contracts import ToolSpec, invoke_tool, prepare_definitions, tool_spec
 from .snapshot import ToolSnapshot
 from .validation import copy_calls
 
@@ -27,9 +26,8 @@ class ToolAdapter:
     __slots__ = ('_specs',)
 
     def __init__(self, tools: Sequence[ToolSpec | Callable] = ()) -> None:
-        registry = ToolRegistry()
-        registry.register(tools)
-        self._specs: tuple[ToolSpec, ...] = registry.specs()
+        pairs = prepare_definitions(tuple(tool_spec(tool) for tool in tools))
+        self._specs: tuple[ToolSpec, ...] = tuple(published for _, published in pairs)
 
     def snapshot(self, selection: Collection[str] | None = None) -> ToolSnapshot:
         """返回独立目录的发布定义和本地校验视图。

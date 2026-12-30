@@ -1,293 +1,76 @@
-'''维护单个 Worker 的 Skill 内容、配套工具及激活状态。'''
-
-from __future__ import annotations
-
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import replace
-from html import escape
+'''共享技能索引，按完整 ID 加载正文和资源位置。'''
+from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING
+from types import MappingProxyType
 
-from ...log import LogWriteError, record
-from ..plugins.loader import _Plugin, plugin_file
-from ..tools.contracts import SkillSpec, ToolSpec, tool_spec
-from ..tools.documentation import render_documentation, strict_tool_examples
-
-if TYPE_CHECKING:
-    from ...runtime import WorkerRuntime
+from ..domain import CapabilityDomain
+from ..sources import DirectoryEntry, plugin_file
+from ..tools.contracts import SkillSpec
+from .loader import directory_skills
 
 
 class SkillManager:
-    '''按会话加载并撤销 Skill。例如 state.skills.read_skill('tax') 返回正文。'''
+    '''每个 domain 只创建一次。登记完整名称，按需读文件，不保存对话状态。
 
-    def __init__(self, worker: WorkerRuntime) -> None:
-        '''借用只读公共索引。例如 SkillManager(worker) 创建独立的活动集合。'''
-        self.worker: WorkerRuntime = worker
-        self._lock = worker.scope._lock
-        self._skills: dict[str, _Plugin] = worker.plugins.catalog.skills
-        self._sandbox_skill_tools: dict[str, tuple[ToolSpec, ...]] = {}
-        self._contributed_skills: dict[str, SkillSpec] = {}
-        self._skill_disposers: dict[str, Callable[[], None]] = {}
-        self._active_skills: set[str] = set()
-        self._loaded_skills: dict[str, SkillSpec] = {}
+    例如 manager = SkillManager(domain)，manager.index(root) 返回本次索引的名称。
+    '''
+
+    def __init__(self, domain: CapabilityDomain) -> None:
+        domain.claim('skills')
+        self._entries: dict[str, DirectoryEntry | SkillSpec] = {}
+        self.entries: Mapping[str, DirectoryEntry | SkillSpec] = MappingProxyType(self._entries)
+
+    def index(
+        self, root: Path, plugin_id: str | None = None,
+    ) -> tuple[str, ...]:
+        '''扫描 root 下的直接子目录。可选 plugin_id 默认为独立技能。
+
+        例如 index(folder, 'office') 返回带 office/ 前缀的完整名称。重名拒绝整组。
+        '''
+        entries = tuple(directory_skills(root, plugin_id=plugin_id))
+        self.register(entries)
+        return tuple(item.id for item in entries)
+
+    def register(self, entries: Iterable[DirectoryEntry | SkillSpec]) -> Callable[[], None]:
+        '''登记 entries，返回只撤回本次记录的句柄。例如 undo = register([guide])。'''
+        pending: dict[str, DirectoryEntry | SkillSpec] = {}
+        for entry in entries:
+            if entry.id in pending or entry.id in self._entries:
+                raise ValueError('Duplicate Skill ID: ' + entry.id)
+            pending[entry.id] = entry
+        self._entries.update(pending)
+
+        def remove() -> None:
+            for key, value in pending.items():
+                if self._entries.get(key) is value:
+                    del self._entries[key]
+
+        return remove
+
+    @staticmethod
+    def path(entry: DirectoryEntry | SkillSpec) -> Path:
+        '''核对 entry 的目录归属。例如 path(file) 返回绝对路径，内存条目没有路径。'''
+        if isinstance(entry, SkillSpec):
+            raise ValueError('Installed plugin Skill is supplied as content, not a host path')
+        if entry.skill is None:
+            raise ValueError(f'Plugin has no Skill file: {entry.id}')
+        return plugin_file(entry.root, entry.skill)
+
+    def read(self, entry: DirectoryEntry | SkillSpec) -> tuple[str, Path | None]:
+        '''按需读取 entry。例如 read(guide) 返回正文和可选路径，空正文会被拒绝。'''
+        if isinstance(entry, SkillSpec):
+            return entry.content, None
+        path = self.path(entry)
+        content = path.read_bytes().decode('utf-8')
+        if not content.strip():
+            raise ValueError('INVALID_PLUGIN_SKILL')
+        return content, path
+
+    def revoke(self, ids: tuple[str, ...]) -> None:
+        '''撤销本次装配发现的 ids。例如 revoke(('office/quote',)) 收回该条目。'''
+        for name in ids:
+            self._entries.pop(name, None)
 
     def close(self) -> None:
-        '''工具作用域退出时清理私有引用。例如 state.skills.close()。'''
-        with self._lock:
-            self._active_skills.clear()
-            self._loaded_skills.clear()
-            self._skill_disposers.clear()
-            self._contributed_skills.clear()
-            self._sandbox_skill_tools.clear()
-
-    def loaded(self) -> tuple[SkillSpec, ...]:
-        '''列出仍有效的 Skill。例如在构造本步快照时调用 loaded()。'''
-        with self._lock:
-            return tuple(s for s in self._loaded_skills.values() if self._skill_enabled(s.id))
-
-    @property
-    def active_skill_ids(self) -> frozenset[str]:
-        '''返回当前仍启用的已加载 Skill，供检查点恢复。例如 state.active_skill_ids。'''
-        with self._lock:
-            return frozenset(skill for skill in self._active_skills if self._skill_enabled(skill))
-
-    def release_skill_tools(self, bindings: Mapping[str, Sequence[ToolSpec]]) -> None:
-        """撤销给定绑定。例如 release_skill_tools(bindings) 只移除匹配的注册。"""
-        with self._lock:
-            for identifier, specs in bindings.items():
-                if self._sandbox_skill_tools.get(identifier) == tuple(specs):
-                    self._sandbox_skill_tools.pop(identifier)
-                    self._active_skills.discard(identifier)
-                    self._loaded_skills.pop(identifier, None)
-                    remove = self._skill_disposers.pop(identifier, None)
-                    if remove:
-                        remove()
-
-    def bind_skill_tools(self, bindings: Mapping[str, Sequence[ToolSpec]]) -> None:
-        '''绑定新启用插件的授权入口；示例：state.bind_skill_tools({'search': specs})。'''
-        with self._lock:
-            pending = {}
-            for identifier, values in bindings.items():
-                plugin = self._get_skill(identifier)
-                specs = tuple(tool_spec(value) for value in values)
-                if (
-                    isinstance(plugin, SkillSpec)
-                    or tuple(spec.name for spec in specs) != plugin.function_names
-                ):
-                    raise ValueError('SKILL_TOOL_CATALOG_MISMATCH: ' + identifier)
-                existing = self._sandbox_skill_tools.get(identifier)
-                if existing is not None and existing != specs:
-                    raise ValueError('SKILL_TOOL_BINDING_CONFLICT: ' + identifier)
-                pending[identifier] = specs
-            self._sandbox_skill_tools.update(pending)
-
-    def register_skills(self, skills: Sequence[SkillSpec]) -> Callable[[], None]:
-        """登记正文与配套定义。例如 remove = register_skills([skill])。"""
-        with self._lock:
-            if self.worker.closed:
-                raise ValueError('TOOL_ADAPTER_CLOSED')
-            pending = {}
-            for skill in skills:
-                if not isinstance(skill, SkillSpec):
-                    raise TypeError('INVALID_PLUGIN_SKILL')
-                if (
-                    skill.id in self._skills
-                    or skill.id in self._contributed_skills
-                    or skill.id in pending
-                ):
-                    raise ValueError('Duplicate plugin ID: ' + skill.id)
-                pending[skill.id] = skill
-            self._contributed_skills.update(pending)
-
-        def dispose() -> None:
-            """移除本次登记。例如关闭插件时调用 remove()。"""
-            with self._lock:
-                for identifier, skill in pending.items():
-                    if self._contributed_skills.get(identifier) is skill:
-                        self._contributed_skills.pop(identifier)
-                        self._active_skills.discard(identifier)
-                        self._loaded_skills.pop(identifier, None)
-                        remove_tools = self._skill_disposers.pop(identifier, None)
-                        if remove_tools:
-                            remove_tools()
-
-        return dispose
-
-    def get_skill_descriptions(self) -> list[dict[str, str]]:
-        """取得可用目录。例如 get_skill_descriptions() 无需加载正文。"""
-        with self._lock:
-            entries = [
-                {"id": plugin.id, "description": plugin.description}
-                for plugin in self._skills.values()
-                if not plugin.function_names
-                or self.worker.runtime_services is None
-                or plugin.id in self._sandbox_skill_tools
-            ]
-            entries.extend(
-                {'id': skill.id, 'description': skill.description}
-                for skill in self._contributed_skills.values()
-            )
-            return [entry for entry in entries if self._skill_enabled(entry['id'])]
-
-    def _skill_enabled(self, skill_id: str) -> bool:
-        '''按工具选择检查整个 Skill 激活单元；示例：关闭 search 后隐藏其目录和正文。'''
-        plugin = self._get_skill(skill_id)
-        if not self.worker.plugins.skill_allowed(skill_id):
-            return False
-        names = (
-            tuple(tool_spec(tool).name for tool in plugin.tools)
-            if isinstance(plugin, SkillSpec)
-            else plugin.function_names
-        )
-        disabled = set(names).intersection(self.worker.scope.disabled)
-        if disabled and len(disabled) != len(names):
-            raise ValueError('SKILL_TOOL_SELECTION_INCOMPLETE: ' + skill_id)
-        return not disabled
-
-    # 只按完整 ID 查找，未命中时不在工具结果中展开目录。
-    def _get_skill(self, skill_id: str) -> _Plugin | SkillSpec:
-        """按完整编号查找。例如 _get_skill('tax') 返回对应定义。"""
-        if (
-            not isinstance(skill_id, str)
-            or skill_id not in self._skills
-            and skill_id not in self._contributed_skills
-        ):
-            raise ValueError('技能不存在，请使用当前会话技能目录中的准确名称。')
-        return self._contributed_skills.get(skill_id) or self._skills[skill_id]
-
-    def get_skill_path(self, skill_id: str) -> Path:
-        """定位宿主文件。例如 get_skill_path("tax") 不会激活工具。"""
-        plugin = self._get_skill(skill_id)
-        if isinstance(plugin, SkillSpec):
-            raise ValueError('Installed plugin Skill is supplied as content, not a host path')
-        if plugin.skill is None:
-            raise ValueError(f"Plugin has no Skill file: {skill_id}")
-        return plugin_file(plugin.root, plugin.skill)
-
-    def read_skill(self, skill_id: str, *, include_location: bool = False) -> str:
-        '''读取获准的正文。例如 read_skill('报价', include_location=True) 同时提供文件位置。
-
-        宿主直接读取时默认只返回正文。内存注册的 Skill 没有文件位置，始终只返回正文。
-        '''
-        try:
-            with self._lock:
-                previous = self._loaded_skills.get(skill_id)
-                path = self.on_skill_read(skill_id)
-                try:
-                    # 激活后再取实际可见的工具，正文可以引用刚注册的配套工具。
-                    schemas = {
-                        spec.name: spec.model_schema()['function']['parameters']
-                        for spec in self.worker.validate_catalog().specs
-                    }
-                    content = render_documentation(
-                        self._loaded_skills[skill_id].content,
-                        schemas,
-                        strict=strict_tool_examples.get(),
-                    )
-                    if not include_location or path is None:
-                        return content
-                    # 用本次成功读取的文件定位配套资源，避免相对路径误指向任务工作区。
-                    return (
-                        f'<skill_content name="{escape(skill_id)}">\n'
-                        '<skill_resources>\n'
-                        f'技能文件：{path}\n'
-                        f'基础目录：{path.parent}\n'
-                        '正文中的相对路径以此目录为基准，按需读取引用的资源。\n'
-                        '</skill_resources>\n\n'
-                        f'<skill_instructions>\n{content}\n</skill_instructions>\n'
-                        '</skill_content>'
-                    )
-                except BaseException:
-                    # 示例无法按当前权限或协议交付时，撤销此次读取产生的状态变化。
-                    if previous is None:
-                        self._skill_disposers.pop(skill_id)()
-                        self._active_skills.remove(skill_id)
-                        del self._loaded_skills[skill_id]
-                    else:
-                        self._loaded_skills[skill_id] = previous
-                    raise
-        except LogWriteError:
-            raise
-        except Exception as exc:
-            record(
-                "skill.activation_failed",
-                component="tool",
-                level="ERROR",
-                reason="读取或激活 Skill 失败",
-                exception=exc,
-                skill_id=skill_id,
-            )
-            if self.worker.runtime_services is not None:
-                raise ValueError('SKILL_UNAVAILABLE: cannot read or activate this Skill') from None
-            raise
-
-    def validate_content(self, content: str, specs: tuple[ToolSpec, ...]) -> None:
-        '''发布前校验整个 Skill 的示例；示例：state.validate_content(content, tools)。'''
-        functions = self.worker.scope.extensions.tools(
-            [spec.function for spec in (*self.worker.scope.registry.specs(), *specs)]
-        )
-        from ..tools.schema import function_to_tool
-
-        schemas = {
-            function.__name__: function_to_tool(function)['function']['parameters']
-            for function in functions
-        }
-        render_documentation(content, schemas)
-        for spec in specs:
-            if set(spec.requires_tools) - schemas.keys():
-                raise ValueError('TOOL_DEPENDENCY_MISSING: ' + spec.name)
-
-    def on_skill_read(self, skill_id: str) -> Path | None:
-        '''激活获准工具并返回实际读取的路径。例如 on_skill_read('tax') 对内存正文返回 None。'''
-        with self._lock:
-            plugin = self._get_skill(skill_id)
-            if not self._skill_enabled(skill_id):
-                raise ValueError('SKILL_DISABLED: ' + skill_id)
-            path: Path | None = None
-            if isinstance(plugin, SkillSpec):
-                content = plugin.content
-            else:
-                path = self.get_skill_path(skill_id)
-                content = path.read_bytes().decode('utf-8')
-            if not content.strip():
-                raise ValueError('INVALID_PLUGIN_SKILL')
-            if skill_id in self._active_skills:
-                # 显式重读可更新文档，但不能重复注册或替换已发布的实现。
-                self.validate_content(content, ())
-                self._loaded_skills[skill_id] = replace(
-                    self._loaded_skills[skill_id], content=content
-                )
-                return path
-            if isinstance(plugin, SkillSpec):
-                specs = tuple(replace(tool_spec(tool), instructions='') for tool in plugin.tools)
-                self.validate_content(content, specs)
-                remove = self.worker.register_tools(specs)
-            elif not plugin.function_names:
-                specs = ()
-                self.validate_content(content, specs)
-                remove = self.worker.register_tools(specs)
-            elif self.worker.runtime_services is not None:
-                functions = self._sandbox_skill_tools.get(skill_id)
-                if functions is None:
-                    record(
-                        "integration.not_bound",
-                        component="tool",
-                        level="WARNING",
-                        reason="宿主未绑定此 Skill 的授权工具服务，已拒绝激活",
-                        skill_id=skill_id,
-                    )
-                    raise ValueError('SKILL_TOOL_SERVICE_UNAVAILABLE: ' + skill_id)
-                specs = tuple(replace(tool_spec(tool), instructions='') for tool in functions)
-                self.validate_content(content, specs)
-                remove = self.worker.register_tools(specs)
-            else:
-                remove = self.worker.plugins.install(plugin, skill_content=content)
-                specs = tuple(
-                    spec
-                    for spec in self.worker.scope.registry.specs()
-                    if spec.name in plugin.function_names
-                )
-            self._skill_disposers[skill_id] = remove
-            self._loaded_skills[skill_id] = SkillSpec(skill_id, plugin.description, content, specs)
-            self._active_skills.add(skill_id)
-            return path
+        '''释放全部索引。例如 manager.close() 后 entries 为空。'''
+        self._entries.clear()

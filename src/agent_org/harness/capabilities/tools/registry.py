@@ -1,12 +1,10 @@
 '''原子注册会话工具，并按注册时的身份撤销或更新。'''
 from dataclasses import dataclass, field, replace
-from threading import RLock
-from collections.abc import Callable, Collection, Sequence
+from types import MappingProxyType
+from collections.abc import Callable, Collection, Mapping, Sequence
 
-from .contracts import ToolSpec, tool_spec, transform_tool
-from .schema import function_to_tool
-from .extensions import ToolExtensions
-from .validation import RUNTIME_FIELDS
+from ..domain import CapabilityDomain
+from .contracts import ToolSpec, prepare_definitions, tool_spec, transform_tool
 
 
 @dataclass(frozen=True, eq=False)
@@ -19,41 +17,53 @@ class _Entry:
 
     def transformed(self, transform: Callable) -> '_Entry':
         """在本作用域包装调用，例如 entry.transformed(reviewer_filter)。"""
-        return replace(self, spec=self.spec.with_function(transform_tool(self.spec.function, transform)))
+        function = transform_tool(self.spec.function, transform)
+        return replace(self, spec=self.spec.with_function(function))
 
 
 class ToolNamespace:
     """公共定义上的私有名称空间。例如 scope.register([echo]) 只影响本 Worker。"""
 
-    def __init__(self, common: dict[str, _Entry]) -> None:
+    def __init__(self, common: Mapping[str, _Entry], domain: CapabilityDomain) -> None:
         """引用宿主的只读公共表并创建空的私有增量。"""
-        self._common = common
+        self._common: Mapping[str, _Entry] = common
         self._entries: dict[str, _Entry] = {}
         self._permitted: frozenset[str] | None = None
-        self._lock = RLock()
+        self.domain: CapabilityDomain = domain
+        self._lock = domain.lock
+        self._versions: dict[str, object] = {}
+        self._transforms: dict[str, tuple[Callable, ...]] = {}
 
     def specs(self) -> tuple[ToolSpec, ...]:
-        """枚举该作用域的有效定义，例如 scope.specs()。"""
+        """枚举当前定义。公共定义的包装只在构造本步视图时生效。"""
         with self._lock:
-            entries = {**self._common, **self._entries}
-            return tuple(
-                entry.spec for name, entry in entries.items()
-                if self._permitted is None or name in self._permitted
-            )
+            result: list[ToolSpec] = []
+            for name, entry in {**self._common, **self._entries}.items():
+                if self._permitted is not None and name not in self._permitted:
+                    continue
+                for transform in self._transforms.get(name, ()):
+                    entry = entry.transformed(transform)
+                result.append(entry.spec)
+            return tuple(result)
 
     def identities(self, names: Collection[str]) -> dict[str, object]:
-        """取得本次发布的登记对象，重复注册同一函数也会生成新对象。"""
+        """用登记身份和局部权限版本共同标识资格。例如 identities({'echo'})。"""
         with self._lock:
             entries = {**self._common, **self._entries}
-            return {name: entries[name] for name in names if name in entries}
+            return {
+                name: (entries[name].ticket, self._versions.get(name))
+                for name in names if name in entries
+            }
 
     def renew(self, names: Collection[str]) -> None:
-        """轮换受影响的发布身份，保留原注册者的撤销凭据。"""
+        """只更新 names 中的工具版本。例如 renew({'echo'}) 使该工具旧快照失效。"""
         with self._lock:
             for name in names:
-                entry = self._entries.get(name, self._common.get(name))
-                if entry is not None:
-                    self._entries[name] = replace(entry)
+                self._versions[name] = object()
+
+    def wrapped(self, name: str) -> bool:
+        """按名识别每步构造的临时包装，资格由登记身份和版本共同决定。"""
+        return name in self._transforms
 
     def register(self, values: Sequence[ToolSpec | Callable]) -> Callable[[], None]:
         """原子注册一组工具，返回按注册身份撤销的句柄。例如 remove = scope.register([echo])。"""
@@ -62,8 +72,8 @@ class ToolNamespace:
             pending: dict[str, _Entry] = {}
             occupied = {**self._common, **self._entries}
             ids = {entry.spec.id for entry in occupied.values()}
-            for spec in specs:
-                existing = pending.get(spec.name) or occupied.get(spec.name)
+            for spec, published in prepare_definitions(specs):
+                existing = occupied.get(spec.name)
                 if existing is not None:
                     if spec.name not in self._common and existing.owner == spec:
                         continue
@@ -71,7 +81,6 @@ class ToolNamespace:
                 if spec.id in ids:
                     raise ValueError('Duplicate tool ID: ' + spec.id)
                 # 所有注册入口按本次配置创建发布函数。原始定义仍用于撤销和增量替换。
-                published = spec.with_function(freeze_input(spec.function))
                 pending[spec.name] = _Entry(published, spec)
                 ids.add(spec.id)
             self._entries.update(pending)
@@ -119,6 +128,8 @@ class ToolNamespace:
         with self._lock:
             self._common = {}
             self._entries.clear()
+            self._versions.clear()
+            self._transforms.clear()
 
     def restrict(self, allowed: Collection[str], transform: Callable | None = None) -> None:
         """收紧此作用域的选择。例如 scope.restrict({'skill'}) 不修改公共表。"""
@@ -127,37 +138,21 @@ class ToolNamespace:
             if self._permitted is not None:
                 selected &= self._permitted
             if transform:
-                replacements = {
-                    name: entry.transformed(transform)
-                    for name, entry in {**self._common, **self._entries}.items()
-                    if name in selected
-                }
-                self._entries.update(replacements)
+                affected = selected.intersection(self._common.keys() | self._entries.keys())
+                for name in affected:
+                    self._transforms[name] = (*self._transforms.get(name, ()), transform)
+                self.renew(affected)
             self._permitted = selected
 
 
 class ToolRegistry(ToolNamespace):
-    """宿主唯一的公共表。例如 registry = ToolRegistry()，发布后用 fork() 打开会话视图。"""
+    """宿主唯一的公共表。例如 registry = ToolRegistry(domain)，发布后用 fork() 打开会话视图。"""
 
-    def __init__(self) -> None:
+    def __init__(self, domain: CapabilityDomain) -> None:
         """建立公共注册范围。宿主完成装配后，Worker 只读公共表。"""
-        super().__init__({})
+        domain.claim('registry')
+        super().__init__({}, domain)
 
     def fork(self) -> ToolNamespace:
         """引用公共定义且只存储会话增量。例如 scope = registry.fork()。"""
-        return ToolNamespace(self._entries)
-
-
-def register_group(
-    registry: ToolNamespace,
-    functions: Sequence[ToolSpec | Callable],
-    extensions: ToolExtensions,
-) -> Callable[[], None]:
-    '''检查公开接口后整组注册。例如 remove = register_group(registry, [echo], extensions)。'''
-    specs = tuple(tool_spec(function) for function in functions)
-    extensions.tools([spec.function for spec in registry.specs()])
-    for function in extensions.tools([spec.function for spec in specs]):
-        fields = function_to_tool(function)['function']['parameters']['properties']
-        if RUNTIME_FIELDS.intersection(fields):
-            raise ValueError('TOOL_RUNTIME_FIELD_COLLISION: ' + function.__name__)
-    return registry.register(specs)
+        return ToolNamespace(MappingProxyType(self._entries), self.domain)

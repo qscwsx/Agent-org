@@ -1,6 +1,6 @@
 # 工具适配器与调用流程
 
-[ToolAdapter](../../src/agent_org/harness/capabilities/tools/adapter.py)接收工具定义，提供工具列表与 Schema，按名称把调用和单项凭证交给目标函数，按原调用号返回结果。[WorkerTools](../../src/agent_org/harness/worker_tools.py) 是宿主共享的 `host.tools`，负责核对 Worker、组织准备和结算。宿主接入见[工具使用说明](tool-usage.md)。
+[ToolAdapter](../../src/agent_org/harness/capabilities/tools/adapter.py)接收工具定义，提供工具列表与 Schema，按名称把调用和单项凭证交给目标函数，按原调用号返回结果。[WorkerTools](../../src/agent_org/harness/worker_tools.py) 是宿主共享的 `host.tools`，负责核对 Worker、组织准备和结算。独立适配器与注册表共用[定义准备函数](../../src/agent_org/harness/capabilities/tools/contracts.py)。适配器不创建或持有注册表。宿主接入见[工具使用说明](tool-usage.md)。
 
 ## 独立调用
 
@@ -55,7 +55,7 @@ assert result.content['success']
 
 | 阶段 | 负责的代码 | 行为 |
 | --- | --- | --- |
-| 发布本步工具 | [AgentLoop.run](../../src/agent_org/harness/agent_loop/loop.py) → [WorkerTools.snapshot](../../src/agent_org/harness/worker_tools.py) → [ToolScope.snapshot](../../src/agent_org/harness/capabilities/tools/scope.py) | 固定本步的注册身份、工具定义、说明数据及两套 Schema。环境说明由上层另行获取。 |
+| 发布本步工具 | [AgentLoop.run](../../src/agent_org/harness/agent_loop/loop.py) → [WorkerTools.snapshot](../../src/agent_org/harness/worker_tools.py) → [ToolScope.snapshot](../../src/agent_org/harness/tool_scope.py) | 固定本步的注册身份、工具定义、说明数据及两套 Schema。环境说明由上层另行获取。 |
 | 接收模型调用 | [AgentLoop.run](../../src/agent_org/harness/agent_loop/loop.py) · [ModelAdapter._parse_tool_arguments](../../src/agent_org/harness/model/base.py) | 按调用序号拼接模型输出。ID 和名称须非空，同批 ID 须唯一，标识错误会抛出 `ValueError`。解析失败或参数不是 JSON 对象时保留原参数字符串，模型提供规范化方法时再调用它。 |
 | 校验与准备 | [WorkerTools.before_tool_batch](../../src/agent_org/harness/worker_tools.py) | 核对作用域与快照归属，复制调用，复查对象和 ID。按原快照校验。普通批次钩子按定义 ID 选择有效项。可信凭证钩子按调用号接收匹配项的凭证和本步函数，沙箱据此区分截图读取、内置写入和自定义操作。 |
 | 逐项执行 | [dispatch_batch](../../src/agent_org/harness/capabilities/tools/dispatcher.py) · [InputExtension.dispatch](../../src/agent_org/harness/capabilities/tools/extensions.py) | 作用域复核撤权、取消和步骤，登记在途调用。扩展提取字段，由适配器转交目标函数。沙箱和 MCP 在各自入口复核操作资格。 |
@@ -74,11 +74,11 @@ assert result.content['success']
 
 ## 快照与调用资格
 
-[`ToolScope.snapshot()`](../../src/agent_org/harness/capabilities/tools/scope.py)生成 `WorkerSnapshot`，在通用快照上附加回合、步骤、注册身份和 Skill 目录。快照不保存沙箱凭证。宿主入口按名册检查运行时、作用域和入口对象身份。Worker ID 相同也不能取代对象归属，核对失败报 `WORKER_SCOPE_MISMATCH`。模型回合内发布快照会切换 `step_id`，`state.validate_catalog()` 只试算目录，不替换模型步骤。
+[`ToolScope.snapshot()`](../../src/agent_org/harness/tool_scope.py)生成 `WorkerSnapshot`，在通用快照上附加回合、步骤、注册身份和 Skill 目录。快照不保存沙箱凭证。宿主入口按名册检查运行时、作用域和入口对象身份。Worker ID 相同也不能取代对象归属，核对失败报 `WORKER_SCOPE_MISMATCH`。模型回合内发布快照会切换 `step_id`，`state.validate_catalog()` 只试算目录，不替换模型步骤。
 
 [`ToolSnapshot`](../../src/agent_org/harness/capabilities/tools/snapshot.py) 检查保留字段冲突和 `ToolSpec.requires_tools`。本步缺少依赖时抛出 `TOOL_DEPENDENCY_MISSING`。`model_tools()` 交付发布定义的深拷贝，`schemas()` 返回从同一份参数生成的[校验视图](../../src/agent_org/harness/capabilities/tools/schema.py)，包括扩展元数据和操作分支的条件约束。支持 `bind_snapshot` 的模型接收冻结定义，否则循环调用 `bind_tools(snapshot.functions)`。每步按本步字段渲染示例并替换系统消息中的动态说明。
 
-准备和执行前按工具名核对原注册身份、函数和依赖。撤销后重新登记相同函数、停用再启用或更换批次钩子都会使受影响工具的旧调用失效。依赖失效会传给依赖它的工具，独立项仍可执行。新增项只在新快照中可见。回合内同一步骤只能准备一次非空批次，回合外的直接调用不按步骤 ID 去重。
+准备和执行前按工具名复核可见范围、公共或私有登记身份、局部权限版本和依赖。普通函数同时复核函数身份。每步临时构造的包装按原登记与包装版本复核。包装规则和局部版本留在私有视图，公共定义撤销后所有视图立即失去对应条目。撤销后重新登记相同函数、停用再启用或更换批次钩子都会使受影响工具的旧调用失效。依赖失效会传给依赖它的工具，独立项仍可执行。新增项只在新快照中可见。回合内同一步骤只能准备一次非空批次，回合外的直接调用不按步骤 ID 去重。
 
 ## 参数校验与纠错
 

@@ -7,13 +7,13 @@
 ## 启动顺序
 
 1. Host 建立空的 Worker 名册和历史路径索引。Worker 调用 `bind_history(path)` 时才登记路径，同一宿主内每个 Worker 与其历史路径一一对应。
-2. [CapabilityManager](../../src/agent_org/harness/capabilities/manager.py) 创建共享的 [WorkerTools](../../src/agent_org/harness/worker_tools.py) 入口 `host.tools`，通过 `host.owns_scope` 核对作用域归属。默认索引 Harness 内的 Skill 和插件清单，注册内置工具。
+2. Host 创建共享的 [WorkerTools](../../src/agent_org/harness/worker_tools.py) 入口 `host.tools`，通过 `host.owns_scope` 核对作用域归属。每个 Host 创建一个[能力域](../../src/agent_org/harness/capabilities/domain.py)，由唯一的 [CapabilityManager](../../src/agent_org/harness/capabilities/manager.py) 协调技能索引、插件发现和工具登记。同域重复创建管理器或公共注册表会抛出 `DUPLICATE_CAPABILITY_COMPONENT`。
 3. [SandboxManager](../../src/agent_org/sandbox/manager.py) 打开私有状态目录。Windows 后端可用时，管理器核实未完成的绑定，成功恢复的会话保持暂停。`Host(sandbox_directory=None)` 跳过管理器的创建。
 4. [Router](../../src/agent_org/router/runtime.py) 启动。`start()` 和 `close()` 只切换 `running` 状态。若 Router 启动失败，Host 依次关闭 Router、已创建的沙箱管理器和共享能力。
 
-宿主就绪后，`host.open_worker(worker_id)` 先预留非空且未被占用的 ID，再在本进程内创建[WorkerRuntime](../../src/agent_org/harness/runtime.py)。Worker 从公共目录派生自己的工具作用域，初始化 Skill 和插件。宿主完成可选的沙箱挂载后才登记实例。初始化失败时撤销本次创建的资源并释放预留的 ID。同一 ID 重新打开后，旧实例和旧快照均不能用于新 Worker。
+宿主就绪后，`host.open_worker(worker_id)` 先预留非空且未被占用的 ID，再在本进程内创建[WorkerRuntime](../../src/agent_org/harness/runtime.py)。Worker 从公共目录派生自己的工具作用域，初始化私有状态，复用公共管理器。独立技能、插件和内置工具的授权参数见[目录插件与工具绑定](skills-and-plugins.md#目录插件与工具绑定)。宿主完成可选的沙箱挂载后才登记实例。初始化失败时撤销本次创建的资源并释放预留的 ID。同一 ID 重新打开后，旧实例和旧快照均不能用于新 Worker。
 
-模型回合见[Worker 运行与恢复](worker.md)。需要 MCP 时，通过[`services = host.capabilities.open_mcp(state)`](mcp-client.md) 为已登记的 Worker 创建客户端，再用 `services.configure(selection)` 配置单个服务。
+模型回合见[Worker 运行与恢复](worker.md)。需要 MCP 时，通过[`services = host.open_mcp(state)`](mcp-client.md) 为已登记的 Worker 创建客户端，再用 `services.configure(selection)` 配置单个服务。
 
 ## 使用与关闭
 

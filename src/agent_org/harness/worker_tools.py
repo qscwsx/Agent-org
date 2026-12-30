@@ -286,12 +286,16 @@ def run_batch(
                         target = value
                 context = target.context if isinstance(target, BoundTarget) else target
                 inputs = state.context.tool_context(registry[call.name], context)
+
                 def invoke_bound(
                     function: Callable, arguments: dict[str, object], auth: str | None,
                 ) -> object:
                     """只有原技能入口可以提交读取请求，具体会话由当前作用域选择。"""
                     result = invoke_tool(function, arguments, auth, context=inputs)
-                    if getattr(function, 'loads_skills', False) and isinstance(result, SkillRequest):
+                    if (
+                        getattr(function, 'loads_skills', False)
+                        and isinstance(result, SkillRequest)
+                    ):
                         return state.context.read_skill(result.name, include_location=True)
                     return result
 

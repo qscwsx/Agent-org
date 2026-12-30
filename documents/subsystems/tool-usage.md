@@ -4,7 +4,7 @@
 
 ## 模型如何收到工具说明
 
-每次请求前，[AgentLoop](../../src/agent_org/harness/agent_loop/loop.py) 取得本步的[WorkerSnapshot](../../src/agent_org/harness/capabilities/tools/scope.py)。`snapshot.model_tools()` 给出模型接口的工具定义，`snapshot.schemas()` 给出本地校验用的 Schema。`strict_tools` 控制说明和示例的严格格式。[通用 ProtocolModel](../../src/agent_org/harness/model/protocol_model.py) 不会自动启用严格传输。核对参数时要使用发起请求时的快照和协议模式。
+每次请求前，[AgentLoop](../../src/agent_org/harness/agent_loop/loop.py) 取得本步的[WorkerSnapshot](../../src/agent_org/harness/tool_scope.py)。`snapshot.model_tools()` 给出模型接口的工具定义，`snapshot.schemas()` 给出本地校验用的 Schema。`strict_tools` 控制说明和示例的严格格式。[通用 ProtocolModel](../../src/agent_org/harness/model/protocol_model.py) 不会自动启用严格传输。核对参数时要使用发起请求时的快照和协议模式。
 
 本地工具按公开参数逐项解析输入注解。只在 `TYPE_CHECKING` 中导入的返回类型不影响输入约束。输入注解本身无法解析时，`INVALID_TOOL_ANNOTATION` 指出工具和参数。
 
@@ -12,7 +12,7 @@
 
 [严格参数编解码](../../src/agent_org/harness/capabilities/tools/strict_codec.py)要求列全字段。对 `limit: int | None = 10`，使用默认值时填 `10`，显式的 `null` 传给函数为 `None`。对 `offset: int = 0`，严格格式的占位 `null` 解码为省略，普通调用传入 `null` 则校验失败。[参数示例测试](../../tests/test_tool_defaults.py)
 
-工具定义随 API 的 `tools` 字段发送。工具的 `description` 说明用途、适用时机、限制和返回值，参数的 `description` 说明格式、单位和默认值。系统提示词按会话配置列出沙箱环境与权限、严格参数模式说明，以及可加载 Skill 的 ID 和简介。Skill 目录独立于本步工具名筛选，沙箱权限说明则根据本步可见工具生成。工具确需补充说明时，可填写 `ToolSpec.instructions`，该工具可见时其说明和渲染后的 `tool-example` 示例会进入系统提示词。仓库自带的常驻工具和沙箱工具均未填写此字段。例如，PowerShell 的审批要求来自沙箱，命令和超时参数的用法随工具定义发送。[Schema 生成](../../src/agent_org/harness/capabilities/tools/schema.py) · [提示词组装](../../src/agent_org/harness/capabilities/tools/presentation.py) · [沙箱环境说明](../../src/agent_org/sandbox/manager.py)
+工具定义随 API 的 `tools` 字段发送。工具的 `description` 说明用途、适用时机、限制和返回值，参数的 `description` 说明格式、单位和默认值。系统提示词按会话配置列出沙箱环境与权限、严格参数模式说明，以及可加载 Skill 的 ID 和简介。Skill 目录独立于本步工具名筛选，沙箱权限说明则根据本步可见工具生成。工具确需补充说明时，可填写 `ToolSpec.instructions`，该工具可见时其说明和渲染后的 `tool-example` 示例会进入系统提示词。仓库自带的常驻工具和沙箱工具均未填写此字段。例如，PowerShell 的审批要求来自沙箱，命令和超时参数的用法随工具定义发送。[Schema 生成](../../src/agent_org/harness/capabilities/tools/schema.py) · [提示词组装](../../src/agent_org/harness/tool_scope.py) · [沙箱环境说明](../../src/agent_org/sandbox/manager.py)
 
 ## Worker 的本地工具
 
@@ -57,9 +57,9 @@
 | `host.tools.snapshot(state=state, selection=names)` | 仅在本步选择可见工具。回合中发布新快照会切换当前步骤。 |
 | `state.validate_catalog()` | 试算目录、依赖和说明，保留已发出的模型步骤。配置开关时试算失败会回滚。 |
 
-配置时先检查成员完整性并试算目录和说明。配置提交后，仅为启用状态改变的工具更新调用资格。配置停用会调用相关的 `before_disable`，已准入调用可以结算。显式卸载或收紧范围还会检查在途调用，繁忙时可能报 `PLUGIN_BUSY`。长期范围须保留常驻成员的完整性，单步选择可以只发布部分成员。`selection=None` 选取全部可用工具，空集合不发布工具。
+配置时先检查成员完整性并试算目录和说明。配置提交后，仅为启用状态改变的工具更新调用资格。停用私有插件会调用相关的 `before_disable`，已准入调用可以结算。公共目录插件的停用检查由宿主在卸载时执行。显式卸载或收紧范围还会检查在途调用，繁忙时可能报 `PLUGIN_BUSY`。长期范围须保留常驻成员的完整性，单步选择可以只发布部分成员。`selection=None` 选取全部可用工具，空集合不发布工具。
 
-停用 `builtin.skills` 只关闭模型的技能加载入口，目录仍可出现在提示词中，已激活的配套工具也不会因此撤销。开关本身不激活 Skill。宿主可用 `state.on_skill_read('tax')` 预加载仍获准的技能。[插件选择](../../src/agent_org/harness/capabilities/plugins/manager.py) · [作用域用例](../../tests/test_tool_scope.py)
+停用 `builtin.skills` 只关闭模型的技能加载入口，目录仍可出现在提示词中，已激活的配套工具也不会因此撤销。开关本身不激活 Skill。宿主通过 `state.read_skill('tax')` 显式加载技能。带绑定的目录插件只在成功读取后向下一步提供[配套工具](skills-and-plugins.md#目录插件与工具绑定)。[插件选择](../../src/agent_org/harness/worker_plugins.py) · [作用域用例](../../tests/test_tool_scope.py)
 
 ## 宿主如何扩展工具目录
 

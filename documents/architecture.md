@@ -10,11 +10,13 @@
 4. 能力层内部只有 CapabilityManager 能协调同级组件。组件不得构造、调用或持有同级组件，也不得回调协调器。共享数据结构、无状态函数和组件自己的内部实现可以复用。
 5. 每个 Host 只能拥有一个 CapabilityManager、一对 SkillManager 和 PluginManager、一份公共 ToolRegistry。各 Worker 共用这些实例。不同 Host 各自独立。私有工具视图、连接和执行状态按会话隔离。
 
+[自动检查](../tests/check_capabilities.py)覆盖能力层依赖、协调器调用范围和类规模。[隔离用例](../tests/test_capability_boundaries.py)验证导入、单实例和独立适配器，检查命令及限制见[架构回归](../tests/README.md#能力层边界)。
+
 ## 资源归属
 
 | 归属 | 职责与依赖 |
 | --- | --- |
-| 宿主 | 持有 Worker 名册和历史路径索引，管理 [CapabilityManager](../src/agent_org/harness/capabilities/manager.py)、可选的沙箱管理器和 Router。能力管理器创建公共目录与共享的 [WorkerTools](../src/agent_org/harness/worker_tools.py) 入口。 |
+| 宿主 | 持有 Worker 名册和历史路径索引，管理 [CapabilityManager](../src/agent_org/harness/capabilities/manager.py)、可选的沙箱管理器和 Router。能力管理器协调公共目录的装配。宿主创建共享的 [WorkerTools](../src/agent_org/harness/worker_tools.py) 入口。 |
 | Worker | [WorkerRuntime](../src/agent_org/harness/runtime.py) 引用公共定义，在自己的作用域内保存私有工具、插件开关、Skill 激活状态和执行绑定。每个 Worker 同时只能运行一个回合。 |
 | 会话 | [ConversationSession](subsystems/worker.md) 管理消息历史、检查点和上下文策略，调用 AgentLoop 驱动单个回合。历史路径归属由所属宿主核对。 |
 | 执行后端 | [Windows 沙箱](subsystems/windows-sandbox.md)按工作区绑定核对文件与命令权限。[MCP 客户端](subsystems/mcp-client.md)按 Worker 管理服务连接和工具选择。两者分别授权。 |

@@ -14,9 +14,9 @@ import sys
 from .log import record
 from .capabilities.tools.adapter import ToolAdapter
 from .capabilities.tools.batch import BatchHandler, BatchHook, CredentialHook
-from .capabilities.tools.contracts import SkillSpec, ToolSpec, tool_spec
+from .capabilities.tools.contracts import SkillSpec, ToolSpec, check_tool_fields, tool_spec
 from .capabilities.tools.extensions import ToolExtensions
-from .capabilities.tools.registry import ToolNamespace, register_group
+from .capabilities.tools.registry import ToolNamespace
 from .capabilities.tools.snapshot import ToolSnapshot
 
 if TYPE_CHECKING:
@@ -100,7 +100,7 @@ class ToolScope:
         回合内会切换步骤。已关闭的作用域拒绝发布。试算示例 scope.snapshot(publish=False)
         返回候选目录，不占用当前步骤。
         """
-        with self._lock:
+        with self._lock, self.registry.domain.lock:
             if self.closed:
                 raise ValueError('WORKER_SCOPE_UNAVAILABLE')
             specs = {spec.name: spec for spec in self.registry.specs()}
@@ -162,22 +162,27 @@ class ToolScope:
         snapshot 是原快照，name 是目标名称，stopped 查询取消状态。
         例如 with scope.admit(snapshot, name, stopped) as ok，仅在 ok 时调用工具。
         """
-        with self._lock:
+        domain = self.registry.domain
+        with self._lock, domain.lock:
             allowed = not stopped() and name in self._eligible(snapshot)
             if allowed:
+                domain.inflight[name] += 1
                 self._inflight_tools[name] = self._inflight_tools.get(name, 0) + 1
         try:
             yield allowed
         finally:
             if allowed:
-                with self._lock:
+                with self._lock, domain.lock:
                     self._inflight_tools[name] -= 1
+                    domain.inflight[name] -= 1
+                    if not domain.inflight[name]:
+                        del domain.inflight[name]
 
     def hook_targets(
         self, snapshot: WorkerSnapshot, hook: BatchHook | CredentialHook,
     ) -> set[str]:
         """在锁内按定义 ID 和当前资格选取处理器的目标，返回值只用于本次准备。"""
-        with self._lock:
+        with self._lock, self.registry.domain.lock:
             if hook not in self.hooks:
                 return set()
             valid = self._eligible(snapshot)
@@ -194,8 +199,9 @@ class ToolScope:
         identities = self.registry.identities(current.keys())
         valid = {
             spec.name for spec in snapshot.specs
-            if current.get(spec.name) is spec.function
-            and identities.get(spec.name) is snapshot.registrations.get(spec.name)
+            if spec.name in identities
+            and (current[spec.name] is spec.function or self.registry.wrapped(spec.name))
+            and identities[spec.name] == snapshot.registrations.get(spec.name)
         }
         # 一组工具可能相互依赖。只剔除依赖已缺失的项，直到没有新的缺口。
         while True:
@@ -232,7 +238,10 @@ class ToolScope:
         with self._lock:
             if self.closed:
                 raise ValueError('TOOL_ADAPTER_CLOSED')
-            dispose = register_group(self.registry, functions, self.extensions)
+            specs = tuple(tool_spec(value) for value in functions)
+            self.extensions.tools([spec.function for spec in self.registry.specs()])
+            check_tool_fields(self.extensions.tools([spec.function for spec in specs]))
+            dispose = self.registry.register(specs)
 
         def remove() -> None:
             '''只撤销本次注册。例如插件卸载时调用 remove()。'''
