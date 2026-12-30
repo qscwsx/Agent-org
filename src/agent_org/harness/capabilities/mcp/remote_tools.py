@@ -1,6 +1,7 @@
 '''校验远端工具目录并构造会话代理；工具实现与输入 Schema 由服务端提供。'''
 
-from collections.abc import Callable
+from dataclasses import dataclass
+from uuid import uuid4
 from copy import deepcopy
 import re
 
@@ -91,15 +92,30 @@ def describe_remote(server: str, tool: types.Tool) -> RemoteTool:
     )
 
 
-def remote_spec(
-    tool: RemoteTool, invoke: Callable[[RemoteTool, dict[str, object]], dict[str, object]],
-) -> ToolSpec:
-    '''生成同步代理。例如将 remote_spec(tool, binding.invoke) 加入 Worker 的工具集合。'''
-    def forward(**arguments: object) -> dict[str, object]:
-        '''转发已校验且已提取扩展字段的参数。示例：forward(quote_id="Q-17")。'''
-        return invoke(tool, arguments)
+@dataclass(frozen=True)
+class RemoteRequest:
+    '''已校验的远端请求。ticket 只匹配本次登记，不携带连接或调用入口。'''
+
+    service: str
+    ticket: str
+    arguments: dict[str, object]
+
+
+def remote_spec(tool: RemoteTool, service: str) -> ToolSpec:
+    '''根据 tool 和服务 ID service 建立请求定义，只捕获两个字符串。
+
+    例如 remote_spec(tool, 'quotes') 返回带远端 Schema 的本地定义。
+    重连、重新选择时分配新身份，旧请求不转给后来的同名工具。
+    '''
+    if type(service) is not str or not service:
+        raise ValueError('MCP_SERVICE_ID_REQUIRED')
+    ticket = uuid4().hex
+
+    def forward(**arguments: object) -> RemoteRequest:
+        return RemoteRequest(service, ticket, arguments)
 
     forward.__name__ = tool.public_name
     forward.__doc__ = tool.description
     forward.mcp_input_schema = deepcopy(tool.input_schema)
+    forward.remote_ticket = ticket
     return ToolSpec("mcp." + tool.public_name, forward)

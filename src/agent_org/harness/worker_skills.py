@@ -15,14 +15,16 @@ from .capabilities.tools.documentation import render_documentation, strict_tool_
 
 if TYPE_CHECKING:
     from .runtime import WorkerRuntime
+    from .plugin_access import PluginAccess
 
 
 class SkillState:
     '''按会话加载并撤销 Skill。例如 state.skills.read_skill('tax') 返回正文。'''
 
-    def __init__(self, worker: WorkerRuntime) -> None:
-        '''借用只读公共索引。例如 SkillState(worker) 创建独立的活动集合。'''
+    def __init__(self, worker: WorkerRuntime, access: PluginAccess) -> None:
+        '''借用只读公共索引。例如 SkillState(worker, access) 按共享授权数据筛选技能。'''
         self.worker: WorkerRuntime = worker
+        self._access: PluginAccess = access
         self._lock = worker.scope._lock
         self._skills: Mapping[str, DirectoryEntry | SkillSpec] = worker.capabilities.skills.entries
         self._sandbox_skill_tools: dict[str, tuple[ToolSpec, ...]] = {}
@@ -140,7 +142,7 @@ class SkillState:
         if skill_id not in self._skills and skill_id not in self._contributed_skills:
             return False
         plugin = self._get_skill(skill_id)
-        if not self.worker.plugins.skill_allowed(skill_id):
+        if not self._access.permits_skill(skill_id):
             return False
         names = (
             tuple(tool_spec(tool).name for tool in plugin.tools)

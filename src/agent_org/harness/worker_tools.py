@@ -11,11 +11,10 @@ from .log import LogWriteError, record
 from .runtime import WorkerRuntime
 from .capabilities.tools.adapter import ToolAdapter, credentials_for
 from .capabilities.tools.batch import (
-    BatchInput, BoundCall, BoundTarget, CallScope, CredentialHook, finish_call, preparation_failure,
+    BoundCall, BoundTarget, finish_call, preparation_failure,
 )
-from .capabilities.tools.contracts import SkillRequest, invoke_tool
-from .capabilities.tools.dispatcher import dispatch_batch
-from .tool_scope import ToolScope, WorkerSnapshot
+from .worker_dispatch import BatchInput, CallScope, dispatch_batch
+from .tool_scope import SandboxHook, ToolScope, WorkerSnapshot
 from .capabilities.tools.validation import copy_calls
 
 
@@ -133,8 +132,16 @@ class WorkerTools:
                     if not selected:
                         continue
                     try:
-                        if isinstance(hook, CredentialHook):
-                            resource = hook.for_calls(selected, credentials, functions)
+                        if isinstance(hook, SandboxHook):
+                            with active._lock:
+                                backend = active.context.sandbox_tools
+                                if hook not in active.hooks or backend is None:
+                                    raise ValueError('SANDBOX_BINDING_REVOKED')
+                            resource = backend.before_tool_batch(
+                                deepcopy(selected),
+                                {call.id: credentials.get(call.id) for call in selected},
+                                {call.id: functions[call.name] for call in selected},
+                            )
                         else:
                             batch = BatchInput(
                                 active.worker_id, snapshot.step_id, batch_id, deepcopy(selected),
@@ -151,7 +158,7 @@ class WorkerTools:
                         if prepared is not None:
                             for call in selected:
                                 scopes.setdefault(call.id, []).append(
-                                    (prepared, isinstance(hook, CredentialHook)),
+                                    (prepared, isinstance(hook, SandboxHook)),
                                 )
                 available = True
 
@@ -268,9 +275,26 @@ def run_batch(
                 """仅在当前调用作用域内执行。例如 invoke(current, selected)。"""
                 if current.name != call.name or current.id != call.id:
                     raise ValueError('TOOL_EXTENSION_TARGET_CHANGED')
-                return ToolAdapter.route(
-                    current, selected, invoke=invoke_bound, auth=credentials.get(call.id),
+                result = ToolAdapter.route(
+                    current, selected, context=inputs, auth=credentials.get(call.id),
                 )
+                try:
+                    result.content = state.context.resolve_request(
+                        registry[call.name], result.content,
+                    )
+                except LogWriteError:
+                    raise
+                except Exception as error:
+                    # 远端传输失败不暴露底层异常文本。技能读取沿用本地可纠错提示。
+                    reason = '调用未完成，请核对远端服务状态。'
+                    if getattr(registry[call.name], 'loads_skills', False):
+                        reason = str(error)
+                    return ToolMessage(call.id, {
+                        'success': False,
+                        'error': {'code': 'TOOL_EXECUTION_ERROR', 'message': reason},
+                        'outcome': 'unknown',
+                    })
+                return result
 
             execute = invoke
             policy = getattr(state.context, 'execution_policy', None)
@@ -286,18 +310,6 @@ def run_batch(
                         target = value
                 context = target.context if isinstance(target, BoundTarget) else target
                 inputs = state.context.tool_context(registry[call.name], context)
-
-                def invoke_bound(
-                    function: Callable, arguments: dict[str, object], auth: str | None,
-                ) -> object:
-                    """只有原技能入口可以提交读取请求，具体会话由当前作用域选择。"""
-                    result = invoke_tool(function, arguments, auth, context=inputs)
-                    if (
-                        getattr(function, 'loads_skills', False)
-                        and isinstance(result, SkillRequest)
-                    ):
-                        return state.context.read_skill(result.name, include_location=True)
-                    return result
 
                 message = state.extensions.dispatch(call, registry, execute, cancelled=stopped())
                 return finish_call(message, target)

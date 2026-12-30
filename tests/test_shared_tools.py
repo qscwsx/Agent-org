@@ -15,7 +15,7 @@ from agent_org.harness.model.protocol_model import ProtocolModel
 from agent_org.harness.session import ConversationSession, SessionStateError
 from agent_org.harness.capabilities.tools.adapter import ToolAdapter
 from agent_org.harness.runtime import WorkerRuntime
-from agent_org.harness.capabilities.tools.batch import BatchInput
+from agent_org.harness.worker_dispatch import BatchInput
 from agent_org.harness.capabilities.tools.contracts import SkillSpec
 from test_sandbox_harness import _Binding
 from test_skill_delivery import SkillReplay

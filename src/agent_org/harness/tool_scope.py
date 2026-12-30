@@ -13,9 +13,9 @@ import sys
 
 from .log import record
 from .capabilities.tools.adapter import ToolAdapter
-from .capabilities.tools.batch import BatchHandler, BatchHook, CredentialHook
+from .worker_dispatch import BatchHandler, BatchHook
 from .capabilities.tools.contracts import SkillSpec, ToolSpec, check_tool_fields, tool_spec
-from .capabilities.tools.extensions import ToolExtensions
+from .worker_dispatch import ToolExtensions
 from .capabilities.tools.registry import ToolNamespace
 from .capabilities.tools.snapshot import ToolSnapshot
 
@@ -25,10 +25,18 @@ if TYPE_CHECKING:
 T = TypeVar('T')
 
 
-def _matches(hook: BatchHook | CredentialHook, spec: ToolSpec) -> bool:
+@dataclass(frozen=True, eq=False)
+class SandboxHook:
+    """仅用对象身份标识本代挂载。准备批次时由作用域持有方取得当前后端。"""
+
+
+def _matches(hook: BatchHook | SandboxHook, spec: ToolSpec) -> bool:
     """入口匹配与重绑时的快照撤销使用同一判断。"""
-    if isinstance(hook, CredentialHook):
-        return hook.matches(spec)
+    if isinstance(hook, SandboxHook):
+        return bool(
+            getattr(spec.function, 'uses_binding_reader', False)
+            or getattr(spec.function, 'requires_sandbox', False)
+        )
     return spec.id in hook.tool_ids
 
 
@@ -74,7 +82,7 @@ class ToolScope:
         self.max_workers: int = max_workers
         self.extensions: ToolExtensions = ToolExtensions()
         self.owner: object = object()
-        self.hooks: tuple[BatchHook | CredentialHook, ...] = ()
+        self.hooks: tuple[BatchHook | SandboxHook, ...] = ()
         self.run_id: str | None = None
         self.step_id: str | None = None
         self._prepared_step: str | None = None
@@ -133,7 +141,7 @@ class ToolScope:
     @contextmanager
     def batch(
         self, snapshot: WorkerSnapshot, nonempty: bool,
-    ) -> Iterator[tuple[BatchHook | CredentialHook, ...]]:
+    ) -> Iterator[tuple[BatchHook | SandboxHook, ...]]:
         """登记在途批次，同一步骤只允许准备一次非空批次，退出后唤醒回收方。
 
         snapshot 为调用来源，nonempty 指明是否占用本步机会。
@@ -179,7 +187,7 @@ class ToolScope:
                         del domain.inflight[name]
 
     def hook_targets(
-        self, snapshot: WorkerSnapshot, hook: BatchHook | CredentialHook,
+        self, snapshot: WorkerSnapshot, hook: BatchHook | SandboxHook,
     ) -> set[str]:
         """在锁内按定义 ID 和当前资格选取处理器的目标，返回值只用于本次准备。"""
         with self._lock, self.registry.domain.lock:
@@ -269,7 +277,7 @@ class ToolScope:
         """按可信定义 ID 注册处理器。例如 add_batch_hook({'host.echo'}, prepare)。"""
         return self.install_hook(BatchHook(frozenset(tool_ids), prepare))
 
-    def install_hook(self, hook: BatchHook | CredentialHook) -> Callable[[], None]:
+    def install_hook(self, hook: BatchHook | SandboxHook) -> Callable[[], None]:
         """安装可信的 hook 并返回撤销函数。例如 remove = scope.install_hook(hook)。"""
 
         def renew_targets() -> None:

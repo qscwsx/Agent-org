@@ -11,12 +11,19 @@ from ..tools.contracts import ToolSpec, tool_spec
 from ..tools.decorators import validate_tool_entry
 
 
+@dataclass(frozen=True, slots=True)
+class LegacyBinding:
+    """旧插件可见的只读身份数据。例如 LegacyBinding('报价') 不提供任何操作接口。"""
+
+    worker_id: str
+
+
 @dataclass(frozen=True)
 class LocalContribution:
     '''一次显式导入所得的声明。会话绑定由调用方完成。'''
 
     specs: tuple[ToolSpec, ...]
-    bind: Callable | None
+    bind: Callable[[LegacyBinding], None] | None
     before_disable: Callable[[], None] | None
     release: Callable[[], None]
 

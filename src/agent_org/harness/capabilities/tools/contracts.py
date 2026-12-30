@@ -69,7 +69,14 @@ def transform_tool(function: Callable, transform: Callable[[Callable], Callable]
     """保留宿主包装的调用顺序，包括需要逐调用注入的工具。例如 transform_tool(skill, audit)。"""
     published = transform(function)
     runtime = getattr(function, 'runtime_invoke', None)
-    if runtime is None or published is function:
+    if published is function:
+        return published
+    # 纯请求工具没有 runtime_invoke，包装后仍须由调用方按原登记处理请求。
+    if hasattr(function, 'remote_ticket'):
+        published.remote_ticket = function.remote_ticket
+    if getattr(function, 'loads_skills', False):
+        published.loads_skills = True
+    if runtime is None:
         return published
 
     def invoke(context: object, auth: str | None, arguments: dict[str, object]) -> object:
@@ -82,7 +89,7 @@ def transform_tool(function: Callable, transform: Callable[[Callable], Callable]
     published.runtime_invoke = invoke
     for name in (
         'accepts_auth', 'requires_sandbox', 'uses_binding_reader', 'scheduling_barrier',
-        'loads_skills', 'redact_arguments', 'builtin_sandbox',
+        'redact_arguments', 'builtin_sandbox',
     ):
         if getattr(function, name, False):
             setattr(published, name, True)

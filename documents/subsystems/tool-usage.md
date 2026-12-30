@@ -106,7 +106,7 @@ assert result.content["error"]["code"] == "PERMISSION_DENIED"
 
 ## 宿主批次前置处理器
 
-[宿主工具入口](tool-adapter.md#批次准备与派发)按 `ToolSpec.id` 选择处理器。每个处理器接收自己的 [`BatchInput`](../../src/agent_org/harness/capabilities/tools/batch.py)，其中包括 Worker、回合、步骤、批次标识，筛选后的调用和 Schema 副本，以及 `cancelled()`。处理器返回上下文管理器，进入后提供单次调用的上下文工厂或 `None`。输入不含完整快照或沙箱凭证。
+[宿主工具入口](tool-adapter.md#批次准备与派发)按 `ToolSpec.id` 选择处理器。每个处理器接收自己的 [`BatchInput`](../../src/agent_org/harness/worker_dispatch.py)，其中包括 Worker、回合、步骤、批次标识，筛选后的调用和 Schema 副本，以及 `cancelled()`。处理器返回上下文管理器，进入后提供单次调用的上下文工厂或 `None`。输入不含完整快照或沙箱凭证。
 
 下面的接入片段假设宿主已通过 `state.register_tools([echo])` 注册普通函数，并准备好 `calls`。注册处理器时使用定义 ID `host.echo`。先注册处理器，再生成用于此次调用的快照。
 
@@ -114,7 +114,7 @@ assert result.content["error"]["code"] == "PERMISSION_DENIED"
 from collections.abc import Iterator
 from contextlib import contextmanager
 
-from agent_org.harness.capabilities.tools.batch import BatchInput
+from agent_org.harness.worker_dispatch import BatchInput
 
 
 @contextmanager

@@ -111,7 +111,9 @@ with Host(sandbox_directory=None) as host:
 - 输入 Schema 先经 Draft 7 检查。顶层必须明确为 `object` 且不含顶层 `anyOf`。支持嵌套字段、数组、枚举、必填项、额外属性规则、数值和长度等约束。客户端展开 `#/$defs/名称` 和 `#/definitions/名称` 形式的本地非递归类型引用。不支持的关键字、外部引用、循环或缺失的引用会产生 `issue`。
 - 顶层 `properties` 或 `required` 中的 `purpose` 与用途扩展冲突。顶层 `properties` 也不能声明 `auth`、`worker_id`、`conversation_id`、`run_id`、`batch_id` 或 `snapshot`。调用时这些宿主保留字段同样会被拒绝。
 
-`_Binding.apply` 选出已勾选且无问题的目录项，生成带显式 Schema 的同步代理 `ToolSpec`，并通过 `state.replace_tool_set(removed, added)` 仅提交增删及发生替换的定义，原子更新本 Worker 的私有定义。[ToolScope](../../src/agent_org/harness/tool_scope.py)沿用 `state.restrict_tools(...)` 按公开名收紧的范围和包装规则。重新配置服务不能恢复被排除的工具。[注册表](../../src/agent_org/harness/capabilities/tools/registry.py)还会检查与其他来源的名称及工具 ID 冲突，替换失败时回滚该次注册表改动。
+`_Binding.apply` 选出已勾选且无问题的目录项，生成带显式 Schema 的请求定义 `ToolSpec`，并通过 `state.replace_tool_set(removed, added)` 仅提交增删及发生替换的定义，原子更新本 Worker 的私有定义。[ToolScope](../../src/agent_org/harness/tool_scope.py)沿用 `state.restrict_tools(...)` 按公开名收紧的范围和包装规则。重新配置服务不能恢复被排除的工具。
+
+[远端定义](../../src/agent_org/harness/capabilities/mcp/remote_tools.py)只捕获服务 ID 和本次登记标识两个字符串。函数返回 `RemoteRequest`，由 [MCPServices](../../src/agent_org/harness/mcp_services.py) 在所属事件循环中匹配当前登记并发送。重新选择已移除的工具、重新连接或刷新目录都会更换相应标识。旧快照无法持有连接或通过同名工具转发请求。[注册表](../../src/agent_org/harness/capabilities/tools/registry.py)还会检查与其他来源的名称及工具 ID 冲突，替换失败时回滚该次注册表改动。
 
 ## 目录刷新和调用准入
 

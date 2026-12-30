@@ -159,7 +159,7 @@ skills:
 - `Host(skills_directory=directory)` 按旧版规则读取可信目录。`common/plugin.json` 和 `common/*/plugin.json` 声明常驻工具。其余 `*/plugin.json` 用 `id` 标识 Skill，用 `skill` 指定相对正文路径，如 `guide.md`。旧版常驻工具可在装配时导入 Python，带配套工具的 Skill 在读取时激活工具。若 Worker 提供了 `runtime_services`，这类 Skill 必须已有对应的工具绑定才能使用。
 - `Host(functions=[echo])` 直接注册给定的同步函数。即使传入空列表也跳过目录扫描。若同时指定 `skills_directory`，宿主仍检查目录是否存在，但只用函数列表装配常驻项。
 
-旧目录清单的 `name` 和 `description` 描述插件，有配套函数时声明 `registry_path` 和 `function_name`。相对路径必须指向插件目录内的文件。[旧版加载器](../../src/agent_org/harness/capabilities/plugins/loader.py)解析入口、依赖、说明和停用回调。包含绑定函数或停用回调的常驻插件按 Worker 安装。未提供 `runtime_services` 时，旧目录 Skill 首次激活可在宿主进程中导入 Python 模块。提供 `sandbox_skill_tools` 必须同时提供 `runtime_services`，且绑定函数的名称和顺序须与声明匹配。可信代码应放在 Worker 无权修改的位置。导入失败时清理模块引用，关闭时由各自的绑定和公共目录回收所加载的模块。
+旧目录清单的 `name` 和 `description` 描述插件，有配套函数时声明 `registry_path` 和 `function_name`。相对路径必须指向插件目录内的文件。[旧版加载器](../../src/agent_org/harness/capabilities/plugins/loader.py)解析入口、依赖、说明和停用回调。包含绑定函数或停用回调的常驻插件按 Worker 安装。`bind_tool_adapter(binding)` 只接收[只读身份](../../src/agent_org/harness/capabilities/plugins/legacy.py) `binding.worker_id`。使用其他运行时字段、注册方法或会话服务的旧插件需要迁移。未提供 `runtime_services` 时，旧目录 Skill 首次激活可在宿主进程中导入 Python 模块。提供 `sandbox_skill_tools` 必须同时提供 `runtime_services`，且绑定函数的名称和顺序须与声明匹配。可信代码应放在 Worker 无权修改的位置。导入失败时清理模块引用，关闭时由各自的绑定和公共目录回收所加载的模块。
 
 ### 显式插件工厂
 

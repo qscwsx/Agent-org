@@ -16,7 +16,7 @@ from agent_org.host import Host
 from sandbox_catalog import SANDBOX_NAMES
 from agent_org.harness.context.messages import ToolCall, ToolMessage, UserMessage
 from agent_org.harness.session import ConversationSession, SessionStateError
-from agent_org.harness.capabilities.tools.batch import BatchInput
+from agent_org.harness.worker_dispatch import BatchInput
 from agent_org.harness.capabilities.tools.contracts import SkillSpec, ToolSpec
 from agent_org.harness.plugin_session import ToolPluginSession
 from agent_org.harness.capabilities.tools.plugins import (

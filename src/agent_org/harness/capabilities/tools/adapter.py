@@ -4,7 +4,6 @@ from __future__ import annotations
 from collections.abc import Callable, Collection, Mapping, Sequence
 from contextlib import ExitStack, nullcontext
 from copy import deepcopy
-from functools import partial
 from typing import cast
 
 from ...context.messages import ToolCall, ToolMessage
@@ -97,7 +96,7 @@ class ToolAdapter:
                     context = target.context if isinstance(target, BoundTarget) else target
                     message = self.route(
                         call, functions, auth=credentials.get(call.id),
-                        invoke=partial(invoke_tool, context=context),
+                        context=context,
                     )
                     results.append(finish_call(message, target))
         return results
@@ -109,12 +108,12 @@ class ToolAdapter:
         functions: dict[str, Callable],
         *,
         auth: str | None = None,
-        invoke: Callable[[Callable, dict[str, object], str | None], object] = invoke_tool,
+        context: object | None = None,
     ) -> ToolMessage:
         """调用已通过校验的工具，将结果与原调用号配对。
 
         call 是业务调用，functions 是本次允许的函数表。可选关键字 auth 默认为空。
-        invoke 默认调用独立工具，宿主可传入已关联本次运行环境的执行入口。
+        context 默认无，仅用于本次受控后端操作。技能和远端工具返回数据请求。
         例如 ToolAdapter.route(call, {'echo': echo}) 返回带 call.id 的业务回执。
         """
         function = functions.get(call.name)
@@ -154,7 +153,7 @@ class ToolAdapter:
         try:
             # 快照的工具校验已拒绝未解析的字符串。复制结果以隔离后续调用。
             arguments = cast(dict[str, object], call.arguments)
-            content = deepcopy(invoke(function, arguments, auth))
+            content = deepcopy(invoke_tool(function, arguments, auth, context=context))
         except LogWriteError:
             raise
         except TimeoutError as error:

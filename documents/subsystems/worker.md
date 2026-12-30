@@ -4,7 +4,7 @@
 
 ## 运行时、工具作用域与历史
 
-[宿主](host.md#启动顺序)登记的 [WorkerRuntime](../../src/agent_org/harness/runtime.py) 持有插件开关、Skill 激活状态、MCP 连接和沙箱绑定。它的 [ToolScope](../../src/agent_org/harness/tool_scope.py) 管理私有定义、扩展、批次钩子、可见范围和当前步骤。参见[注册私有工具](tool-usage.md#宿主如何扩展工具目录)和[宿主直接调用](tool-adapter.md#宿主直接调用)。
+[宿主](host.md#启动顺序)登记的 [WorkerRuntime](../../src/agent_org/harness/runtime.py) 持有插件开关、Skill 激活状态、MCP 连接和沙箱绑定。它的 [ToolScope](../../src/agent_org/harness/tool_scope.py) 管理私有定义、扩展、批次钩子、可见范围和当前步骤。[技能状态](../../src/agent_org/harness/worker_skills.py)和[插件开关](../../src/agent_org/harness/worker_plugins.py)共同读取[成员归属与授权数据](../../src/agent_org/harness/plugin_access.py)。Worker 试算开关变更，提交后在同一锁内清除撤权技能的已读状态。试算失败保留原配置和已读记录。参见[注册私有工具](tool-usage.md#宿主如何扩展工具目录)和[宿主直接调用](tool-adapter.md#宿主直接调用)。
 
 **历史归属。** 带 Worker 的 `restore` 或首次 `run` 会向[宿主的历史路径索引](../../src/agent_org/harness/context/history.py)登记解析后的 JSONL 路径。同一 Worker 只能重复登记原路径，其他 Worker 不能认领此路径。[Host](../../src/agent_org/host/application.py) 完成该 Worker 的回收后释放登记。索引只属于这个 Host 实例，不提供跨宿主或跨进程文件锁。
 

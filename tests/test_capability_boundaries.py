@@ -1,6 +1,10 @@
 """逐模块检查架构依赖，另起解释器验证能力层能脱离上层运行。"""
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from functools import partial
+import inspect
+import json
+from tempfile import TemporaryDirectory
 import subprocess
 import sys
 from unittest import TestCase
@@ -13,14 +17,90 @@ from agent_org.harness.capabilities.skills.manager import SkillManager
 from agent_org.harness.capabilities.tools.adapter import ToolAdapter
 from agent_org.harness.capabilities.tools.registry import ToolRegistry
 from agent_org.host import Host
-from check_capabilities import ROOT, check, scan
+from check_capabilities import ROOT, captured_upper, check, check_wiring, scan
+from agent_org.harness.context.messages import ToolCall
+from agent_org.harness.capabilities.tools import SkillSpec
 
 
 class BoundaryTest(TestCase):
     """正向扫描真实源码，反向用新模块、嵌套导入和间接访问检验规则。"""
 
     def test_whole_package(self) -> None:
-        self.assertEqual(scan(), [])
+        self.assertEqual(scan() + check_wiring(), [])
+
+    def test_independent_imports(self) -> None:
+        """分别冷启动，避免先导入协调器掩盖包入口的隐式耦合。"""
+        script = """
+import importlib, sys
+sys.path.insert(0, sys.argv[1])
+base = 'agent_org.harness.capabilities.'
+importlib.import_module(base + sys.argv[2])
+for sibling in ('manager', 'tools.registry', 'tools.adapter', 'plugins.manager', 'skills.manager'):
+    if sibling != sys.argv[2] and base + sibling in sys.modules:
+        raise RuntimeError((sys.argv[2], sibling))
+"""
+        for module in ('tools.adapter', 'tools.registry', 'skills.manager', 'plugins.manager'):
+            with self.subTest(module=module):
+                subprocess.run(
+                    [sys.executable, '-s', '-c', script, str(ROOT.parents[2]), module],
+                    check=True, timeout=30,
+                )
+
+    def test_closure_counterexamples(self) -> None:
+        with Host(sandbox_directory=None) as host:
+            state = host.open_worker('甲')
+            scope = state.scope
+            for value in (
+                lambda: scope.context, state.read_skill,
+                partial(getattr, state, 'scope'), lambda x=state: x,
+            ):
+                self.assertTrue(captured_upper(value))
+
+    def test_skill_request_has_no_runtime(self) -> None:
+        self.assertNotIn('invoke', inspect.signature(ToolAdapter.route).parameters)
+        with Host(sandbox_directory=None) as host:
+            state = host.open_worker('甲', skills=[SkillSpec('tax', '税费', '确认税费')])
+            with patch.object(ToolAdapter, 'route', wraps=ToolAdapter.route) as route:
+                result, = host.tools.execute_tool_calls(
+                    [ToolCall('读', 'skill', {'name': 'tax'})], state=state,
+                )
+            self.assertEqual(result.content, '确认税费')
+            self.assertEqual(captured_upper(route.call_args), [])
+            self.assertFalse(hasattr(state.plugins, 'skill_allowed'))
+
+    def test_legacy_binding_is_data_only(self) -> None:
+        """导入真实的临时旧插件，核对各自身份和公开字段，绑定不能接管执行。"""
+        with TemporaryDirectory() as directory:
+            folder = Path(directory) / 'common'
+            folder.mkdir()
+            metadata = {
+                'id': 'legacy', 'name': '身份', 'description': '只读身份',
+                'registry_path': 'entry.py', 'function_name': 'identity',
+            }
+            (folder / 'plugin.json').write_text(json.dumps(metadata), encoding='utf-8')
+            (folder / 'entry.py').write_text("""
+def bind_tool_adapter(binding):
+    global identity_data
+    identity_data = binding
+    if tuple(binding.__slots__) != ('worker_id',):
+        raise ValueError('多余的运行时接口')
+    try:
+        binding.worker_id = '修改'
+    except AttributeError:
+        return
+    raise ValueError('可写身份')
+
+def identity() -> str:
+    return identity_data.worker_id
+""", encoding='utf-8')
+            with Host(sandbox_directory=None, skills_directory=directory) as host:
+                for identifier in ('甲', '乙'):
+                    state = host.open_worker(identifier)
+                    result, = host.tools.execute_tool_calls(
+                        [ToolCall('检查', 'identity', {})], state=state,
+                    )
+                    self.assertEqual(result.content, identifier)
+
 
     def test_upper_layer_examples(self) -> None:
         for code in (

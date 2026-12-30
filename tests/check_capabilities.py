@@ -1,6 +1,9 @@
 """检查能力层全部 Python 模块的依赖方向、协调职责和类规模。"""
 import ast
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
+from dataclasses import fields, is_dataclass
+from functools import partial
+from types import FunctionType, MethodType, ModuleType
 from importlib.util import resolve_name
 from pathlib import Path
 import re
@@ -208,6 +211,76 @@ def check(relative: Path, source: str) -> list[str]:
     return [f'{relative}:{line} {reason}' for line, reason in sorted(issues)]
 
 
+def check_wiring(root: Path = ROOT.parent) -> list[str]:
+    '''检查能力包外的装配点，防止访问同级服务或直接交出运行时。'''
+    problems: list[str] = []
+    for module, forbidden in (
+        ('worker_plugins', 'skills'), ('worker_skills', 'plugins'), ('runtime', None),
+    ):
+        file = root / (module + '.py')
+        tree = ast.parse(file.read_text(encoding='utf-8-sig'))
+        for node in ast.walk(tree):
+            if forbidden and isinstance(node, ast.Attribute):
+                if node.attr == forbidden:
+                    problems.append(f'{file.name}:{node.lineno} 访问同级 {forbidden}')
+            if forbidden and isinstance(node, ast.ImportFrom):
+                if (node.module or '').split('.')[-1] == 'worker_' + forbidden:
+                    problems.append(f'{file.name}:{node.lineno} 引用了同级模块')
+            if isinstance(node, ast.Call) and ast.unparse(node.func) == 'offer.bind':
+                if len(node.args) != 1 or not isinstance(node.args[0], ast.Call) or (
+                    ast.unparse(node.args[0].func) != 'LegacyBinding'
+                ):
+                    problems.append(f'{file.name}:{node.lineno} 旧插件必须接收只读身份')
+    return problems
+
+
+def captured_upper(value: object) -> list[str]:
+    '''检查具体对象持有的实例、绑定方法、闭包、默认参数和偏函数。
+
+    例如 captured_upper(spec.function) 返回通向上层的路径。跳过模块全局表和解释器栈，
+    避免把同一进程已导入的模块误认为当前对象的持有关系。
+    '''
+    pending = [('入口', value)]
+    seen: set[int] = set()
+    found: list[str] = []
+    while pending:
+        path, item = pending.pop()
+        if id(item) in seen or isinstance(item, (type, ModuleType)):
+            continue
+        seen.add(id(item))
+        if type(item).__name__ in UPPER:
+            found.append(f'{path} -> {type(item).__name__}')
+            continue
+        if isinstance(item, MethodType):
+            pending.append((path + '.__self__', item.__self__))
+            pending.append((path + '.__func__', item.__func__))
+        elif isinstance(item, FunctionType):
+            pending.append((path + '.defaults', item.__defaults__))
+            pending.append((path + '.kwdefaults', item.__kwdefaults__))
+            for name, cell in zip(item.__code__.co_freevars, item.__closure__ or ()):
+                try:
+                    pending.append((path + '.closure.' + name, cell.cell_contents))
+                except ValueError:
+                    continue  # 尚未写入的闭包槽。
+        elif isinstance(item, partial):
+            pending.extend([
+                (path + '.func', item.func), (path + '.args', item.args),
+                (path + '.keywords', item.keywords),
+            ])
+        elif isinstance(item, Mapping):
+            pending.extend((path + '[值]', child) for child in item.values())
+            pending.extend((path + '[键]', key) for key in item)
+        elif isinstance(item, (tuple, list, set, frozenset)):
+            pending.extend((path + '[]', child) for child in item)
+        if is_dataclass(item):
+            pending.extend(
+                (path + '.' + field.name, getattr(item, field.name)) for field in fields(item)
+            )
+        if hasattr(item, '__dict__'):
+            pending.extend((path + '.' + k, v) for k, v in vars(item).items())
+    return found
+
+
 def scan(root: Path = ROOT) -> list[str]:
     """递归检查 root 下全部模块，默认使用仓库能力层。空目录也视为失败。"""
     files = sorted(root.rglob('*.py'))
@@ -220,6 +293,6 @@ def scan(root: Path = ROOT) -> list[str]:
 
 
 if __name__ == '__main__':
-    problems = scan()
+    problems = scan() + check_wiring()
     print('\n'.join(problems) if problems else '能力层依赖和类规模检查通过')
     sys.exit(bool(problems))

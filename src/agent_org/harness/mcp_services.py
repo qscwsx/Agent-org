@@ -6,7 +6,7 @@ import asyncio
 from contextlib import ExitStack
 from threading import Lock
 
-from anyio.from_thread import BlockingPortal, start_blocking_portal
+from anyio.from_thread import start_blocking_portal
 import httpx
 from mcp import ClientSession, types
 from mcp.shared.exceptions import McpError
@@ -22,7 +22,7 @@ from .capabilities.mcp.client import (
     read_catalog,
 )
 from .capabilities.mcp import unknown_result
-from .capabilities.mcp.remote_tools import RemoteTool, remote_spec
+from .capabilities.mcp.remote_tools import RemoteRequest, RemoteTool, remote_spec
 from .capabilities.tools.contracts import ToolSpec
 
 
@@ -32,12 +32,10 @@ class _Binding:
     def __init__(
         self,
         worker: WorkerRuntime,
-        portal: BlockingPortal,
         config: ServiceSelection,
     ) -> None:
-        '''在宿主后台事件循环中构造。例如 _Binding(worker, portal, config)。'''
+        '''在宿主后台事件循环中构造。例如 _Binding(worker, config)。'''
         self.worker: WorkerRuntime = worker
-        self.portal = portal
         self.config = config
         self.changed = asyncio.Event()
         self.ready: asyncio.Future[None] = asyncio.get_running_loop().create_future()
@@ -66,7 +64,7 @@ class _Binding:
         # 同一目录只修改勾选时，保住未变工具的身份，使在途快照继续有效。
         existing = {spec.name: spec for spec in self.specs} if catalog is self.catalog else {}
         specs = tuple(
-            existing.get(tool.public_name) or remote_spec(tool, self.invoke)
+            existing.get(tool.public_name) or remote_spec(tool, self.config.id)
             for tool in catalog
             if tool.name in self.config.tools and tool.issue is None
         )
@@ -79,18 +77,19 @@ class _Binding:
             self.worker.replace_tool_set(removed, added)
         self.catalog, self.specs = catalog, specs
 
-    def invoke(self, tool: RemoteTool, args: dict[str, object]) -> dict[str, object]:
-        '''从 Worker 线程转发一次业务调用。示例：binding.invoke(tool, fields)。'''
-        return self.portal.call(self._call, tool, args)
-
-    async def _call(self, tool: RemoteTool, args: dict[str, object]) -> dict[str, object]:
-        '''发送前核对目录代次和选择，传输异常保留结果未知状态。示例：await binding._call(tool, args)。'''
+    async def call(self, request_data: RemoteRequest) -> dict[str, object]:
+        '''发送前核对目录代次和选择，传输异常保留结果未知状态。示例：await binding.call(data)。'''
+        name = next((
+            spec.name for spec in self.specs
+            if getattr(spec.function, 'remote_ticket', None) == request_data.ticket
+        ), None)
+        tool = next((entry for entry in self.catalog if entry.public_name == name), None)
         if (
             self.worker.closed
             or self.session is None
             or self.changed.is_set()
+            or tool is None
             or tool.name not in self.config.tools
-            or not any(current is tool for current in self.catalog)
         ):
             return {
                 "success": False,
@@ -100,7 +99,7 @@ class _Binding:
                     "message": "工具未获本次准入，请求未发出。",
                 },
             }
-        request = asyncio.create_task(self.session.call_tool(tool.name, args))
+        request = asyncio.create_task(self.session.call_tool(tool.name, request_data.arguments))
         self.pending.add(request)
         try:
             async with asyncio.timeout(configuration.MCP_CALL_TIMEOUT_SECONDS):
@@ -218,7 +217,7 @@ class MCPServices:
                 return previous.status()
             if previous:
                 await previous.stop()
-            binding = _Binding(self._worker, self._portal, config)
+            binding = _Binding(self._worker, config)
             self._bindings[config.id] = binding
             if config.enabled:
                 binding.task = asyncio.create_task(binding.run())
@@ -231,6 +230,19 @@ class MCPServices:
             elif same_endpoint:
                 binding.catalog = previous.catalog
             return binding.status()
+
+    def invoke(self, request: RemoteRequest) -> dict[str, object]:
+        '''在连接所属事件循环按登记身份执行 request。例如 services.invoke(request)。
+
+        目录变化、重连和停用后不能重用旧身份。定义不持有连接、事件循环或运行时。
+        '''
+        return self._portal.call(self._invoke, request)
+
+    async def _invoke(self, request: RemoteRequest) -> dict[str, object]:
+        binding = self._bindings.get(request.service)
+        if binding is None:
+            raise ValueError('MCP_TOOL_UNAVAILABLE')
+        return await binding.call(request)
 
     def statuses(self) -> list[ServiceStatus]:
         '''返回当前会话的服务及逐工具选择。示例：services.statuses()。'''

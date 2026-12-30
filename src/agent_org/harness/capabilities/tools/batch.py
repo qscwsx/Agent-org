@@ -13,7 +13,6 @@ from ...context.messages import ToolCall, ToolMessage
 if TYPE_CHECKING:
     from .contracts import ToolSpec
 
-CallScope: TypeAlias = Callable[[ToolCall], AbstractContextManager[None]]
 BoundCall: TypeAlias = Callable[[ToolCall], AbstractContextManager[object]]
 
 
@@ -50,35 +49,11 @@ def finish_call(message: ToolMessage, target: object) -> ToolMessage:
     return message
 
 
-@dataclass(frozen=True)
-class BatchInput:
-    '''处理器收到的独立批次视图。例如根据 batch.calls 固定本批写入条件。'''
-
-    worker_id: str
-    step_id: str
-    batch_id: str
-    calls: tuple[ToolCall, ...]
-    cancelled: Callable[[], bool]
-    run_id: str | None
-    schemas: dict[str, dict]
-
-
-BatchHandler: TypeAlias = Callable[[BatchInput], AbstractContextManager[CallScope | None]]
-
-
-@dataclass(frozen=True, eq=False)
-class BatchHook:
-    '''按可信注册 ID 选择准备方法。例如 BatchHook(frozenset({'host.echo'}), prepare)。'''
-
-    tool_ids: frozenset[str]
-    prepare: BatchHandler
-
-
 @dataclass(frozen=True, eq=False)
 class CredentialHook:
-    """可信后端按原调用号准备逐项入口，普通钩子仍只接收 BatchInput。
+    """独立适配器按原调用号准备可信后端的逐项入口。
 
-    默认用 tool_ids 限定可信定义。宿主可设置 accepts，改用它判断动态注册的定义。
+    用 tool_ids 限定可信定义。
     prepare 接收已校验的调用、对应凭证和本步函数，返回批次上下文。进入后用其工厂创建
     单项上下文，退出时释放资源。调用示例见独立适配器。
     """
@@ -88,12 +63,9 @@ class CredentialHook:
         [Sequence[ToolCall], Mapping[str, str | None], Mapping[str, Callable]],
         AbstractContextManager[BoundCall],
     ]
-    accepts: Callable[[ToolSpec], bool] | None = None
 
     def matches(self, spec: ToolSpec) -> bool:
-        """固定目录按 ID 匹配，动态作用域可按可信注册定义选择后续新增工具。"""
-        if self.accepts is not None:
-            return self.accepts(spec)
+        """独立目录仅按可信 ID 匹配。"""
         return spec.id in self.tool_ids
 
     def for_calls(

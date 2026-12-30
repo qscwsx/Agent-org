@@ -5,6 +5,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext
 from functools import wraps
 from pathlib import Path
+from threading import Event, Thread
 from typing import TYPE_CHECKING, Protocol, cast
 
 from ..context.history import MessageHistory
@@ -12,6 +13,7 @@ from ..context.messages import AssistantMessage, ToolMessage, UserMessage
 
 if TYPE_CHECKING:
     from .loop import AgentLoop
+    from ..sandbox_tools import SandboxTools
     from ..model.base import ModelAdapter
 
 class RequestDelivery(Protocol):
@@ -77,6 +79,29 @@ class AgentLifecycle:
         self.decorate_results(results)
 
 
+@contextmanager
+def _sandbox_turn(sandbox: SandboxTools, loop: AgentLoop) -> Iterator[None]:
+    """在上层处理沙箱的中断信号，确保阻塞中的模型流和远端请求也能被唤醒。"""
+    wake = Event()
+    finished = Event()
+
+    def interrupt() -> None:
+        wake.wait()
+        if not finished.is_set():
+            loop.request_cancel()
+
+    with sandbox.turn(loop.cancel_event, wake):
+        # 仅沙箱回合需要这个等待者。正常退出和异常退出都要收回，防止影响下一回合。
+        listener = Thread(target=interrupt, name='sandbox-interrupt')
+        listener.start()
+        try:
+            yield
+        finally:
+            finished.set()
+            wake.set()
+            listener.join()
+
+
 def lifecycle_scope(function: Callable[..., AssistantMessage]) -> Callable[..., AssistantMessage]:
     '''为循环方法接入可选沙箱名额与控制边界。例如 @lifecycle_scope 修饰 AgentLoop.run。'''
     @wraps(function)
@@ -85,7 +110,7 @@ def lifecycle_scope(function: Callable[..., AssistantMessage]) -> Callable[..., 
     ) -> AssistantMessage:
         '''进入宿主作用域，在退出时归还名额。例如 loop.run('继续', output_path=path)。'''
         sandbox = getattr(loop.tool_state, 'sandbox_tools', None)
-        turn = sandbox.turn(loop) if sandbox is not None else nullcontext()
+        turn = _sandbox_turn(sandbox, loop) if sandbox is not None else nullcontext()
         output_path = cast(str | Path | None, kwargs.get('output_path'))
         with ExitStack() as stack:
             state = loop.tool_state

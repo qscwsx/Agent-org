@@ -8,11 +8,10 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from functools import wraps
 import inspect
-from threading import RLock
 from typing import Any, Callable
 from weakref import WeakValueDictionary
 
-from ...context.messages import ToolCall, ToolMessage
+from ...context.messages import ToolCall
 from .schema import input_hints
 
 
@@ -38,65 +37,6 @@ def without_extension(function, identifier):
     forwarded.tool_input_extensions = remaining
     forwarded.tool_business_function = original
     return forwarded
-
-
-class ToolExtensions:
-    def __init__(self):
-        self._items = ()
-        self._lock = RLock()
-        self._frozen = False
-
-    def freeze(self):
-        """Fix extension ownership before publishing schemas to a model/client."""
-        with self._lock:
-            self._frozen = True
-
-    def __contains__(self, identifier):
-        return any(item.id == identifier for item in self._items)
-
-    def add(self, extension):
-        """Register an extension once; conflicting IDs fail before publication."""
-        with self._lock:
-            for item in self._items:
-                if item is extension:
-                    return self
-                if item.id == extension.id:
-                    raise ValueError('TOOL_EXTENSION_ID_COLLISION')
-            if self._frozen:
-                raise ValueError('TOOL_EXTENSIONS_ALREADY_PUBLISHED')
-            self._items = (*self._items, extension)
-        return self
-
-    def tools(self, functions):
-        result = list(functions)
-        for extension in self._items:
-            result = extension.tools(result)
-        return result
-
-    def dispatch(self, call, functions, execute, *, cancelled=False):
-        items = self._items
-
-        def invoke(index, current, registry):
-            if index == len(items):
-                return execute(current, registry)
-            return items[index].dispatch(current, registry,
-                lambda next_call, next_registry: invoke(index + 1, next_call, next_registry),
-                cancelled=cancelled)
-
-        return invoke(0, call, functions)
-
-    def rejected(self, call, functions, result):
-        """Let owners audit/refine a rejection without entering execution hooks."""
-        for extension in self._items:
-            callback = getattr(extension, 'on_rejected', None)
-            if callback is not None:
-                replacement = callback(call, functions, result)
-                if replacement is not None:
-                    if (not isinstance(replacement, ToolMessage) or replacement.tool_call_id != call.id
-                            or not isinstance(replacement.content, dict) or replacement.content.get('success') is not False):
-                        raise ValueError('TOOL_REJECTION_MUST_REMAIN_REJECTED')
-                    result = replacement
-        return result
 
 
 class InputExtension:
@@ -164,17 +104,21 @@ call; it can validate business state, record results, or reject before execution
         self._cache[key] = decorated
         return decorated
 
-    def dispatch(self, call, functions, execute, *, cancelled=False):
+    def extract(
+        self, call: ToolCall, functions: dict[str, Callable],
+    ) -> tuple[ToolCall, dict[str, Callable], CallContext | None]:
+        '''从 call 提取已校验的扩展字段并还原 functions 中的目标，不接收执行回调。
+
+        例如 current, entries, metadata = extension.extract(call, functions)。
+        未命中时 metadata 为 None，保留原调用。
+        '''
         function = functions.get(call.name)
-        definitions = getattr(function, 'tool_input_extensions', {})
-        definition = definitions.get(self.id)
-        if definition is None:
-            return execute(call, functions)
-        # 工具已按发布时的扩展约束校验。这里只提取元数据，避免再次验证同一字段。
+        if self.id not in getattr(function, 'tool_input_extensions', {}):
+            return call, functions, None
         arguments = deepcopy(call.arguments)
         present = self.field in arguments
         value = arguments.pop(self.field, None)
         target = without_extension(function, self.id)
-        next_call = lambda: execute(ToolCall(call.id, call.name, arguments), {**functions, call.name: target})
-        context = CallContext(call.id, call.name, {self.id: {self.field: value}} if present else {}, deepcopy(arguments))
-        return self.around(context, next_call) if self.around else next_call()
+        metadata = {self.id: {self.field: value}} if present else {}
+        context = CallContext(call.id, call.name, metadata, deepcopy(arguments))
+        return ToolCall(call.id, call.name, arguments), {**functions, call.name: target}, context

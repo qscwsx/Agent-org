@@ -11,15 +11,16 @@ from uuid import uuid4
 
 from . import configuration
 from .worker_plugins import PluginBindings
-from .capabilities.plugins.legacy import load_local
+from .plugin_access import PluginAccess
+from .capabilities.plugins.legacy import LegacyBinding, load_local
 from .capabilities.sources import DirectoryEntry
 from .worker_skills import SkillState
-from .capabilities.tools.batch import BatchHandler
-from .capabilities.tools.contracts import SkillSpec, ToolSpec, tool_spec
-from .capabilities.tools.extensions import ToolExtensions
+from .worker_dispatch import BatchHandler
+from .capabilities.tools.contracts import SkillRequest, SkillSpec, ToolSpec, tool_spec
+from .worker_dispatch import ToolExtensions
 from .capabilities.tools.plugins import ToolPluginManifest
 from .capabilities.tools.registry import ToolNamespace
-from .tool_scope import ToolNotes, ToolScope, WorkerSnapshot
+from .tool_scope import SandboxHook, ToolNotes, ToolScope, WorkerSnapshot
 
 if TYPE_CHECKING:
     from agent_org.sandbox import SandboxManager
@@ -63,6 +64,7 @@ class WorkerRuntime:
         self._task_key: tuple[str, str] | None = None
         self._mcp: MCPServices | None = None
         self.sandbox_tools: SandboxTools | None = None
+        self._detach_hook: Callable[[], None] | None = None
         self.context_directory: Path | None = None
         self.context_facts: Callable[[], dict[str, object]] | None = None
         self.image_inputs_enabled: bool = False
@@ -76,8 +78,14 @@ class WorkerRuntime:
         self.allowed_builtins: frozenset[str] | None = (
             None if allowed_builtins is None else frozenset(allowed_builtins)
         )
-        self.plugins: PluginBindings = PluginBindings(self)
-        self.skills: SkillState = SkillState(self)
+        access = PluginAccess(
+            capabilities.plugins.entries, self.allowed_plugins, self.allowed_skills,
+        )
+        excluded = frozenset()
+        if self.allowed_builtins is not None:
+            excluded = capabilities.builtin_names - self.allowed_builtins
+        self.plugins: PluginBindings = PluginBindings(self.scope, access, excluded)
+        self.skills: SkillState = SkillState(self, access)
         self._cleanup.callback(self.plugins.close)
         self._cleanup.callback(self.skills.close)
         try:
@@ -157,9 +165,13 @@ class WorkerRuntime:
             if previous is not None:
                 if not previous.session.closed:
                     raise ValueError('SANDBOX_ALREADY_BOUND')
-                previous.close()
+                self._release_sandbox()
             bound = SandboxTools(session)
-            bound.install(self.registry.specs(), register=scope.install_hook)
+            with ExitStack() as rollback:
+                rollback.callback(bound.close)
+                bound.install(self.registry.specs())
+                self._detach_hook = scope.install_hook(SandboxHook())
+                rollback.pop_all()
             self.sandbox_tools = bound
             self._task_key = task
             if previous is None:
@@ -169,13 +181,15 @@ class WorkerRuntime:
                     if self.sandbox_tools is not None:
                         self.sandbox_tools.interrupt()
 
-                def release() -> None:
-                    '''运行时收尾时调用 release()，卸下当前代回调。'''
-                    if self.sandbox_tools is not None:
-                        self.sandbox_tools.close()
-
-                self.add_cleanup(release, interrupt=interrupt)
+                self.add_cleanup(self._release_sandbox, interrupt=interrupt)
             return bound
+
+    def _release_sandbox(self) -> None:
+        if self._detach_hook is not None:
+            self._detach_hook()
+            self._detach_hook = None
+        if self.sandbox_tools is not None:
+            self.sandbox_tools.close()
 
     @contextmanager
     def turn(self, cancel: Callable[[], None]) -> Iterator[None]:
@@ -290,6 +304,24 @@ class WorkerRuntime:
             )
         return target
 
+    def resolve_request(self, function: Callable, content: object) -> object:
+        '''处理当前已准入定义 function 返回的内部请求，普通结果原样返回。
+
+        例如 resolve_request(skill, request) 按本会话权限读取正文。远端请求还需核对登记身份。
+        '''
+        if getattr(function, 'loads_skills', False) and isinstance(content, SkillRequest):
+            return self.read_skill(content.name, include_location=True)
+        ticket = getattr(function, 'remote_ticket', None)
+        if ticket is not None:
+            from .capabilities.mcp.remote_tools import RemoteRequest
+
+            if isinstance(content, RemoteRequest):
+                services = self._mcp
+                if services is None or ticket != content.ticket:
+                    raise ValueError('MCP_TOOL_UNAVAILABLE')
+                return services.invoke(content)
+        return content
+
     def environment_for(self, snapshot: WorkerSnapshot) -> str:
         """单独生成本步的环境说明。例如 state.environment_for(snapshot)，未挂载返回空串。"""
         bound = self.sandbox_tools
@@ -322,7 +354,7 @@ class WorkerRuntime:
         with ExitStack() as rollback:
             rollback.callback(offer.release)
             if offer.bind is not None:
-                offer.bind(self)
+                offer.bind(LegacyBinding(self.worker_id))
             if content is not None:
                 self.skills.validate_content(content, offer.specs)
             if entry.manifest is None:
@@ -387,11 +419,20 @@ class WorkerRuntime:
         legacy_tools: Mapping[str, bool] | None = None,
     ) -> None:
         """委派给 plugins。示例 state.configure_plugins({'builtin.skills': False})。"""
-        return self.plugins.configure_plugins(enabled, legacy_tools=legacy_tools)
+        self._configure(enabled, legacy_tools)
+
+    def _configure(
+        self, enabled: Mapping[str, bool] | None, tools: Mapping[str, bool] | None,
+    ) -> None:
+        # 试算失败不能丢失已读状态。提交和撤销本地绑定使用同一把锁。
+        with self._lock, self.capabilities.domain.lock:
+            with self.plugins.configure(enabled, legacy_tools=tools) as retired:
+                self.validate_catalog()
+            self.skills.forget(retired)
 
     def configure_tools(self, enabled: Mapping[str, bool]) -> None:
         """委派给 plugins。示例 state.configure_tools({'echo': False})。"""
-        return self.plugins.configure_tools(enabled)
+        self._configure(None, enabled)
 
     def restrict_tools(
         self,

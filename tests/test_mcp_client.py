@@ -17,6 +17,7 @@ import uvicorn
 
 from agent_org.host import Host
 from sandbox_catalog import SANDBOX_NAMES
+from check_capabilities import captured_upper
 from agent_org.harness.context.messages import ToolCall, ToolMessage
 from agent_org.harness.session import ConversationSession
 from agent_org.harness.agent_loop.loop import AgentLoop
@@ -68,6 +69,7 @@ class ClientTest(unittest.TestCase):
         self.assertEqual(self.services.configure(self.config).state, "connected")
         snapshot = self.adapter.snapshot(state=self.state)
         spec = next(t for t in snapshot.specs if t.name == "mcp__quotes__read")
+        self.assertEqual(captured_upper(spec), [])
         params = spec.model_schema()["function"]["parameters"]
         fields = {"currency": "CNY", "purpose": "核对报价"}
         self.assertEqual(set(params["required"]), set(fields))

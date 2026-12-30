@@ -404,9 +404,40 @@ class SandboxHarnessTest(TestCase):
         self.assertEqual(len(session.written), 1)
         self.assertEqual(other.written, [])
 
+    def test_sandbox_callbacks_stop_at_backend(self) -> None:
+        """真实准备批次时检查作用域标记、沙箱回调和适配器参数，含活动回合。"""
+        from check_capabilities import captured_upper
+        from agent_org.harness.capabilities.tools.adapter import ToolAdapter
+        from agent_org.harness.tool_scope import SandboxHook
+
+        session, state = self.new('隔离')
+        hook, = state.scope.hooks
+        self.assertIsInstance(hook, SandboxHook)
+        self.assertEqual(vars(hook), {})
+        bound = state.sandbox_tools
+        self.assertIsNotNone(bound)
+        observed: list[str] = []
+        route = ToolAdapter.route
+
+        def inspect_route(*args: object, **kwargs: object) -> ToolMessage:
+            observed.extend(captured_upper((args, kwargs)))
+            return route(*args, **kwargs)
+
+        cancel, wake = Event(), Event()
+        with bound.turn(cancel, wake), patch.object(ToolAdapter, 'route', inspect_route):
+            self.assertEqual(captured_upper(bound.before_tool_batch), [])
+            call = ToolCall('读取', 'read_file', {'path': '报价'})
+            message, = state.engine.execute_tool_calls([call], state=state, auth=session.session_id)
+            self.assertTrue(message.content['success'])
+            bound.interrupt_agent()
+            self.assertTrue(cancel.is_set() and wake.is_set())
+        self.assertEqual(observed, [])
+        self.assertIsNone(bound._cancel)
+        self.assertIsNone(bound._wake)
+
     def test_credentials_do_not_reach_hooks_or_unrelated_tools(self) -> None:
         """同批普通钩子只拿到业务参数，自定义凭证工具不自动获得沙箱身份。"""
-        from agent_org.harness.capabilities.tools.batch import BatchInput
+        from agent_org.harness.worker_dispatch import BatchInput
         from agent_org.harness.capabilities.tools.contracts import credential_tool
 
         session, state = self.new('报价')

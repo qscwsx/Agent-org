@@ -5,7 +5,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 import json
 from pathlib import Path
-from threading import Lock, get_ident
+from threading import Event, Lock, get_ident
 from typing import TYPE_CHECKING, TypeAlias
 from weakref import WeakValueDictionary
 
@@ -22,7 +22,6 @@ from .capabilities.tools.contracts import ToolSpec
 
 if TYPE_CHECKING:
     from agent_org.sandbox import SandboxSession
-    from .agent_loop.loop import AgentLoop
     from .capabilities.tools.snapshot import ToolSnapshot
     from .capabilities.tools.builtin.common.view_image import ScreenshotReader
 
@@ -67,7 +66,8 @@ def sandbox_binding(
     """
     bound = SandboxTools(session)
     try:
-        yield bound.install(specs)
+        ids = bound.install(specs)
+        yield CredentialHook(ids, bound.before_tool_batch)
     finally:
         bound.close()
 
@@ -91,9 +91,9 @@ class SandboxTools:
         self._resources = ExitStack()
         self._lock = Lock()
         self._candidates: set[str] = self.ledger.active_jobs()
-        self._loop: AgentLoop | None = None
+        self._cancel: Event | None = None
+        self._wake: Event | None = None
         self._users: int = 0
-        self._remove_hook: Callable[[], None] | None = None
         self._closing: bool = False
         self.detached = False
         self._owner_key = (session.manager.state_directory.resolve(), session.session_id)
@@ -108,17 +108,11 @@ class SandboxTools:
                 self.session.interrupt_agent = lambda: None
                 self.session.approval_wait = nullcontext
 
-    def install(
-        self,
-        specs: Sequence[ToolSpec],
-        *,
-        register: Callable[[CredentialHook], Callable[[], None]] | None = None,
-    ) -> CredentialHook:
-        """按 specs 的可信标记准备入口，安装中断与事件订阅，返回后端处理器。
+    def install(self, specs: Sequence[ToolSpec]) -> frozenset[str]:
+        """从 specs 取得可信工具 ID 并登记后端资源，失败时撤销订阅。
 
-        关键字 register 默认不注册，宿主传入作用域的安装方法，失败时回滚订阅。
-        例如 hook = bound.install(snapshot.specs)。同一代只允许一个持有者。
-        使用者须在最后一次调用后通过 close() 释放资源。
+        例如 ids = bound.install(snapshot.specs)。同一代只允许一个持有者，
+        用完后通过 close() 释放。调用方自行管理作用域的装卸。
         """
         if self.session.closed:
             raise ValueError('SANDBOX_SESSION_CLOSED')
@@ -138,16 +132,8 @@ class SandboxTools:
                 preparing.callback(self.session.subscribe_events(self.event))
             self.session.interrupt_agent = self.interrupt_agent
             self.session.approval_wait = lambda: self.scheduler.waiting('WAITING_APPROVAL')
-            # Worker 可能在挂载后登记私有工具。独立调用方只允许指定目录。
-            hook = CredentialHook(
-                tool_ids, self.before_tool_batch,
-                accepts=_needs_binding if register is not None else None,
-            )
-            if register is not None:
-                self._remove_hook = register(hook)
-                preparing.callback(self._detach_hook)
             self._resources = preparing.pop_all()
-        return hook
+        return tool_ids
 
     def description(self) -> dict[str, object]:
         """读取环境说明，已关闭的对象不再访问宿主句柄。"""
@@ -206,9 +192,9 @@ class SandboxTools:
     def interrupt_agent(self) -> None:
         '''宿主暂停或关闭时唤醒名额等待并中断在途模型流。示例：session.pause() 触发。'''
         with self._lock:
-            loop = self._loop
-        if loop is not None:
-            loop.request_cancel()
+            if self._cancel is not None and self._wake is not None:
+                self._cancel.set()
+                self._wake.set()
         self.scheduler.wake()
 
     @contextmanager
@@ -228,39 +214,36 @@ class SandboxTools:
                 self._release_resources()
 
     @contextmanager
-    def turn(self, loop: AgentLoop) -> Iterator[None]:
-        '''将完整模型回合登记为在途操作。示例：with bound.turn(loop): loop.run(...)。'''
+    def turn(self, cancel: Event, wake: Event) -> Iterator[None]:
+        """按 cancel 登记回合，在会话中断时设置 cancel 和唤醒信号 wake。
+
+        例如 with bound.turn(cancel, wake) 占用调度名额。这里只保留信号，不接收执行者。
+        """
         with self._lock:
-            if self._loop is not None:
+            if self._cancel is not None:
                 raise RuntimeError('AGENT_TURN_BUSY')
-            self._loop = loop
+            self._cancel = cancel
+            self._wake = wake
         try:
             with (
                 self._using_binding(),
                 self.session.dispatch_scope(),
-                self.scheduler.turn(self.agent_id, loop.cancel_event),
+                self.scheduler.turn(self.agent_id, cancel),
             ):
                 try:
                     yield
                 finally:
-                    if loop.cancel_event.is_set():
+                    if cancel.is_set():
                         self.ledger.interrupted()
         finally:
             with self._lock:
-                self._loop = None
-
-    def _detach_hook(self) -> None:
-        """撤下旧代前置入口；原批次按已持有的上下文收尾。例如关闭或换代时调用。"""
-        with self._lock:
-            remove, self._remove_hook = self._remove_hook, None
-        if remove is not None:
-            remove()
+                self._cancel = None
+                self._wake = None
 
     def close(self) -> None:
         """卸载本接入方的回调与订阅，沙箱会话由其创建者管理。"""
         if self.detached:
             return
-        self._detach_hook()
         with self._lock:
             if self._closing:
                 return
@@ -495,7 +478,7 @@ class SandboxTools:
                     quiet_in_batch[internal] = quiet
             paused = name in {'powershell', 'wait_job'} and (
                 raw.get('wake_reason') == 'interrupted' or
-                (self._loop is not None and self._loop.cancel_event.is_set())
+                (self._cancel is not None and self._cancel.is_set())
             )
         return result, paused
 

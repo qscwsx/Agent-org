@@ -46,6 +46,8 @@ reply = conversation.run(
 
 [回合入口](../../src/agent_org/harness/agent_loop/lifecycle.py)先保证每个 Worker 同时只有一个回合。挂载沙箱的回合还会进入 [AgentScheduler](../../src/agent_org/harness/sandbox_scheduler.py)。同一进程按沙箱状态目录的绝对路径复用调度器。未挂载沙箱的回合及宿主在回合外的直接工具调用均不占用这组名额。
 
+Worker 的沙箱钩子只标记本代挂载。准备批次时在作用域内确认挂载仍有效，再取得本批后端入口。沙箱只保存当前回合的取消和唤醒事件。每个活动沙箱回合由上层创建一个等待线程，在中断时通知模型流和工具调用，回合退出时唤醒并回收该线程。沙箱后端不保存 AgentLoop 或作用域撤销回调。
+
 | 时点 | 调度行为 |
 | --- | --- |
 | 开始回合 | `READY` 队列按入队顺序分配 `MAX_ACTIVE_AGENTS` 个名额，取得名额后进入 `RUNNING`。 |
