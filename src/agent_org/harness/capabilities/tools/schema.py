@@ -37,7 +37,7 @@ def input_hints(function: Callable, signature: inspect.Signature) -> dict[str, o
 def freeze_input(function: Callable) -> Callable:
     """为本次注册固定业务字段。例如 freeze_input(read_file) 保留当前宿主的读取上限。
 
-    不修改原函数。显式远端定义和兼容操作分支继续由各自的契约提供字段。
+    不修改原函数。远端定义和工具显式声明的操作分支由各自的契约提供字段。
     """
     if getattr(function, 'mcp_input_schema', None) is not None:
         return function
@@ -204,6 +204,3 @@ def validation_schema(
         ]
     schema['x-input-extensions'] = deepcopy(getattr(function, 'tool_input_extensions', {}))
     return schema
-
-
-from .execution_contract import WSL_OPERATION_SCHEMAS

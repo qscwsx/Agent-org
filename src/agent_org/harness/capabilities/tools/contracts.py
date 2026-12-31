@@ -27,7 +27,7 @@ def invoke_tool(
     例如 invoke_tool(echo, {'value': '甲'}, None) 向 echo 传入 value 并返回甲。
     """
     if operation_schemas(function):
-        # 兼容操作分支，业务参数归入内层，包装器显式声明的参数仍在外层。
+        # 显式声明操作分支的工具将业务参数归入内层，包装器声明的参数仍在外层。
         wrapped = internal_arguments(arguments)
         payload = wrapped['arguments']
         for name in inspect.signature(function).parameters:

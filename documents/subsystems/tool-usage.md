@@ -67,7 +67,7 @@
 
 **Worker 私有定义。** 调用 `remove = state.register_tools([echo])` 注册私有工具，`remove()` 只撤销本次注册，不能删除后来注册的同名工具。支持函数或 `ToolSpec`，整组检查公开字段、名称和定义 ID 冲突。更新同一来源的工具组时，用 `state.replace_tool_set(old, new)` 原子替换，`old` 传上次注册的 `ToolSpec` 实例，按对象身份匹配，失败时恢复原表。替换时仍应用累计的范围限制和包装。注册和替换由 Worker 管理。内存 Skill 可用 `state.register_skills([guide])` 登记，`guide` 是可附带工具的 `SkillSpec`。[Worker 注册入口](../../src/agent_org/harness/runtime.py) · [定义与撤销](../../src/agent_org/harness/capabilities/tools/registry.py)
 
-**字段与说明。** 本地工具按函数签名、文档字符串和 `Annotated` 约束生成 Schema。[运行时包装器](../../src/agent_org/harness/capabilities/tools/contracts.py)从发布签名移除内部参数，调用时由可信代码补齐，包装受保护工具时要保留注入路径。旧版常驻插件可在 `tool_instructions` 中将函数名映射到说明文件，直接注册时可用 `with_instructions(function, path)`。Skill 的说明写入正文。`tool-example` 块包含 `tool`、`intent`、`arguments`，按可见工具的 Schema 校验后渲染。旧版 WSL 操作契约只在注册对应函数后生效，内置清单没有 `wsl` 工具。[说明与示例渲染](../../src/agent_org/harness/capabilities/tools/documentation.py) · [兼容契约](../../src/agent_org/harness/capabilities/tools/operation_contracts.py)
+**字段与说明。** 本地工具按函数签名、文档字符串和 `Annotated` 约束生成 Schema。[运行时包装器](../../src/agent_org/harness/capabilities/tools/contracts.py)从发布签名移除内部参数，调用时由可信代码补齐，包装受保护工具时要保留注入路径。旧版常驻插件可在 `tool_instructions` 中将函数名映射到说明文件，直接注册时可用 `with_instructions(function, path)`。Skill 的说明写入正文。`tool-example` 块包含 `tool`、`intent`、`arguments`，按可见工具的 Schema 校验后渲染。工具通过 `tool_operation_schemas` 显式声明多操作参数时，模型提交与 `operation` 同级的业务字段，执行前由框架重组。函数名不决定操作分支。[说明与示例渲染](../../src/agent_org/harness/capabilities/tools/documentation.py) · [操作分支](../../src/agent_org/harness/capabilities/tools/operation_contracts.py)
 
 ### 声明沙箱工具
 

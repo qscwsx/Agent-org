@@ -15,6 +15,48 @@ def echo(value: str) -> str:
 class IndependentAdapterTest(TestCase):
     """只使用普通函数和内存中的测试后端。"""
 
+    def test_name_does_not_select_operation_schema(self) -> None:
+        """同名普通函数按自己的签名接收参数，旧操作不能触发执行。"""
+        seen: list[str] = []
+
+        def wsl(operation: str, arguments: dict[str, str]) -> str:
+            """只在内存里记录一项普通操作。"""
+            seen.append(operation)
+            return arguments['text']
+
+        adapter = ToolAdapter([wsl])
+        schema = adapter.snapshot().schemas()['wsl']
+        self.assertEqual(set(schema['properties']), {'operation', 'arguments'})
+        self.assertNotIn('enum', schema['properties']['operation'])
+        rejected, accepted = adapter.execute_tool_calls([
+            ToolCall('旧', 'wsl', {'operation': 'execute', 'command': 'example'}),
+            ToolCall('新', 'wsl', {'operation': 'show', 'arguments': {'text': '回显'}}),
+        ])
+        self.assertEqual(rejected.content['error']['code'], 'INVALID_TOOL_ARGUMENTS')
+        self.assertEqual(accepted.content, '回显')
+        self.assertEqual(accepted.tool_capabilities, ())
+        self.assertEqual(seen, ['show'])
+
+    def test_explicit_operation_schema(self) -> None:
+        """独立工具仍可自行声明操作和相应的扁平业务参数。"""
+        def labels(operation: str, arguments: dict[str, str]) -> str:
+            return operation + arguments['text']
+
+        labels.tool_operation_schemas = {
+            'show': {
+                'type': 'object',
+                'properties': {'text': {'type': 'string'}},
+                'required': ['text'],
+            },
+        }
+        adapter = ToolAdapter([labels])
+        valid, missing = adapter.execute_tool_calls([
+            ToolCall('有', 'labels', {'operation': 'show', 'text': '甲'}),
+            ToolCall('缺', 'labels', {'operation': 'show'}),
+        ])
+        self.assertEqual(valid.content, 'show甲')
+        self.assertEqual(missing.content['error']['code'], 'INVALID_TOOL_ARGUMENTS')
+
     def test_independent_catalog_and_results(self) -> None:
         """查询目录和执行一批调用均不需要 Worker 或回合。"""
         tools = ToolAdapter([echo])

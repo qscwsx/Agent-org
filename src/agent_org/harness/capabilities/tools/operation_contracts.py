@@ -1,26 +1,17 @@
-"""Flat model parameters; internal operation dispatch remains an implementation detail."""
-import inspect
+"""读取工具自己声明的操作分支，并在调用前重组已校验的参数。"""
+from collections.abc import Callable, Mapping
 
 
-def contracts(name):
-    # Common execution contracts remain available to explicitly named legacy tools.
-    # Business plugins attach their own schemas during trusted registration.
-    from .execution_contract import WSL_OPERATION_SCHEMAS
-    return WSL_OPERATION_SCHEMAS if name == 'wsl' else None
+def operation_schemas(function: Callable) -> Mapping[str, dict[str, object]] | None:
+    """返回 function 显式声明的操作分支。例如 operation_schemas(echo) 默认返回 None。"""
+    return getattr(function, 'tool_operation_schemas', None)
 
 
-def operation_schemas(function):
-    explicit = getattr(function, 'tool_operation_schemas', None)
-    if explicit:
-        return explicit
-    parameters = inspect.signature(function).parameters
-    if 'operation' in parameters and 'arguments' in parameters:
-        return contracts(function.__name__)
-    return None
+def internal_arguments(parameters: Mapping[str, object]) -> dict[str, object]:
+    """按操作入口的约定重组 parameters，禁止再嵌套一层 arguments。
 
-
-def internal_arguments(parameters):
-    """Convert validated flat business fields for the existing internal dispatcher."""
+    例如 internal_arguments({'operation': 'show', 'text': '甲'}) 将 text 放入 arguments。
+    """
     if 'arguments' in parameters:
         raise ValueError('NESTED_TOOL_ARGUMENTS_NOT_ALLOWED')
     return {'operation': parameters.get('operation'),
