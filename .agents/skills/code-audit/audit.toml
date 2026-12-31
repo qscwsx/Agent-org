@@ -1,0 +1,39 @@
+# 限定名按源码根目录下的 Python 导入路径填写，不导入运行时对象。
+entries = ["agent_org.__main__.main"]
+test_entries = []
+public = [
+    "agent_org.host.application.Host",
+    "agent_org.host.application.Host.open_mcp",
+    "agent_org.harness.session.ConversationSession",
+    "agent_org.harness.session.ConversationSession.restore",
+    "agent_org.harness.session.ConversationSession.run",
+    "agent_org.harness.session.ConversationSession.resume",
+    "agent_org.harness.session.ConversationSession.pause",
+    "agent_org.harness.session.ConversationSession.interject",
+    "agent_org.harness.session.ConversationSession.request_cancel",
+    "agent_org.harness.model.protocol_model.ProtocolModel",
+    "agent_org.harness.model.protocol_model.ProtocolModel.stream",
+    "agent_org.harness.model.protocol_model.ProtocolModel.invoke",
+    "agent_org.harness.mcp_services.MCPServices.configure",
+    "agent_org.harness.mcp_services.MCPServices.statuses",
+    "agent_org.harness.capabilities.mcp.client.test_connection",
+    "agent_org.harness.capabilities.mcp.client.ServiceSelection",
+    # 已安装插件可通过旧路径导入。对应模块的 __all__ 给出保留的符号。
+    "agent_org.harness.capabilities.tools.browser_paths",
+    "agent_org.harness.capabilities.tools.image_base64",
+    "agent_org.harness.capabilities.tools.adapter.ToolAdapter",
+    "agent_org.harness.capabilities.tools.adapter.ToolAdapter.snapshot",
+    "agent_org.harness.capabilities.tools.adapter.ToolAdapter.execute_tool_calls",
+    "agent_org.harness.capabilities.tools.builtin.sandbox_definitions",
+    "agent_org.harness.capabilities.tools.documentation.with_instructions",
+]
+decorators = ["agent_org.harness.capabilities.tools.decorators.tool"]
+exclude = [".tox", ".nox", ".pytest_cache", ".mypy_cache", ".ruff_cache", "*.generated.py"]
+# 注册给第三方 SDK 的回调。只从实际可达的注册点沿边传播。
+dynamic = [
+    ["agent_org.harness.capabilities.mcp.client.open_session",
+     "agent_org.harness.capabilities.mcp.client.open_session.notified"],
+]
+
+# 每个键是完整限定名，值是保留理由。豁免不增加入口。
+[exemptions]

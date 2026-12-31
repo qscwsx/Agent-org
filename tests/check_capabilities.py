@@ -214,13 +214,28 @@ def check(relative: Path, source: str) -> list[str]:
 
 
 def check_wiring(root: Path = ROOT.parent) -> list[str]:
-    '''检查能力包外的装配点，防止访问同级服务或直接交出运行时。'''
+    """读取 root 下的装配点。默认检查当前 Harness，例 check_wiring() 返回违例列表。"""
+    return check_wiring_sources({
+        name: (root / name).read_text(encoding='utf-8-sig') for name in WIRING
+    })
+
+
+WIRING: dict[str, str | None] = {
+    'worker_plugins.py': 'skills', 'worker_skills.py': 'plugins', 'runtime.py': None,
+}
+
+
+def check_wiring_sources(sources: Mapping[str, str]) -> list[str]:
+    """检查快照内装配点的同级访问和旧回调，避免把历史版本与工作区混用。
+
+    sources 按文件名提供源码，调用方负责选择范围。语法错误直接上报。
+    例如 check_wiring_sources({'runtime.py': 'offer.bind'}) 返回一项违例。
+    """
     problems: list[str] = []
-    for module, forbidden in (
-        ('worker_plugins', 'skills'), ('worker_skills', 'plugins'), ('runtime', None),
-    ):
-        file = root / (module + '.py')
-        tree = ast.parse(file.read_text(encoding='utf-8-sig'))
+    for name, text in sources.items():
+        forbidden = WIRING[name]
+        file = Path(name)
+        tree = ast.parse(text, filename=name)
         for node in ast.walk(tree):
             if forbidden and isinstance(node, ast.Attribute):
                 if node.attr == forbidden:

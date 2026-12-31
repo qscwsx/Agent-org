@@ -1,0 +1,256 @@
+<!doctype html><!-- code-audit graph v1 -->
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>调用关系图 · Agent-org</title>
+<style>
+/* 三栏展示单个符号的上下游，长名称通过换行保留完整语义。 */
+* { box-sizing: border-box }
+:root { font: 14px "Segoe UI","Microsoft YaHei",sans-serif; color:#1a3141; background:#f5f7f8 }
+body,h1,h2,p { margin:0 }
+button,input,select { font:inherit; color:inherit }
+button,select { cursor:pointer }
+button { background:none; border:0; text-align:left }
+button:disabled { cursor:default; opacity:.48 }
+button:focus-visible,select:focus,input:focus { outline:2px solid #0b847f }
+header,.actions,.legend,.meta { display:flex; align-items:center; gap:14px; flex-wrap:wrap }
+header { padding:18px 26px; background:#142d3b; color:white; justify-content:space-between }
+h1 { font-size:19px; font-weight:600 }
+header small { font:13px Consolas,monospace; color:#9ddbd6; letter-spacing:1px }
+#stats { font-size:13px; color:#d3e5ea }
+main { display:grid; grid-template-columns:275px minmax(0,1fr); height:calc(100vh - 64px) }
+aside { background:white; border-right:1px solid #d9e1e6; padding:19px 14px;
+        display:flex; flex-direction:column; min-height:0 }
+input,select { display:block; width:100%; border:1px solid #ccdade; border-radius:6px;
+               padding:9px; background:white; margin-bottom:10px }
+#matches { color:#627683; font-size:12px; margin:4px 0 10px }
+#list { overflow:auto; flex:1 }
+[data-state] { --tone:#757f92 }
+[data-state=live] { --tone:#00816e }
+[data-state=dead] { --tone:#bf4c2f }
+[data-state=maybe],[data-state=local] { --tone:#a46b03 }
+[data-state=tested] { --tone:#6854b8 }
+.dot { width:8px; height:8px; background:var(--tone); display:inline-block;
+       border-radius:50%; margin-right:6px; flex:none }
+.row { display:block; padding:10px; width:100%; border-radius:5px; overflow-wrap:anywhere }
+.row:hover,.card:hover { background:#edf6f7 }
+.row[aria-current=true] { background:#dbefed }
+.row b,.card b { font:600 13px Consolas,monospace }
+.row small,.card small { display:block; color:#647884; font-size:11px; margin-top:4px }
+article { padding:24px 28px; overflow:auto }
+.actions { justify-content:space-between; margin-bottom:19px }
+.actions button,#island { background:white; border:1px solid #d9e1e6; border-radius:6px;
+                          padding:7px 11px; font-size:13px }
+.legend,.meta { color:#5c7381; font-size:12px }
+h2 { font:600 20px Consolas,monospace; overflow-wrap:anywhere; margin-bottom:9px }
+.meta { overflow-wrap:anywhere }
+#island { margin-top:12px; color:#9f472c }
+#canvas { position:relative; background:white; border:1px solid #d9e1e6; margin-top:20px;
+          border-radius:10px; padding:20px 18px 26px }
+#columns,.heads { display:grid; grid-template-columns:29% 30% 29%; gap:6%; position:relative }
+.heads { color:#647884; font-size:12px; text-align:center; margin-bottom:19px }
+#columns { align-items:center; min-height:240px }
+#edges { position:absolute; inset:0; width:100%; height:100%; pointer-events:none }
+.stack { display:grid; gap:11px; min-width:0; z-index:1 }
+.card { padding:12px; border-radius:7px; border:1px solid #d6e0e4;
+        border-left:3px solid var(--tone);
+        background:#fff; width:100%; overflow-wrap:anywhere; min-width:0 }
+.card em { color:var(--tone); display:block; margin-top:6px; font:12px "Microsoft YaHei" }
+.heads button { color:#06776e; font-size:15px; padding:1px 8px }
+.heads button:disabled { color:#a2b0bb }
+#tests { display:inline-block; width:auto; margin:0; accent-color:#087d78 }
+#island { overflow-wrap:anywhere; max-width:100% }
+#focus .card { background:#153948; color:white; border-color:#153948; padding:18px }
+#focus small,#focus em { color:#cbe6ea }
+.note { font-size:12px; line-height:1.9; color:#59717f; margin-top:14px }
+.empty { color:#7b8b97; text-align:center; font-size:13px }
+@media(max-width:850px){
+ main { display:block; height:auto }
+ aside { height:245px; border:0 }
+ article { padding:16px }
+ #canvas { overflow:auto; padding:16px 10px }
+ #columns,.heads { min-width:570px }
+}
+</style>
+</head>
+<body>
+<header><div class="actions" style="margin:0"><small>AGENT-ORG</small>
+<h1>调用关系图</h1></div><span id="stats"></span></header>
+<main>
+<aside>
+<input type="search" id="query" placeholder="搜索函数、类或模块" aria-label="搜索符号">
+<select id="filter" aria-label="筛选可达性"><option value="">全部状态</option></select>
+<div id="matches" aria-live="polite"></div>
+<div id="list"></div>
+</aside>
+<article>
+<div class="actions">
+<button id="back" disabled>← 返回上一个符号</button>
+<label><input type="checkbox" id="tests"> 显示测试调用</label>
+<div class="legend" id="legend"></div>
+</div>
+<h2 id="title"></h2>
+<div class="meta" id="meta"></div>
+<button id="island" hidden></button>
+<div id="canvas">
+<div class="heads"><span id="up"></span><span>当前符号</span><span id="down"></span></div>
+<div id="columns">
+<svg id="edges" aria-hidden="true"></svg>
+<div class="stack" id="left"></div>
+<div class="stack" id="focus"></div>
+<div class="stack" id="right"></div>
+</div>
+</div>
+<p class="note" id="note"></p>
+</article>
+</main>
+<script type="application/json" id="data">__GRAPH_DATA__</script>
+<script>
+"use strict";
+const el = id => document.getElementById(id);
+const {mode,nodes,excludeTests} = JSON.parse(el("data").textContent);
+const byName = new Map(nodes.map(n => [n.name,n]));
+const labels = {live:"生产可达",dead:"疑似不可达",maybe:"分派待核对",tested:"仅测试可达",
+                test:"测试代码",local:"外部未知"};
+const types = {method:"方法",function:"函数",class:"类",module:"模块"};
+const modes = {all:"全量",scope:"局部",changed:"增量 · 当前快照", "cross-check":"跨模块核对"};
+let group = "", current;
+const historyStack = [];
+const make = (tag,text,cls) => {
+  const node = document.createElement(tag);
+  node.textContent = text;
+  if (cls) node.className = cls;
+  return node;
+};
+for (const n of nodes) {
+  n.out = n.calls.map(key => [key,false]).concat(n.possible.map(key => [key,true]));
+  n.in = [];
+}
+for (const n of nodes) {
+  for (const [key,dashed] of n.out) byName.get(key).in.push([n.name,dashed]);
+}
+const edgeCount = nodes.reduce((total,n) => total + n.out.length,0);
+el("stats").textContent = modes[mode]+"  /  "+nodes.length+" 个符号  /  "+edgeCount+" 条关系";
+if (excludeTests) el("stats").textContent += "  /  已排除 test*.py";
+el("tests").parentElement.hidden = !nodes.some(n => n.status==="test");
+for (const [key,label] of Object.entries(labels)) {
+  const count = nodes.filter(n => n.status === key).length;
+  if (!count) continue;
+  el("filter").add(new Option(label+" · "+count,key));
+  const item = make("span",label);
+  item.dataset.state = key;
+  item.prepend(make("span","","dot"));
+  el("legend").append(item);
+}
+function card(n,style,dashed=false) {
+  const node = make(style === "center" ? "div" : "button","",style === "row" ? "row":"card");
+  node.dataset.state = n.status;
+  node.dataset.dashed = String(dashed);
+  node.title = n.name+" · "+n.path;
+  const parts = n.name.split(".");
+  const head = make("b",parts.pop());
+  if (style === "row") head.prepend(make("span","","dot"));
+  const detail = style === "row" ? parts.slice(-2).join(".") : parts.join(".");
+  node.append(head,make("small",detail || types[n.kind]));
+  if (style !== "row") node.append(make("em",labels[n.status]));
+  if (style !== "center") node.onclick = () => show(n);
+  if (n === current) node.setAttribute("aria-current","true");
+  return node;
+}
+function list() {
+  const text = el("query").value.trim().toLowerCase();
+  const state = el("filter").value;
+  const filtered = nodes.filter(n => (!group || n.island===group) && (!state || n.status===state)
+    && n.name.toLowerCase().includes(text));
+  el("matches").textContent = (group ? "孤岛内 · " : "")+filtered.length+" 个符号";
+  el("list").replaceChildren(...filtered.map(n => card(n,"row")));
+}
+function draw() {
+  if (!current) return;
+  const svg = el("edges");
+  const box = svg.getBoundingClientRect();
+  const center = el("focus").getBoundingClientRect();
+  svg.replaceChildren();
+  for (const side of ["left","right"]) {
+    for (const item of el(side).children) {
+      if (!item.dataset.state) continue;
+      const row = item.getBoundingClientRect();
+      const [a,b] = side === "left" ? [row,center] : [center,row];
+      const x = a.right-box.left, y = a.top+a.height/2-box.top;
+      const u = b.left-box.left, v = b.top+b.height/2-box.top;
+      const mid = (x+u)/2;
+      const dashed = item.dataset.dashed==="true";
+      const color = dashed ? "#b77b22" : "#6798a5";
+      const path = document.createElementNS(svg.namespaceURI,"path");
+      path.setAttribute("d",`M${x},${y} C${mid},${y} ${mid},${v} ${u-6},${v}`);
+      path.setAttribute("fill","none");
+      path.setAttribute("stroke",color);
+      path.setAttribute("stroke-width",1.6);
+      if (dashed) path.setAttribute("stroke-dasharray","4 3");
+      const arrow = document.createElementNS(svg.namespaceURI,"path");
+      arrow.setAttribute("d",`M${u},${v} l-7,-4 v8 Z`);
+      arrow.setAttribute("fill",color);
+      svg.append(path,arrow);
+    }
+  }
+}
+const offsets = {left:0,right:0};
+function neighbors(side,heading,label,edges) {
+  const items = edges.filter(([key]) => el("tests").checked || byName.get(key).status!=="test");
+  const start = offsets[side], end = Math.min(start+4,items.length);
+  const head = el(heading);
+  head.textContent = label+" · "+items.length;
+  if (items.length>4) {
+    head.textContent = label+" "+(start+1)+"–"+end+" / "+items.length;
+    for (const delta of [-4,4]) {
+      const button = make("button",delta<0 ? "‹" : "›");
+      button.disabled = delta<0 ? !start : end===items.length;
+      button.setAttribute("aria-label",label+(delta<0 ? "上一页" : "下一页"));
+      button.onclick = () => {
+        offsets[side]+=delta;
+        neighbors(side,heading,label,edges);
+        requestAnimationFrame(draw);
+      };
+      head.append(button);
+    }
+  }
+  const cards = items.slice(start,end).map(([key,dashed]) => card(byName.get(key),"node",dashed));
+  if (!cards.length) cards.push(make("div",edges.length ? "已隐藏测试调用" : "未解析到调用","empty"));
+  el(side).replaceChildren(...cards);
+}
+function show(n,remember=true) {
+  if (remember && current && current!==n) historyStack.push(current);
+  current = n;
+  if (group && n.island!==group) group = "";
+  el("back").disabled = !historyStack.length;
+  el("title").textContent = n.name;
+  el("meta").textContent = [types[n.kind],n.path,labels[n.status]].join("   /   ");
+  el("island").hidden = !n.island;
+  el("island").textContent = group ? "退出孤岛筛选" : "查看同组符号 · "+n.island.slice(7);
+  offsets.left = offsets.right = 0;
+  neighbors("left","up","调用方",n.in);
+  neighbors("right","down","被调用方",n.out);
+  el("focus").replaceChildren(card(n,"center"));
+  list();
+  requestAnimationFrame(draw);
+}
+el("query").oninput = el("filter").onchange = list;
+el("tests").onchange = () => { if (current) show(current,false); };
+el("back").onclick = () => show(historyStack.pop(),false);
+el("island").onclick = () => {
+  group = group ? "" : current.island;
+  el("query").value = el("filter").value = "";
+  show(current,false);
+};
+el("note").textContent = "点击符号逐步追踪。实线表示直接调用或配置的回调，虚线表示可能的动态分派。"
+  +"可达性还考虑导入和引用。未解析到调用不能证明代码已废弃。"
+  + (mode==="scope" || mode==="cross-check" ? "图中仅绘制范围内的关系。" : "");
+const first = nodes.find(n => n.name.endsWith(".Host.open_worker"))
+  || nodes.find(n => n.in.length && n.out.length) || nodes.find(n => n.out.length) || nodes[0];
+if (first) show(first);
+else el("title").textContent = "所选范围没有可绘制的符号";
+new ResizeObserver(draw).observe(el("columns"));
+</script>
+</body>
+</html>
