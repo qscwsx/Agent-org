@@ -1,6 +1,6 @@
 """计算生产与测试可达集、孤岛和模块循环，合并项目规则与第三方告警。"""
 
-from collections import defaultdict
+from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from importlib.util import module_from_spec, spec_from_file_location
@@ -40,6 +40,38 @@ def reverse(edges: Edges) -> Edges:
         for target in targets:
             result[target].add(start)
     return result
+
+
+def _potential(g: Graph, roots: set[str], certain: set[str]) -> dict[str, str]:
+    """沿可能的调用和后续引用传播不确定性，记录每个候选的首条证据。
+
+    roots 分别取生产或测试已知可达集，certain 中的节点已有确定路径，不重复入队。
+    未知接收者只能产生同一源码域内的候选，不能将猜测写成真实调用。
+    """
+    by_name: dict[tuple[bool, str], set[str]] = defaultdict(set)
+    for name, node in g.nodes.items():
+        if not node.file.test and node.kind in ("method", "attribute"):
+            by_name[node.file.path.startswith(".agents/"), name.rpartition(".")[2]].add(name)
+    reasons: dict[str, str] = {}
+    pending = deque(sorted(roots))
+    while pending:
+        owner = pending.popleft()
+        candidates: dict[str, str] = {}
+        if owner not in roots:
+            candidates.update(dict.fromkeys(g.refs.get(owner, ()), "不确定路径的下游引用"))
+        candidates.update(dict.fromkeys(g.annotations.get(owner, ()), "类型注解引用"))
+        candidates.update(dict.fromkeys(g.possible.get(owner, ()), "动态分派或反射"))
+        domain = g.nodes[owner].file.path.startswith(".agents/")
+        for attr in g.unresolved.get(owner, ()):
+            # 每个名字只需展开一次，避免对同一批候选重复扫描。
+            for key in by_name.pop((domain, attr), ()):
+                candidates.setdefault(key, "同名成员的接收者类型未知")
+        for key in sorted(candidates):
+            if key not in g.nodes or key in certain or key in reasons:
+                continue
+            reasons[key] = f"{candidates[key]} ← {owner}"
+            pending.append(key)
+    return reasons
 
 
 def _islands(graph: Graph, dead: set[str]) -> dict[str, str]:
@@ -186,20 +218,11 @@ class Analysis:
         self.suppressed: dict[str, str] = {}
         self.live: set[str] = closure(g.refs, g.entries)
         self.tested: set[str] = closure(g.refs, g.tests) - self.live
-        maybe = {v for k in self.live for v in g.possible.get(k, ())}
-        self.typed: set[str] = {v for k in self.live for v in g.annotations.get(k, ())}
-        # 未知接收者只降低结论强度，不能给全部同名方法添加生产调用边。
-        names: Edges = defaultdict(set)
-        for caller in self.live:
-            domain = g.nodes[caller].file.path.split("/")[0]
-            names[domain].update(g.unresolved.get(caller, ()))
-        self.ambiguous: set[str] = {
-            key for key, sym in g.nodes.items()
-            if sym.kind in ("method", "attribute")
-            and key.split(".")[-1] in names[sym.file.path.split("/")[0]]
-        }
-        self.possible: set[str] = closure(g.refs, maybe) - self.live
-        self.possible.update(((self.ambiguous | self.typed) & g.nodes.keys()) - self.live)
+        production = _potential(g, self.live, self.live)
+        tests = _potential(g, self.tested, self.live | self.tested)
+        self.reasons: dict[str, str] = {k: "测试路径 " + v for k, v in tests.items()}
+        self.reasons.update(production)
+        self.possible: set[str] = set(self.reasons)
         self.production: set[str] = {k for k, v in g.nodes.items() if not v.file.test}
         dead = self.production - self.live - self.possible - self.tested
         self.islands: dict[str, str] = _islands(g, dead)
@@ -232,11 +255,7 @@ class Analysis:
                 evidence.append("继承、重写或协议候选 " + ", ".join(sorted(peers)))
             kind = "interface" if key in g.contracts else sym.kind
             if key in self.possible:
-                rule, reason = "uncertain", "动态分派或反射可能到达，需确认运行时类型"
-                if key in self.ambiguous:
-                    reason = "生产路径出现同名成员，接收者类型未知"
-                if key in self.typed:
-                    reason = "生产路径的类型注解引用此符号，未确认运行时调用"
+                rule, reason = "uncertain", self.reasons[key]
             elif key in self.tested:
                 rule, reason = "test_only", "仅从测试入口可达"
             elif local:

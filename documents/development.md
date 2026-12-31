@@ -46,6 +46,10 @@ python -m agent_org --sandbox-directory "$stateDirectory" --worker 报价 --work
 
 Ruff 检查未使用的导入和局部变量。Vulture 的同位置线索附在 AST 符号候选上。分析沿调用、引用、导入和注册关系向前遍历，只在剩余候选中按连接关系分组。基类、重写和协议方法集合用于识别可能的分派。多重继承按声明次序近似查找，结构化协议不做完整签名验证，反射、框架字段和外部调用仍需人工确认。
 
+方法体内的裸名称按[Python 名称解析规则](https://docs.python.org/3.12/reference/executionmodel.html#resolution-of-names)跳过外层类，显式成员访问按接收者查找。实例字段可沿赋值和工厂返回注解解析。识别到 [Pydantic 字段和模型校验器](https://docs.pydantic.dev/latest/concepts/validators/)或 YAML 加载器的构造回调时，由所属类引入这些依赖，未使用的类不会因此变成入口。
+
+分析分别从已知生产路径和测试路径追踪可能的动态分派、未知接收者和注解引用。可疑路径的下游也保留不确定性，报告以 `←` 指出上一跳。有确切测试路径但生产调用尚不能排除时，归入 `uncertain` 并附测试证据。仅凭测试中出现同名成员不能断定该方法已被测试调用。
+
 ### 报告和自动化
 
 `--json` 输出 UTF-8 格式版本 1。先核对 `status`、`scanned`、`skipped`、`exclude_tests` 和未解析关系 `unknown`。增量报告还有 `base`、`changed_files`。每条 `findings` 给出规则、文件、行号、限定名、类型、原因、证据、直接调用方和被调用方。孤岛标识用组内最小限定名生成，成员变化后可能改变。

@@ -64,6 +64,7 @@ class Graph:
         self.returns: dict[str, str] = {}
         self.bases: dict[str, list[str]] = {}
         self.members: Edges = defaultdict(set)
+        self.validators: Edges = defaultdict(set)
         self.imports: Edges = defaultdict(set)
         self.refs: Edges = defaultdict(set)
         self.calls: Edges = defaultdict(set)
@@ -82,29 +83,60 @@ class Graph:
     def bind(self, owner: str, dotted: str) -> str:
         """按词法作用域解析首段，保留后续的属性路径供再导出查询。"""
         head, _, tail = dotted.partition(".")
+        origin = owner
         while owner and head:
+            # 类体可见自己的名称，方法和嵌套函数的裸名称查找跳过外层类。
+            if owner != origin and owner in self.bases:
+                owner = _outer(owner)
+                continue
             prefix = owner + "." + head
             if prefix in self.nodes or prefix in self.aliases or prefix in self.locals:
                 return prefix + ("." + tail if tail else "")
             if prefix in self.types:
                 return prefix + ("." + tail if tail else "")
+            if owner in self.nodes and self.nodes[owner].kind == "module":
+                break
             owner = _outer(owner)
         return dotted
 
     def resolve(self, target: str, caller: str = "") -> str:
         """展开可能跨多个包的别名，同时记录外部通过模块访问的导入别名。"""
         seen: set[str] = set()
-        while target and target not in seen:
-            seen.add(target)
+        while target:
+            if target in self.nodes and self.nodes[target].kind != "module":
+                break
             prefix = target
             while prefix and prefix not in self.aliases:
                 prefix = _outer(prefix)
-            if not prefix:
+            # 包从 .x 再导出同名 x 时目标不断变长。每条别名绑定至多展开一次。
+            if not prefix or prefix in seen:
                 break
+            seen.add(prefix)
             if caller:
                 self.access[prefix].add(caller)
             target = self.aliases[prefix] + target[len(prefix):]
         return target
+
+    def receiver_type(self, key: str) -> str:
+        """沿实例字段和工厂返回注解推断接收者，循环绑定止于已访问的字段。
+
+        例 g.receiver_type("tests.C.worker") 可通过 self.host.open_worker() 找到返回类。
+        key 是限定名，未能确定类型时返回剩余的路径，供上层记录不确定性。
+        """
+        seen: set[str] = set()
+        key = self.resolve(key)
+        while key:
+            prefix = key
+            while prefix not in self.types and prefix not in self.returns and prefix:
+                prefix = _outer(prefix)
+            if not prefix or prefix in seen:
+                break
+            seen.add(prefix)
+            target = self.types.get(prefix) or self.returns.get(prefix, "")
+            if not target:
+                break
+            key = self.resolve(target + key[len(prefix):])
+        return key
 
     def member(self, cls: str, attr: str) -> str:
         """按声明顺序查找最近的重写或继承实现，避免递归访问循环的基类声明。"""
@@ -139,6 +171,17 @@ class Graph:
         for cls in self.bases:
             self.implementations[cls].update(closure(self.implementations, {cls}) - {cls})
         inherited = {base: set(children) for base, children in self.implementations.items()}
+        for cls, parents in self.bases.items():
+            for parent in parents:
+                if parent not in {"pydantic.BaseModel", "yaml.SafeLoader", "yaml.Loader"}:
+                    continue
+                for subtype in {cls} | inherited.get(cls, set()):
+                    if parent == "pydantic.BaseModel":
+                        self.refs[subtype].update(self.validators.get(subtype, ()))
+                    else:
+                        for hook in ("construct_mapping", "construct_sequence", "construct_scalar"):
+                            if hook in self.members[subtype]:
+                                self.refs[subtype].add(subtype + "." + hook)
         for contract in self.contracts:
             if not any(p.endswith(".Protocol") for p in self.bases[contract]):
                 continue
@@ -198,6 +241,12 @@ class _Index(ast.NodeVisitor):
                 roots.add(name)
             if full.endswith(".abstractmethod"):
                 self.g.contracts.add(self.owner)
+            if full in {
+                "pydantic.field_validator", "pydantic.model_validator",
+                "pydantic.functional_validators.field_validator",
+                "pydantic.functional_validators.model_validator",
+            }:
+                self.g.validators[self.owner].add(name)
         return name
 
     def _body(self, name: str, statements: list[ast.stmt]) -> None:
@@ -287,6 +336,8 @@ class _Index(ast.NodeVisitor):
             self.g.types[key] = self.g.types[self._name(value)]
         elif hint is not None:
             self.g.types[key] = self._name(hint)
+        elif isinstance(value, ast.Attribute) and _qualified(value):
+            self.g.types[key] = self._name(value)
 
     def visit_For(self, node: ast.For) -> None:
         if isinstance(node.target, ast.Name):
@@ -417,8 +468,7 @@ class _Links(ast.NodeVisitor):
             return next(iter(g.bases.get(_outer(self.owner), [])), "")
         raw = expr.func if isinstance(expr, ast.Call) else expr
         key = self._target(raw)
-        cls = g.resolve(g.types.get(key, key))
-        return g.resolve(g.returns.get(cls, cls))
+        return g.receiver_type(key)
 
     def _member(self, cls: str, attr: str, dispatch: bool = True) -> str:
         g = self.g
@@ -523,6 +573,9 @@ def build(files: dict[str, str], cfg: Settings) -> Graph:
         trees.append((file, tree))
         if mod.endswith(".__main__") or mod == "__main__":
             g.entries.add(mod)
+    # __all__ 中的导出名需要解析。后续导入边已经指向模块，不能再按同名导出替换。
+    for owner, refs in g.refs.items():
+        g.refs[owner] = {g.resolve(name, owner) for name in refs}
     g.inheritance()
     for file, tree in trees:
         _Links(g, file).visit(tree)
@@ -552,8 +605,8 @@ def build(files: dict[str, str], cfg: Settings) -> Graph:
         for name in annotations:
             if name in g.nodes and g.nodes[name].kind == "type_alias":
                 g.refs[owner].add(name)
-    for owner, refs in g.refs.items():
-        g.refs[owner] = {g.resolve(r, owner) for r in refs} & g.nodes.keys()
+    for refs in g.refs.values():
+        refs.intersection_update(g.nodes)
     for root in [g.entries, g.tests]:
         for key in list(root):
             if key in g.nodes:

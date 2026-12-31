@@ -45,7 +45,7 @@ class CommandTests(unittest.TestCase):
         result = subprocess.run(
             [sys.executable, "-B", str(SCRIPTS / "audit.py"), "--config", "audit.toml",
              "--json", *args],
-            cwd=self.root, capture_output=True, encoding="utf-8", check=False,
+            cwd=self.root, capture_output=True, encoding="utf-8", check=False, timeout=10,
         )
         self.assertEqual(result.returncode, status, result.stderr + result.stdout[:400])
         return json.loads(result.stdout)
@@ -54,6 +54,16 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(self.audit()["status"], "unchanged")
         self.write("src/lib.py", "\n\ndef a(): b()\ndef b(): pass\ndef old(): pass")
         self.assertFalse(self.audit("--base", "HEAD", "--fail-on-findings")["findings"])
+
+    def test_same_name_package_export_terminates(self) -> None:
+        self.write("src/pkg/__init__.py", "from .send import send\n__all__=['send']")
+        self.write("src/pkg/send.py", "def send(): pass\ndef retired(): pass")
+        self.write("src/main.py", "from pkg import send\ndef run(): send()")
+        result = self.audit("--all")
+        names = {row["symbol"] for row in result["findings"]}
+        self.assertNotIn("pkg.send", names)
+        self.assertNotIn("pkg.send.send", names)
+        self.assertIn("pkg.send.retired", names)
 
     def test_removed_caller_and_new_files(self) -> None:
         self.write("src/main.py", "def run(): pass")
