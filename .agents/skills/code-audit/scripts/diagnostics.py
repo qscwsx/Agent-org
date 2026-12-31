@@ -92,8 +92,26 @@ def _islands(graph: Graph, dead: set[str]) -> dict[str, str]:
     return ids
 
 
-def _cycles(edges: Edges) -> list[list[str]]:
-    """用两遍迭代深搜找强连通分量，并在每个分量内还原一条真实闭环。"""
+def _closed_path(edges: Edges, group: set[str], start: str) -> list[str]:
+    """从目标模块出发，在同一强连通分量内寻找经过它的闭环。"""
+    pending = deque([start])
+    previous = {start: start}
+    while pending:
+        current = pending.popleft()
+        for key in sorted(edges[current] & group):
+            if key == start and current != start:
+                path = [start, current]
+                while path[-1] != start:
+                    path.append(previous[path[-1]])
+                return path[::-1]
+            if key not in previous:
+                previous[key] = current
+                pending.append(key)
+    raise ValueError(f"未能还原强连通分量中的闭环 {start}")
+
+
+def _cycles(edges: Edges, focus: set[str] | None) -> list[list[str]]:
+    """先在完整导入图中找强连通分量，再按目标选取每组的闭环起点。"""
     order: list[str] = []
     visited: set[str] = set()
     for start in sorted(edges):
@@ -121,12 +139,9 @@ def _cycles(edges: Edges) -> list[list[str]]:
         seen.update(group)
         if len(group) < 2:
             continue
-        path: list[str] = []
-        cursor = min(group)
-        while cursor not in path:
-            path.append(cursor)
-            cursor = min(edges[cursor] & group)
-        result.append(path[path.index(cursor):] + [cursor])
+        eligible = group if focus is None else group & focus
+        if eligible:
+            result.append(_closed_path(edges, group, min(eligible)))
     return result
 
 
@@ -194,6 +209,11 @@ def _external(graph: Graph, files: list[Source]) -> tuple[list[Finding], dict[st
     with ThreadPoolExecutor(max_workers=6) as pool:
         for rows in pool.map(_ruff, files):
             for row in rows:
+                # 索引先记录外层再记录内层，反向找最小作用域。行号仅用于定位。
+                for first, last, owner in reversed(graph.scopes[row.file]):
+                    if first <= row.line <= last:
+                        row.symbol = owner + "." + row.symbol.rpartition(".")[2]
+                        break
                 users = graph.access.get(row.symbol, set())
                 if row.kind == "import" and users:
                     row.rule = "reexport"
@@ -207,10 +227,14 @@ class Analysis:
     """保存一次分析的符号状态和证据，文本、JSON 和调用图共用此结果。
 
     files 是快照，cfg 是对应版本的配置，local 表示不读取包外源码。
+    cycle_paths 可指定跨模块核对的目标文件，默认从每个循环分量中选一个代表。
     例如 Analysis(files, cfg, False).findings 返回全量候选。分析失败由命令行上报。
     """
 
-    def __init__(self, files: dict[str, str], cfg: Settings, local: bool) -> None:
+    def __init__(
+        self, files: dict[str, str], cfg: Settings, local: bool,
+        *, cycle_paths: set[str] | None = None,
+    ) -> None:
         self.graph: Graph = build(files, cfg)
         g = self.graph
         self.skipped: list[str] = []
@@ -231,7 +255,10 @@ class Analysis:
         checks, hints = _external(g, modules)
         self.findings.extend(checks)
         self._symbols(local, hints)
-        for cycle in _cycles(g.imports):
+        focus = None
+        if cycle_paths is not None:
+            focus = {m.file.module for m in g.nodes.values() if m.file.path in cycle_paths}
+        for cycle in _cycles(g.imports, focus):
             node = g.nodes[cycle[0]]
             self.findings.append(Finding(
                 "cycle", cycle[0], "module", node.file.path, 1, " → ".join(cycle)

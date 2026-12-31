@@ -65,6 +65,28 @@ class CommandTests(unittest.TestCase):
         self.assertNotIn("pkg.send.send", names)
         self.assertIn("pkg.send.retired", names)
 
+    def test_local_move_between_functions(self) -> None:
+        self.write("src/a.py", "def first():\n    x = 1\ndef second(): pass")
+        self.git("add", ".")
+        self.git("commit", "--quiet", "-m", "同名局部变量")
+        self.write("src/a.py", "\n\ndef first():\n    x = 1\ndef second(): pass")
+        self.assertFalse(self.audit()["findings"])
+        self.write("src/a.py", "def first(): pass\ndef second():\n    x = 1")
+        added = self.audit("--fail-on-findings", status=1)["findings"]
+        self.assertEqual([(r["rule"], r["symbol"]) for r in added], [("F841", "a.second.x")])
+
+    def test_cross_check_finds_cycle_through_target(self) -> None:
+        self.write("src/a.py", "import b")
+        self.write("src/b.py", "import a\nimport c")
+        self.write("src/c.py", "import b")
+        self.write("src/d.py", "import e")
+        self.write("src/e.py", "import d")
+        self.assertNotIn("cycle", self.audit("--scope", "c")["counts"])
+        rows = self.audit("--scope", "c", "--cross-check")["findings"]
+        cycles = [r for r in rows if r["rule"] == "cycle"]
+        self.assertEqual([r["file"] for r in cycles], ["src/c.py"])
+        self.assertEqual(cycles[0]["reason"], "c → b → c")
+
     def test_removed_caller_and_new_files(self) -> None:
         self.write("src/main.py", "def run(): pass")
         self.git("add", "src/main.py")

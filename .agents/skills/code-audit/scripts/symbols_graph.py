@@ -75,6 +75,7 @@ class Graph:
         self.tests: set[str] = set()
         self.unknown: set[str] = set()
         self.locals: set[str] = set()
+        self.scopes: dict[str, list[tuple[int, int, str]]] = defaultdict(list)
         self.annotations: Edges = defaultdict(set)
         self.unresolved: Edges = defaultdict(set)
         self.contracts: set[str] = set()
@@ -231,6 +232,7 @@ class _Index(ast.NodeVisitor):
     def _define(self, node: ast.ClassDef | Function, kind: str) -> str:
         name = self.owner + "." + node.name
         self.g.nodes[name] = Symbol(self.file, kind, node.lineno)
+        self.g.scopes[self.file.path].append((node.lineno, node.end_lineno or node.lineno, name))
         if self.owner in self.g.bases:
             self.g.members[self.owner].add(node.name)
         for dec in node.decorator_list:

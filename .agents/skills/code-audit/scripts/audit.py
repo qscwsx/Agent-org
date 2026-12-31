@@ -92,7 +92,7 @@ def _audit(args: Namespace) -> tuple[dict[str, object], list[Finding]]:
             summary["status"] = "unchanged"
             return summary, []
         before = Analysis(previous, old_cfg, False)
-    analysis = Analysis(files, cfg, local)
+    analysis = Analysis(files, cfg, local, cycle_paths=paths if args.cross_check else None)
     findings = analysis.findings
     if before is not None:
         findings = _delta(findings, before.findings)
