@@ -12,13 +12,12 @@ from uuid import uuid4
 from . import configuration
 from .worker_plugins import PluginBindings
 from .plugin_access import PluginAccess
-from .capabilities.plugins.legacy import LegacyBinding, load_local
+from .capabilities.plugins.legacy import load_local
 from .capabilities.sources import DirectoryEntry
 from .worker_skills import SkillState
 from .worker_dispatch import BatchHandler
 from .capabilities.tools.contracts import SkillRequest, SkillSpec, ToolSpec, tool_spec
 from .worker_dispatch import ToolExtensions
-from .capabilities.tools.plugins import ToolPluginManifest
 from .capabilities.tools.registry import ToolNamespace
 from .tool_scope import SandboxHook, ToolNotes, ToolScope, WorkerSnapshot
 
@@ -98,7 +97,7 @@ class WorkerRuntime:
                         for key, values in sandbox_skill_tools.items()
                     }
                 )
-            for plugin in capabilities.session_plugins:
+            for plugin in capabilities.local_entries:
                 self.add_cleanup(self.install_local(plugin))
             if skills:
                 self.add_cleanup(self.register_skills(skills))
@@ -348,41 +347,15 @@ class WorkerRuntime:
 
         例如 undo = state.install_local(entry)，撤销时同步释放导入资源。
         """
-        offer = load_local(entry, shared=False)
-        if offer is None:
-            raise ValueError('TOOL_PLUGIN_ENTRY_REQUIRED')
+        offer = load_local(entry)
         with ExitStack() as rollback:
             rollback.callback(offer.release)
-            if offer.bind is not None:
-                offer.bind(LegacyBinding(self.worker_id))
             if content is not None:
                 self.skills.validate_content(content, offer.specs)
-            if entry.manifest is None:
-                remove = self.register_tools(offer.specs)
-            else:
-                remove = self.register_plugin(
-                    entry.manifest, offer.specs, before_disable=offer.before_disable,
-                )
-            rollback.callback(remove)
+            rollback.callback(self.register_tools(offer.specs))
+            if entry.manifest is not None and offer.before_disable is not None:
+                rollback.callback(self.plugins.add_check(entry.id, offer.before_disable))
             return rollback.pop_all().close
-
-    def register_plugin(
-        self,
-        manifest: ToolPluginManifest,
-        tools: Sequence[ToolSpec | Callable],
-        *,
-        before_disable: Callable[[], None] | None = None,
-        lazy_tools: Sequence[ToolSpec | Callable] = (),
-        skill_ids: Sequence[str] = (),
-    ) -> Callable[[], None]:
-        '''装配插件。例如 remove = state.register_plugin(manifest, specs)。'''
-        return self.plugins.register_plugin(
-            manifest,
-            tools,
-            before_disable=before_disable,
-            lazy_tools=lazy_tools,
-            skill_ids=skill_ids,
-        )
 
     @property
     def registry(self) -> ToolNamespace:

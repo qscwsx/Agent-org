@@ -18,14 +18,6 @@ from agent_org.harness.context.messages import ToolCall, ToolMessage, UserMessag
 from agent_org.harness.session import ConversationSession, SessionStateError
 from agent_org.harness.worker_dispatch import BatchInput
 from agent_org.harness.capabilities.tools.contracts import SkillSpec, ToolSpec
-from agent_org.harness.plugin_session import ToolPluginSession
-from agent_org.harness.capabilities.tools.plugins import (
-    ToolContribution,
-    ToolPluginContext,
-    ToolPluginManifest,
-    ToolPluginRegistration,
-    ToolPluginRegistry,
-)
 from agent_org.harness.capabilities.tools.validation import (
     ToolFormatRecoveryExhausted,
     validate_call,
@@ -193,59 +185,43 @@ class ToolScopeTest(TestCase):
         self.assertEqual(first.content['error']['code'], 'TOOL_REVOKED')
         self.assertEqual(second.content, '保留')
 
-    def test_plugin_session(self) -> None:
-        '''插件会话负责装配和撤销。示例，卸载后已发出的快照不能调用已卸载的函数。'''
+    def test_local_disable_check_is_isolated(self) -> None:
+        """显式目录的停用检查只影响当前会话，拒绝后可以重试。"""
+        folder = self.path.parent / 'skills' / 'common'
+        folder.mkdir(parents=True)
+        manifest = {
+            'id': 'local', 'name': '读取', 'description': '模拟本地入口',
+            'registry_path': 'entry.py', 'function_name': 'probe',
+            'before_disable': 'check',
+        }
+        (folder / 'plugin.json').write_text(json.dumps(manifest), encoding='utf-8')
+        (folder / 'entry.py').write_text("""
+blocked = True
 
-        def create(context: ToolPluginContext, config: dict[str, object]) -> ToolContribution:
-            '''模拟插件工厂。例如 create(context, {}) 返回单个回显工具。'''
-            return ToolContribution(tools=(echo,))
-
-        registry = ToolPluginRegistry()
-        manifest = ToolPluginManifest('quote.echo', '回显', '回显报价内容')
-        registry.register(ToolPluginRegistration(manifest, create))
-        plugins = ToolPluginSession(registry)
-        self.addCleanup(plugins.close)
-        with plugins.mount([{'id': manifest.id}], {}):
-            detach = plugins.attach(self.host.tools, state=self.worker)
-            snapshot = self.host.tools.snapshot(scope=self.scope)
-            self.assertIn('echo', snapshot.schemas())
-            detach()
-            self.assertNotIn('echo', self.host.tools.snapshot(scope=self.scope).schemas())
-            (result,) = self.host.tools.execute_tool_calls(
-                [ToolCall('旧', 'echo', {'value': '未执行'})],
-                scope=self.scope,
-                snapshot=snapshot,
-            )
-            self.assertFalse(result.content['success'])
-
-    def test_retry_private_plugin_detach(self) -> None:
-        """旧工厂拒绝停用时保留 Skill 与工具，下一次撤销仍能释放。"""
-        blocked = True
-
-        def check() -> None:
-            if blocked:
-                raise ValueError('拒绝停用')
-
-        def create(context: ToolPluginContext, config: dict[str, object]) -> ToolContribution:
-            return ToolContribution(
-                tools=(echo,), skills=(SkillSpec('tax', '税费', '核对税率'),), before_disable=check,
-            )
-
-        registry = ToolPluginRegistry()
-        manifest = ToolPluginManifest('quote.echo', '回显', '回显报价内容')
-        registry.register(ToolPluginRegistration(manifest, create))
-        plugins = ToolPluginSession(registry)
-        self.addCleanup(plugins.close)
-        with plugins.mount([{'id': manifest.id}], {}):
-            detach = plugins.attach(self.host.tools, state=self.worker)
-        with self.assertRaisesRegex(ValueError, '拒绝停用'):
-            detach()
-        self.assertEqual(self.worker.read_skill('tax'), '核对税率')
-        self.assertIn('echo', self.host.tools.snapshot(scope=self.scope).schemas())
+def check():
+    global blocked
+    if blocked:
         blocked = False
-        detach()
-        self.assertNotIn('echo', self.host.tools.snapshot(scope=self.scope).schemas())
-        self.assertNotIn('tax', self.worker.active_skill_ids)
+        raise ValueError('拒绝停用')
+
+def probe() -> str:
+    return '可用'
+""", encoding='utf-8')
+        with Host(sandbox_directory=None, skills_directory=folder.parent) as host:
+            a, b = host.open_worker('甲'), host.open_worker('乙')
+            snap = host.tools.snapshot(state=a)
+            with self.assertRaisesRegex(ValueError, '拒绝停用'):
+                a.configure_plugins({'local': False})
+            call = ToolCall('读取', 'probe', {})
+            result, = host.tools.execute_tool_calls([call], state=a, snapshot=snap)
+            self.assertEqual(result.content, '可用')
+            a.configure_plugins({'local': False})
+            self.assertNotIn('probe', host.tools.snapshot(state=a).schemas())
+            denied, = host.tools.execute_tool_calls([call], state=a, snapshot=snap)
+            self.assertEqual(denied.content['error']['code'], 'TOOL_REVOKED')
+            with self.assertRaisesRegex(ValueError, '拒绝停用'):
+                b.configure_plugins({'local': False})
+            self.assertIn('probe', host.tools.snapshot(state=b).schemas())
 
     def test_directory_skill(self) -> None:
         '''读取临时目录 Skill。示例，报价激活后仍应与纪要的激活状态相互独立。'''

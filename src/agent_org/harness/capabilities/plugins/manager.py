@@ -28,26 +28,28 @@ class PluginRecord:
 
 def describe_plugin(
     manifest: ToolPluginManifest,
-    specs: Sequence[ToolSpec],
-    lazy: Sequence[ToolSpec],
-    before_disable: Callable[[], None] | None,
-    skill_ids: Sequence[str],
+    names: Sequence[str],
+    *,
+    skill_ids: Sequence[str] = (),
+    before_disable: Callable[[], None] | None = None,
+    gated: bool = False,
 ) -> PluginRecord:
-    '''按 manifest 核对常驻 specs、延迟 lazy、可空停用钩子和 skill_ids。
+    '''按 manifest 核对实际工具 names。例如 describe_plugin(meta, ('echo',))。
 
-    例如 describe_plugin(meta, tools, (), None, ()) 返回无附属技能的插件记录。
+    skill_ids 默认无成员，before_disable 默认为空，gated 为真时工具须通过技能绑定发布。
+    名称冲突、与清单不符或停用检查无效时拒绝装配。
     '''
-    actual = tuple(spec.name for spec in (*specs, *lazy))
-    names = tuple(info.id for info in manifest.tools) or actual
+    declared = tuple(info.id for info in manifest.tools) or tuple(names)
     if (
-        set(actual) != set(names)
-        or len(actual) != len(set(actual))
+        set(names) != set(declared)
+        or len(names) != len(set(names))
         or before_disable is not None
         and (not callable(before_disable) or inspect.iscoroutinefunction(before_disable))
     ):
         raise ValueError('INVALID_TOOL_PLUGIN_CONTRIBUTION: ' + manifest.id)
     return PluginRecord(
-        manifest, names, tuple(spec.name for spec in specs), before_disable, tuple(skill_ids),
+        manifest, declared, () if gated else tuple(names), before_disable, tuple(skill_ids),
+        gated=gated,
     )
 
 
@@ -88,23 +90,30 @@ class PluginManager:
         if identifier in self.entries:
             raise ValueError('DUPLICATE_TOOL_PLUGIN: ' + identifier)
         offer = ToolContribution() if factory is None else factory(context)
-        if not isinstance(offer, ToolContribution) or offer.skills or offer.skill_tools:
+        if not isinstance(offer, ToolContribution):
             raise ValueError('INVALID_TOOL_PLUGIN_CONTRIBUTION: ' + identifier)
         specs = tuple(tool_spec(value, plugin_id=identifier) for value in offer.tools)
-        record = describe_plugin(package.manifest, (), specs, offer.before_disable, skills)
+        record = describe_plugin(
+            package.manifest, tuple(spec.name for spec in specs),
+            before_disable=offer.before_disable, skill_ids=skills, gated=True,
+        )
         for name, tools in package.bindings.items():
             if name not in skills:
                 raise ValueError('UNKNOWN_PLUGIN_SKILL: ' + name)
             for tool in tools:
                 if tool not in record.names:
                     raise ValueError(f'UNKNOWN_PLUGIN_TOOL: {name} -> {tool}')
-        return replace(record, bindings=package.bindings, gated=True), specs
+        return replace(record, bindings=package.bindings), specs
 
     def register(self, record: PluginRecord) -> Callable[[], None]:
         '''登记 record 并返回撤销函数。例如 undo = register(record)，重名拒绝覆盖。'''
         identifier = record.manifest.id
         if identifier in self.entries:
             raise ValueError('DUPLICATE_TOOL_PLUGIN: ' + identifier)
+        occupied = {name for item in self.entries.values() for name in item.names}
+        duplicates = occupied.intersection(record.names)
+        if duplicates:
+            raise ValueError('Duplicate tool name: ' + ', '.join(sorted(duplicates)))
         self._entries[identifier] = record
 
         def remove() -> None:

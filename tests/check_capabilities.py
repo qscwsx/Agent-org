@@ -34,7 +34,7 @@ UPPER = {
 COMPONENTS = {
     'CapabilityManager': 'manager', 'SkillManager': 'skills', 'PluginManager': 'plugins',
     'ToolAdapter': 'tools.adapter', 'ToolRegistry': 'tools.registry',
-    'ToolNamespace': 'tools.registry', 'ToolPluginRegistry': 'tools.plugins',
+    'ToolNamespace': 'tools.registry',
 }
 ROLES = ('manager', 'skills', 'plugins', 'mcp', 'tools.adapter', 'tools.registry')
 # 协调器只允许调用已审查的装配、交接与清理接口。新增业务必须归属组件。
@@ -183,6 +183,8 @@ def check(relative: Path, source: str) -> list[str]:
         ):
             issues.add((line, '同级组件 ' + name))
     for item in ast.walk(tree):
+        if isinstance(item, ast.Constant) and item.value == 'bind_tool_adapter':
+            issues.add((item.lineno, '能力层不得按名称查找旧插件身份回调'))
         if isinstance(item, ast.ClassDef):
             issues.update(class_limits(item))
             if item.name.endswith(('Manager', 'Registry', 'Adapter')):
@@ -226,11 +228,8 @@ def check_wiring(root: Path = ROOT.parent) -> list[str]:
             if forbidden and isinstance(node, ast.ImportFrom):
                 if (node.module or '').split('.')[-1] == 'worker_' + forbidden:
                     problems.append(f'{file.name}:{node.lineno} 引用了同级模块')
-            if isinstance(node, ast.Call) and ast.unparse(node.func) == 'offer.bind':
-                if len(node.args) != 1 or not isinstance(node.args[0], ast.Call) or (
-                    ast.unparse(node.args[0].func) != 'LegacyBinding'
-                ):
-                    problems.append(f'{file.name}:{node.lineno} 旧插件必须接收只读身份')
+            if isinstance(node, ast.Attribute) and ast.unparse(node) == 'offer.bind':
+                problems.append(f'{file.name}:{node.lineno} 旧插件绑定入口已移除')
     return problems
 
 

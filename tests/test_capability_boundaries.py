@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from functools import partial
 import inspect
+from importlib.util import find_spec
 import json
 from tempfile import TemporaryDirectory
 import subprocess
@@ -68,39 +69,51 @@ for sibling in ('manager', 'tools.registry', 'tools.adapter', 'plugins.manager',
             self.assertEqual(captured_upper(route.call_args), [])
             self.assertFalse(hasattr(state.plugins, 'skill_allowed'))
 
-    def test_legacy_binding_is_data_only(self) -> None:
-        """导入真实的临时旧插件，核对各自身份和公开字段，绑定不能接管执行。"""
-        with TemporaryDirectory() as directory:
-            folder = Path(directory) / 'common'
-            folder.mkdir()
-            metadata = {
-                'id': 'legacy', 'name': '身份', 'description': '只读身份',
-                'registry_path': 'entry.py', 'function_name': 'identity',
-            }
-            (folder / 'plugin.json').write_text(json.dumps(metadata), encoding='utf-8')
-            (folder / 'entry.py').write_text("""
-def bind_tool_adapter(binding):
-    global identity_data
-    identity_data = binding
-    if tuple(binding.__slots__) != ('worker_id',):
-        raise ValueError('多余的运行时接口')
-    try:
-        binding.worker_id = '修改'
-    except AttributeError:
-        return
-    raise ValueError('可写身份')
+    def test_removed_factory_api(self) -> None:
+        """公共管理器是唯一插件登记入口，旧模块和工厂注册类型不再导出。"""
+        from agent_org.harness.capabilities import tools
+        from agent_org.harness.capabilities.tools import plugins
 
-def identity() -> str:
-    return identity_data.worker_id
+        self.assertIsNone(find_spec('agent_org.harness.plugin_session'))
+        for api in (tools, plugins):
+            for name in ('ToolPluginRegistry', 'ToolPluginRegistration', 'ToolPluginSession'):
+                self.assertFalse(hasattr(api, name))
+        with Host(sandbox_directory=None) as host:
+            state = host.open_worker('报价')
+            self.assertFalse(hasattr(state, 'register_plugin'))
+            self.assertFalse(hasattr(state.plugins, 'register_plugin'))
+
+    def test_no_plugin_initialization_callback(self) -> None:
+        """显式目录的常驻入口和按需入口都只装配声明的函数，不调用旧身份回调。"""
+        with TemporaryDirectory() as directory:
+            for name in ('common', 'optional'):
+                folder = Path(directory) / name
+                folder.mkdir()
+                metadata = {
+                    'id': name, 'name': name, 'description': '测试入口',
+                    'registry_path': 'entry.py', 'function_name': name,
+                }
+                if name == 'optional':
+                    metadata['skill'] = 'guide.md'
+                    (folder / 'guide.md').write_text('测试说明', encoding='utf-8')
+                (folder / 'plugin.json').write_text(json.dumps(metadata), encoding='utf-8')
+                (folder / 'entry.py').write_text(f"""
+def bind_tool_adapter(binding):
+    raise AssertionError('不应执行旧回调')
+
+def {name}() -> str:
+    return '可用'
 """, encoding='utf-8')
             with Host(sandbox_directory=None, skills_directory=directory) as host:
                 for identifier in ('甲', '乙'):
                     state = host.open_worker(identifier)
-                    result, = host.tools.execute_tool_calls(
-                        [ToolCall('检查', 'identity', {})], state=state,
-                    )
-                    self.assertEqual(result.content, identifier)
-
+                    self.assertNotIn('optional', host.tools.snapshot(state=state).schemas())
+                    self.assertEqual(state.read_skill('optional'), '测试说明')
+                    for name in ('common', 'optional'):
+                        result, = host.tools.execute_tool_calls(
+                            [ToolCall('检查', name, {})], state=state,
+                        )
+                        self.assertEqual(result.content, '可用')
 
     def test_upper_layer_examples(self) -> None:
         for code in (

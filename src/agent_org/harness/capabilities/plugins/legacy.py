@@ -11,27 +11,19 @@ from ..tools.contracts import ToolSpec, tool_spec
 from ..tools.decorators import validate_tool_entry
 
 
-@dataclass(frozen=True, slots=True)
-class LegacyBinding:
-    """旧插件可见的只读身份数据。例如 LegacyBinding('报价') 不提供任何操作接口。"""
-
-    worker_id: str
-
-
 @dataclass(frozen=True)
 class LocalContribution:
-    '''一次显式导入所得的声明。会话绑定由调用方完成。'''
+    '''一次显式导入的工具定义、停用检查和资源释放句柄。'''
 
     specs: tuple[ToolSpec, ...]
-    bind: Callable[[LegacyBinding], None] | None
     before_disable: Callable[[], None] | None
     release: Callable[[], None]
 
 
-def load_local(plugin: DirectoryEntry, *, shared: bool) -> LocalContribution | None:
-    '''导入 plugin 的可信入口，shared 为真时跳过要求私有绑定的插件。
+def load_local(plugin: DirectoryEntry) -> LocalContribution:
+    '''加载可信清单 plugin 指定的工具和可选停用检查，不向模块传入会话。
 
-    例如 result = load_local(entry, shared=True)，非空时由调用方负责 result.release()。
+    例如 offer = load_local(entry)。调用方负责在登记失败或卸载后调用 offer.release()。
     '''
     # 导入前重新检查路径，避免索引后的路径变动。
     if plugin.registry_path is None:
@@ -55,15 +47,6 @@ def load_local(plugin: DirectoryEntry, *, shared: bool) -> LocalContribution | N
 
     try:
         spec.loader.exec_module(module)
-        bind = getattr(module, "bind_tool_adapter", None)
-        if shared and (bind or plugin.before_disable):
-            # 兼容插件可能在模块变量中保存会话；只在所属 Worker 中绑定。
-            release()
-            return None
-        if bind is not None and (
-            not inspect.isfunction(bind) or inspect.iscoroutinefunction(bind)
-        ):
-            raise TypeError("bind_tool_adapter must be a synchronous Python function")
         functions = []
         for name in plugin.function_names:
             function = getattr(module, name)
@@ -83,7 +66,9 @@ def load_local(plugin: DirectoryEntry, *, shared: bool) -> LocalContribution | N
             for function in functions
         )
         hook = getattr(module, plugin.before_disable) if plugin.before_disable else None
-        return LocalContribution(specs, bind, hook, release)
+        if plugin.before_disable and (not callable(hook) or inspect.iscoroutinefunction(hook)):
+            raise ValueError('INVALID_PLUGIN_DISABLE_HOOK')
+        return LocalContribution(specs, hook, release)
     except BaseException:
         release()
         raise

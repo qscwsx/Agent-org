@@ -40,7 +40,7 @@ class CapabilityManager:
         self.registry: ToolRegistry = ToolRegistry(domain)
         self._resources: ExitStack = ExitStack()
         self._packages: dict[str, ExitStack] = {}
-        self.session_plugins: list[DirectoryEntry] = []
+        self.local_entries: list[DirectoryEntry] = []
         self.builtin_names: frozenset[str]
         self._resources.callback(self.registry.release)
         self._resources.callback(self.skills.close)
@@ -82,7 +82,7 @@ class CapabilityManager:
         self, manifest: ToolPluginManifest, tools: tuple[ToolSpec, ...],
         skills: tuple[str, ...] = (),
     ) -> None:
-        record = describe_plugin(manifest, tools, (), None, skills)
+        record = describe_plugin(manifest, tuple(spec.name for spec in tools), skill_ids=skills)
         self._resources.callback(self.plugins.register(record))
         self._publish(self._resources, tools)
 
@@ -93,18 +93,22 @@ class CapabilityManager:
                 if entry.manifest is not None:
                     self._register(entry.manifest, (), (entry.id,))
                 continue
-            offer = load_local(entry, shared=True)
-            if offer is None:
-                self.session_plugins.append(entry)
-            else:
-                self._resources.callback(offer.release)
-                if entry.manifest is not None:
-                    self._register(entry.manifest, offer.specs)
+            if entry.manifest is None:
+                continue
+            if entry.before_disable:
+                # 只登记一次公共归属，带停用检查的旧入口仍按会话隔离模块状态。
+                record = describe_plugin(entry.manifest, entry.function_names)
+                self._resources.callback(self.plugins.register(record))
+                self.local_entries.append(entry)
+                continue
+            offer = load_local(entry)
+            self._resources.callback(offer.release)
+            self._register(entry.manifest, offer.specs)
 
     def _mount(self, package: Package, factory: PluginFactory | None) -> None:
         identifier = package.manifest.id
         with ExitStack() as rollback:
-            context = ToolPluginContext({})
+            context = ToolPluginContext()
             rollback.callback(context.close)
             ids = self.skills.index(package.root, identifier)
             rollback.callback(self.skills.revoke, ids)
@@ -128,4 +132,4 @@ class CapabilityManager:
         '''所有私有作用域结束后调用。例如 cm.close() 逆序回收目录与资源。'''
         self._resources.close()
         self._packages.clear()
-        self.session_plugins.clear()
+        self.local_entries.clear()

@@ -134,7 +134,7 @@ skills:
     tools: []
 ```
 
-宿主在启动时用 `Host(plugin_factories={'office': create})` 显式传入可信工厂。`create(context)` 接收 [ToolPluginContext](../../src/agent_org/harness/capabilities/tools/plugins.py)，返回 `ToolContribution(tools=(read_excel, write_excel))`。资源通过 `context.own(...)` 登记。目录插件的 Skill 来自文件，工厂只提供工具、资源和可选的 `before_disable` 检查。工具定义只登记一次，可供多份 Skill 引用。绑定引用未知 Skill、其他插件或缺少实现的工具、清单重名、工具重名时，启动失败并按逆序释放资源。
+插件工厂由宿主统一装配，成员归属由 [PluginManager](../../src/agent_org/harness/capabilities/plugins/manager.py) 登记。宿主在启动时用 `Host(plugin_factories={'office': create})` 显式传入可信工厂。`create(context)` 接收 [ToolPluginContext](../../src/agent_org/harness/capabilities/tools/plugins.py)，返回 `ToolContribution(tools=(read_excel, write_excel))`。资源通过 `context.own(...)` 登记。装配失败、成功卸载或关闭宿主时，先通知取消，再按登记的相反顺序释放资源。工厂只接收资源上下文，配置和所需服务由调用方在提供工厂前准备。目录插件的 Skill 来自文件，工厂只提供工具、资源和可选的 `before_disable` 检查。工具定义只登记一次，可供多份 Skill 引用。绑定引用未知 Skill、其他插件或缺少实现的工具、清单重名、工具重名时，启动失败并按逆序释放资源。
 
 `host.open_worker()` 的 `allowed_skills`、`allowed_plugins` 和 `allowed_builtins` 分别接受独立 Skill 的完整 ID、插件 ID 和内置工具名集合。省略或传入 `None` 沿用目录范围，空集合禁止该类。插件开关只能在上限内生效。允许一个目录插件后，该插件的所有技能都可读。只读业务仍需后端禁止写操作。
 
@@ -159,10 +159,6 @@ skills:
 - `Host(skills_directory=directory)` 按旧版规则读取可信目录。`common/plugin.json` 和 `common/*/plugin.json` 声明常驻工具。其余 `*/plugin.json` 用 `id` 标识 Skill，用 `skill` 指定相对正文路径，如 `guide.md`。旧版常驻工具可在装配时导入 Python，带配套工具的 Skill 在读取时激活工具。若 Worker 提供了 `runtime_services`，这类 Skill 必须已有对应的工具绑定才能使用。
 - `Host(functions=[echo])` 直接注册给定的同步函数。即使传入空列表也跳过目录扫描。若同时指定 `skills_directory`，宿主仍检查目录是否存在，但只用函数列表装配常驻项。
 
-旧目录清单的 `name` 和 `description` 描述插件，有配套函数时声明 `registry_path` 和 `function_name`。相对路径必须指向插件目录内的文件。[旧版加载器](../../src/agent_org/harness/capabilities/plugins/loader.py)解析入口、依赖、说明和停用回调。包含绑定函数或停用回调的常驻插件按 Worker 安装。`bind_tool_adapter(binding)` 只接收[只读身份](../../src/agent_org/harness/capabilities/plugins/legacy.py) `binding.worker_id`。使用其他运行时字段、注册方法或会话服务的旧插件需要迁移。未提供 `runtime_services` 时，旧目录 Skill 首次激活可在宿主进程中导入 Python 模块。提供 `sandbox_skill_tools` 必须同时提供 `runtime_services`，且绑定函数的名称和顺序须与声明匹配。可信代码应放在 Worker 无权修改的位置。导入失败时清理模块引用，关闭时由各自的绑定和公共目录回收所加载的模块。
-
-### 显式插件工厂
-
-[`ToolPluginRegistry.discover()`](../../src/agent_org/harness/capabilities/tools/plugins.py) 可从 `agent_org.tools` 入口点发现工厂。[`ToolPluginSession.mount()`](../../src/agent_org/harness/plugin_session.py) 通过上下文向工厂提供声明的服务。[插件登记](../../src/agent_org/harness/capabilities/plugins/manager.py)核对插件 ID、常驻工具、按需工具和 Skill 的归属，拒绝重复 ID 和成员冲突。`attach()` 将插件装配到指定 Worker，试算失败时撤销新增内容。调用返回的 `detach` 可解除本次装配。工厂会话由持有方负责关闭，按逆序撤销装配并释放上下文资源。
+旧目录清单的 `name` 和 `description` 描述插件，有配套函数时声明 `registry_path` 和 `function_name`。相对路径必须指向插件目录内的文件。[旧版加载器](../../src/agent_org/harness/capabilities/plugins/loader.py)解析入口、依赖、说明和停用回调。[实现加载器](../../src/agent_org/harness/capabilities/plugins/legacy.py)只读取清单指定的工具与可选停用检查，不调用身份初始化回调。常驻工具默认由同一 Host 共享。声明 `before_disable` 的常驻工具由宿主统一登记成员归属，各 Worker 独立加载实现和停用检查，防止模块状态串用。未提供 `runtime_services` 时，旧目录 Skill 首次激活可在宿主进程中导入 Python 模块。提供 `sandbox_skill_tools` 必须同时提供 `runtime_services`，且绑定函数的名称和顺序须与声明匹配。可信代码应放在 Worker 无权修改的位置。导入失败时清理模块引用，关闭时由各自的绑定和公共目录回收所加载的模块。
 
 宿主如何配置可见范围见[插件开关与作用域](tool-usage.md#插件开关与作用域)。默认目录扫描不提供模型侧的 `plugin` 启动工具。

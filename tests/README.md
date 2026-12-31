@@ -9,7 +9,7 @@ python -s -m unittest discover -s tests -v
 
 ## 能力层边界
 
-执行 `python -s tests/check_capabilities.py` 单独检查整个能力包，失败会给出路径和行号。全量回归还运行[依赖与实例测试](test_capability_boundaries.py)和[共享插件与快照测试](test_capability_packages.py)。前者覆盖违规源码反例、逐个组件冷启动、旧插件身份和同域并发构造，后者使用临时 YAML、受控工厂和固定模型响应。[MCP 用例](test_mcp_client.py)和[沙箱回放](test_sandbox_harness.py)还检查真实定义与调用入口捕获的对象。
+执行 `python -s tests/check_capabilities.py` 单独检查整个能力包，失败会给出路径和行号。全量回归还运行[依赖与实例测试](test_capability_boundaries.py)和[共享插件与快照测试](test_capability_packages.py)。前者覆盖违规源码反例、逐个组件冷启动、旧工厂接口缺失、旧身份回调不执行和同域并发构造，后者使用临时 YAML、受控工厂和固定模型响应。[MCP 用例](test_mcp_client.py)和[沙箱回放](test_sandbox_harness.py)还检查真实定义与调用入口捕获的对象。
 
 [检查脚本](check_capabilities.py)解析包括条件分支和类型注解的语法树，限制上层依赖、同级组件访问和协调器调用。按语法节点计算，协调器最多 10 个方法、85 条语句、单方法 8 个分支节点，其他类上限分别为 15、120 和 16。超过上限须审查职责划分。运行时检查追踪闭包、绑定方法、默认参数、偏函数及持有的数据，不遍历模块全局表和解释器栈。静态分析不能证明任意动态代码和运行时注入都满足约束，新增组件与反射调用需复核[依赖方向](../documents/architecture.md#能力层必须遵循的原则)。
 
@@ -22,7 +22,7 @@ python -s -m unittest discover -s tests -v
 | 独立沙箱接入 | [模拟会话](test_independent_sandbox_tools.py)覆盖八个包装器的业务参数、调用号、同批凭证和版本、短编号、独立并发、退出清理和受控读图。[真实会话](test_sandbox_manager.py)的 `test_direct_tool_session` 在临时工作区验证缺凭证拒绝及授权读写。 |
 | 初始化、归属和回收 | [宿主生命周期](test_host.py)核对启动次序、启动失败回滚、同名重开和关闭期间的初始化。[能力管理器](test_capability_manager.py)核对 Worker 隔离与跨宿主挂载拒绝。 |
 | 作用域与快照 | [共享工具](test_shared_tools.py)核对同名工具和调用号隔离、跨域拒绝、回合互斥、准备顺序和失败、撤权、重绑、在途批次收尾、清理异常和三种模型协议的结果配对。 |
-| 开关与参数 | [工具作用域](test_tool_scope.py)核对配置回滚与插件装卸。`test_single_validation_and_format_recovery` 监测 `contracts.validate_call`，缺参与纠正两次调用共检查两次，只有纠正项进入钩子。[工具作用域](test_tool_scope.py)还覆盖同名重挂、间接依赖撤销和不受影响的同批调用。 |
+| 开关与参数 | [工具作用域](test_tool_scope.py)核对配置回滚与会话停用检查隔离。[目录插件](test_capability_packages.py)覆盖工厂资源回收、拒绝卸载后重试与快照失效。`test_single_validation_and_format_recovery` 监测 `contracts.validate_call`，缺参与纠正两次调用共检查两次，只有纠正项进入钩子。[工具作用域](test_tool_scope.py)还覆盖同名重挂、间接依赖撤销和不受影响的同批调用。 |
 | 取消与纠错 | [工具作用域回放](test_tool_scope.py)在达到纠错上限前取消缺参调用，核对取消回执和中断检查点。同批中途取消时保留此前的格式拒绝，连续真实缺参则按上限停止并保存失败检查点。 |
 | Skill 与内置工具 | [目录发现](test_skill_catalog.py)、[内置工具](test_internal_tools.py)和[正文交付](test_skill_delivery.py)核对插件开关、文件位置、混合批次中的用途要求、配套工具激活、重读和旧记录恢复。 |
 

@@ -154,6 +154,27 @@ class PackageTest(TestCase):
             session.run('继续', adapter=host.tools, state=a, model=model, cancel_event=Event())
             self.assertEqual(set(model.schemas[0]), {'skill'})
 
+    def test_resource_shutdown_order(self) -> None:
+        """共享工厂只装配一次，停用后先取消再逆序释放，宿主关闭不重复回收。"""
+        def create(context: ToolPluginContext) -> ToolContribution:
+            self.events.append('创建')
+            context.own(
+                self.events, close=lambda: self.events.append('关闭连接'),
+                request_cancel=lambda: self.events.append('取消请求'),
+            )
+            context.own(self.events, close=lambda: self.events.append('释放结果'))
+            return ToolContribution(tools=(read_excel, write_excel))
+
+        with Host(sandbox_directory=None, plugin_factories={'office': create}) as host:
+            a = host.open_worker('甲')
+            b = host.open_worker('乙')
+            a.read_skill('office/finance')
+            b.read_skill('office/excel')
+            host.close_worker(a)
+            self.assertEqual(self.events, ['创建'])
+            host.capabilities.unload_plugin('office')
+        self.assertEqual(self.events, ['创建', '取消请求', '释放结果', '关闭连接'])
+
     def test_revoke_and_retry(self) -> None:
         with self.host() as host:
             a = host.open_worker('甲')
